@@ -473,15 +473,18 @@ export default function AppChrome({
                     : t("shellStatusOwnerChecking")}
           </span>
 
-          {lastBusEvent && (
-            <span
-              data-testid="status-last-bus-event"
-              title={lastBusEvent}
-              className="hidden md:inline max-w-[260px] truncate font-mono text-[10px] text-emerald-700"
-            >
-              {lastBusEvent}
-            </span>
-          )}
+          {lastBusEvent &&
+            !lastBusEvent.startsWith("operation.") &&
+            !lastBusEvent.includes("{") &&
+            !lastBusEvent.includes("mock.") && (
+              <span
+                data-testid="status-last-bus-event"
+                title={lastBusEvent}
+                className="hidden md:inline max-w-[260px] truncate font-mono text-[10px] text-emerald-700"
+              >
+                {lastBusEvent}
+              </span>
+            )}
         </div>
 
         <div className="flex shrink-0 items-center gap-2.5">

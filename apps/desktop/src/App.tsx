@@ -322,8 +322,34 @@ export function handleBusEvent(
     onDeployContinuationSuggested?: (ticket: DeployContinuationTicket) => void;
   }
 ): void {
-  const detailText = formatBusEventDetail(evt.detail);
-  actions.setLastBusEvent(detailText ? `${evt.event}: ${detailText}` : evt.event);
+  const detailObj =
+    evt.detail && typeof evt.detail === "object" && !Array.isArray(evt.detail)
+      ? (evt.detail as Record<string, unknown>)
+      : null;
+  const commandId =
+    detailObj && typeof detailObj.command_id === "string"
+      ? detailObj.command_id.trim()
+      : "";
+  const isOperationEvent =
+    evt.event === "operation.started" ||
+    evt.event === "operation.completed" ||
+    evt.event === "operation.failed" ||
+    evt.event === "operation.cancelled" ||
+    evt.event === "operation.unknown";
+  // UX-DESK-01: Never leak raw internal JSON (`operation.completed: {"command_id":"mock...}`)
+  // or mock-suite probes into the status bar. Keep non-mock operation status observable in clean text.
+  if (!commandId.startsWith("mock.")) {
+    if (isOperationEvent && commandId) {
+      const envAction =
+        detailObj && typeof detailObj.env_action === "string" ? detailObj.env_action.trim() : "";
+      actions.setLastBusEvent(
+        envAction ? `${evt.event}: ${commandId} (${envAction})` : `${evt.event}: ${commandId}`
+      );
+    } else {
+      const detailText = typeof evt.detail === "string" ? formatBusEventDetail(evt.detail) : "";
+      actions.setLastBusEvent(detailText ? `${evt.event}: ${detailText}` : evt.event);
+    }
+  }
   if (
     evt.event === "deploy.continuation_suggested" &&
     evt.detail &&

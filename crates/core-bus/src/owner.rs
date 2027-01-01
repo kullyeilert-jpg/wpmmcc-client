@@ -1746,6 +1746,12 @@ async fn handle_dispatch_inner(
             CommandRequest::EnvControl { action, .. } => Some(*action),
             _ => None,
         };
+        tracing::info!(
+            trace_id = %bg_trace_id,
+            operation_id = %bg_operation_id,
+            command = %bg_command_id,
+            "owner.dispatch.started"
+        );
         let mut env = bg_state
             .bus
             .dispatch_with_cancel(

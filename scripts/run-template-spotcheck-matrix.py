@@ -845,8 +845,11 @@ def http_request_loopback(
     json_body: Any = None,
     headers: dict[str, str] | None = None,
     timeout: float = 45.0,
+    attach_trace: bool = True,
 ) -> tuple[int, dict[str, str], bytes]:
     hdrs = dict(headers or {})
+    if attach_trace and not any(k.lower() == "x-wpmmcc-trace" for k in hdrs):
+        hdrs["X-Wpmmcc-Trace"] = f"tr_{secrets.token_hex(16)}"
     body: bytes | None = None
     if json_body is not None:
         body = json.dumps(json_body).encode("utf-8")
@@ -3648,15 +3651,23 @@ def run_observe_self_test() -> int:
         assert st1 == 200
         st2, _, _ = http_request_loopback(f"{local}/v1/templates?reissue=1", headers={"X-Wpmmcc-Trace": tid})
         assert st2 == 200
-        st3, _, _ = http_request_loopback(f"{local}/v1/channels")
+        st3, _, _ = http_request_loopback(f"{local}/v1/channels", attach_trace=False)
         assert st3 == 200
+        st4, _, _ = http_request_loopback(f"{local}/v1/channel/templates")
+        assert st4 == 200
         manifest = proxy.snapshot_manifest()
-        assert len(manifest) == 3, manifest
+        assert len(manifest) == 4, manifest
         assert manifest[0]["path_template"] == "/v1/templates/{id}/versions/{ver}/download", manifest[0]
         assert manifest[0]["client_sent_trace"] is True and manifest[0]["trace_sent"] == tid
         assert manifest[0]["trace_read"] == tid and manifest[0]["trace_reissued"] is False
         assert manifest[1]["trace_reissued"] is True, manifest[1]
         assert manifest[2]["client_sent_trace"] is False and manifest[2]["trace_read"] is not None
+        assert (
+            manifest[3]["client_sent_trace"] is True
+            and normalize_trace_id(manifest[3]["trace_sent"]) is not None
+            and manifest[3]["trace_read"] == manifest[3]["trace_sent"]
+            and manifest[3]["trace_reissued"] is False
+        ), manifest[3]
         manifest_text = json.dumps(manifest)
         assert "secret_q" not in manifest_text and "should_not_appear" not in manifest_text
     finally:

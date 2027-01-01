@@ -143,4 +143,19 @@ test("handleBusEvent preserves lastBusEvent for e2e.native.ping without triggeri
   );
   assert.equal(loadCount, 1);
   assert.equal(refreshCount, 1);
+  assert.ok(
+    lastEvents.every((entry) => !entry.includes("{") && !entry.includes("mock.")),
+    `lastBusEvent must never leak raw JSON or mock commands: ${JSON.stringify(lastEvents)}`
+  );
+
+  // UX-DESK-01: mock.services.control must never pollute status bar lastBusEvent
+  const beforeMock = lastEvents.length;
+  handleBusEvent(
+    makeEvent({
+      event: "operation.completed",
+      detail: { command_id: "mock.services.control", ok: true },
+    }),
+    actions
+  );
+  assert.equal(lastEvents.length, beforeMock);
 });

@@ -604,14 +604,10 @@ export default function SettingsView({
     }
     const wsId = resolvedWs?.workspace_id ?? PERSONAL_WORKSPACE_ID;
 
-    const [iRes, bRes, rRes, mRes, sRes, vRes, aRes, bpRes, srvRes, tgtRes] = await Promise.all([
+    const [iRes, bRes, rRes, sRes, vRes, aRes, bpRes, srvRes, tgtRes] = await Promise.all([
       dispatch(null, { command: "integrations_get" }),
       dispatch(null, { command: "backup_list" }),
       dispatch(null, { command: "tunnel_route_list" }),
-      dispatch(null, {
-        command: "mock_services_control",
-        params: { action: "status", port: null, auto_bind_integrations: false },
-      }).catch(() => null),
       dispatch(null, { command: "simulation_mode_get" }).catch(() => null),
       dispatch(null, { command: "vault_status" }).catch(() => null),
       dispatch(null, { command: "agent_scan" }).catch(() => null),
@@ -676,17 +672,25 @@ export default function SettingsView({
         setReverseRoutes(rData.routes_2d);
       }
     }
-    if (mRes?.ok && mRes.data) {
-      setMockStatus(mRes.data as MockSuiteStatusDto);
-    }
     if (sRes?.ok && sRes.data && typeof sRes.data === "object") {
       const sim = sRes.data as SimulationModeState;
-      setSimEnabled(Boolean(sim.enabled));
+      const enabled = Boolean(sim.enabled);
+      setSimEnabled(enabled);
       if (typeof sim.simulation_mode_supported === "boolean") {
         setSimSupported(sim.simulation_mode_supported);
       }
       if (sim.mock_service_url && sim.mock_service_url.trim()) {
         setSimMockUrl(sim.mock_service_url.trim());
+      }
+      // UX-DESK-01: Only probe embedded mock suite when simulation mode is explicitly enabled.
+      if (enabled) {
+        const mRes = await dispatch(null, {
+          command: "mock_services_control",
+          params: { action: "status", port: null, auto_bind_integrations: false },
+        }).catch(() => null);
+        if (mRes?.ok && mRes.data) {
+          setMockStatus(mRes.data as MockSuiteStatusDto);
+        }
       }
     }
     if (vRes?.ok && vRes.data && typeof vRes.data === "object") {

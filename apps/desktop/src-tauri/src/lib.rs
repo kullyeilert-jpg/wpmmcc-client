@@ -1840,10 +1840,19 @@ async fn dispatch_command_inner(
                     && matches!(err.code, ErrorCode::OwnerUnavailable | ErrorCode::InternalError)
                     && let Some(logger) = shell_logger
                 {
+                    let tid = err
+                        .trace_id
+                        .clone()
+                        .or_else(|| env.meta.trace_id.clone())
+                        .or_else(wpmmcc_core_bus::trace_ctx::current_trace_id)
+                        .unwrap_or_default();
                     logger.log_line(
                         "ERROR",
                         "ipc",
-                        &format!("command `{command_id}` failed [{:?}]: {}", err.code, err.message),
+                        &format!(
+                            "command `{command_id}` trace={tid} failed [{:?}]: {}",
+                            err.code, err.message
+                        ),
                     );
                 }
                 if is_hw_migrate
@@ -1863,6 +1872,7 @@ async fn dispatch_command_inner(
                 let tid = err
                     .trace_id
                     .clone()
+                    .or_else(wpmmcc_core_bus::trace_ctx::current_trace_id)
                     .unwrap_or_else(wpmmcc_protocol::channel::generate_trace_id);
                 err.trace_id = Some(tid.clone());
                 if let Some(logger) = shell_logger {
@@ -4897,6 +4907,28 @@ pub(super) fn verify_ui_token(headers: &HeaderMap, expected: &str) -> Result<(),
     }
 }
 
+async fn ui_bridge_trace_middleware(req: Request, next: Next) -> Response {
+    let incoming = req
+        .headers()
+        .get(wpmmcc_protocol::channel::CHANNEL_TRACE_ID_HEADER)
+        .and_then(|v| v.to_str().ok());
+    let trace_id = incoming
+        .and_then(wpmmcc_protocol::channel::normalize_trace_id)
+        .unwrap_or_else(wpmmcc_protocol::channel::generate_trace_id);
+    let mut resp = wpmmcc_core_bus::trace_ctx::with_trace_id(
+        trace_id.clone(),
+        next.run(req),
+    )
+    .await;
+    if let Ok(hv) = HeaderValue::from_str(&trace_id) {
+        resp.headers_mut().insert(
+            header::HeaderName::from_static("x-wpmmcc-trace"),
+            hv,
+        );
+    }
+    resp
+}
+
 async fn ui_bridge_auth_middleware(
     State(state): State<Arc<UiBridgeState>>,
     req: Request,
@@ -5112,6 +5144,7 @@ async fn ui_bridge_dispatch(
     State(state): State<Arc<UiBridgeState>>,
     body: Bytes,
 ) -> Response {
+    let active_trace = wpmmcc_core_bus::trace_ctx::current_trace_id();
     let raw_val: serde_json::Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(_) => {
@@ -5123,9 +5156,12 @@ async fn ui_bridge_dispatch(
                     message: "请求体不是合法的 JSON 对象".to_string(),
                     hint: "请检查 /api/ui/dispatch 请求 JSON 语法。".to_string(),
                     retryable: false,
-                    trace_id: None,
+                    trace_id: active_trace.clone(),
                 },
-                ResponseMeta::default(),
+                ResponseMeta {
+                    trace_id: active_trace,
+                    ..ResponseMeta::default()
+                },
             );
             return (StatusCode::BAD_REQUEST, Json(env)).into_response();
         }
@@ -5156,9 +5192,12 @@ async fn ui_bridge_dispatch(
                     message: clean_msg,
                     hint: "请检查指令名称与 params 字段类型。".to_string(),
                     retryable: false,
-                    trace_id: None,
+                    trace_id: active_trace.clone(),
                 },
-                ResponseMeta::default(),
+                ResponseMeta {
+                    trace_id: active_trace,
+                    ..ResponseMeta::default()
+                },
             );
             return (StatusCode::BAD_REQUEST, Json(env)).into_response();
         }
@@ -5466,6 +5505,7 @@ pub(super) fn build_ui_bridge_router(state: Arc<UiBridgeState>) -> Router {
         .route("/api/ui/health", get(ui_bridge_health))
         .merge(authed_api)
         .route("/{file}", get(ui_bridge_root_file))
+        .layer(middleware::from_fn(ui_bridge_trace_middleware))
         .with_state(state)
 }
 
@@ -6677,6 +6717,153 @@ mod tests {
         server_task.abort();
         owner_handle.shutdown().await;
         let _ = std::fs::remove_dir_all(&tmp_dist);
+        let _ = std::fs::remove_dir_all(&tmp_home);
+    }
+
+    #[tokio::test]
+    async fn gap_1c_ui_bridge_echoes_and_propagates_x_wpmmcc_trace() {
+        use wpmmcc_core_bus::owner::OwnerServer;
+
+        let tmp_home = std::env::temp_dir().join(format!(
+            "wpmmcc-ui-bridge-trace-home-{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp_home).unwrap();
+        let profile_name = format!("ut-ui-bridge-trace-{}", Uuid::new_v4().simple());
+        let profile_cfg = ProfileConfig::resolve_with_home(&tmp_home, Some(&profile_name));
+        let _ = profile_cfg.ensure_dirs();
+        let profile_info = profile_cfg.to_runtime_info();
+        let ui_secret = generate_ui_secret();
+        let mut owner_handle =
+            OwnerServer::start(profile_cfg.clone(), Some(ui_secret.clone())).expect("start owner");
+        let client = OwnerClient::connect_existing(&profile_cfg, Some(&ui_secret))
+            .await
+            .expect("connect owner");
+        let owner = OwnerManager::from_existing_client(profile_cfg.clone(), ui_secret, client);
+
+        let token = Uuid::new_v4().simple().to_string();
+        let state = Arc::new(UiBridgeState {
+            owner,
+            profile_info: Arc::new(StdRwLock::new(profile_info)),
+            shell_logger: DesktopShellLogger::new(profile_cfg.logs_dir.clone()),
+            daemon_addr: None,
+            session_token: token.clone(),
+            dist_dir: None,
+        });
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, build_ui_bridge_router(state)).await;
+        });
+
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://{addr}");
+
+        // 1. /api/ui/health echoes valid X-Wpmmcc-Trace and regenerates malformed values
+        let health_tid = "tr_0123456789abcdef0123456789abcdef";
+        let r_health = http
+            .get(format!("{base}/api/ui/health"))
+            .header("X-Wpmmcc-Trace", health_tid)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_health.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            r_health
+                .headers()
+                .get("x-wpmmcc-trace")
+                .and_then(|v| v.to_str().ok()),
+            Some(health_tid),
+            "/api/ui/health must echo valid X-Wpmmcc-Trace"
+        );
+
+        let r_regen = http
+            .get(format!("{base}/api/ui/health"))
+            .header("X-Wpmmcc-Trace", "malformed-trace")
+            .send()
+            .await
+            .unwrap();
+        let regen_tid = r_regen
+            .headers()
+            .get("x-wpmmcc-trace")
+            .and_then(|v| v.to_str().ok())
+            .expect("/api/ui/health must regenerate valid X-Wpmmcc-Trace");
+        assert!(
+            wpmmcc_protocol::channel::normalize_trace_id(regen_tid).is_some(),
+            "regenerated header must be valid tr_<32hex>, got: {regen_tid}"
+        );
+
+        // 2. Unauthorized 401 still echoes X-Wpmmcc-Trace
+        let unauth_tid = "tr_11111111111111111111111111111111";
+        let r_unauth = http
+            .get(format!("{base}/api/ui/profile-info"))
+            .header("X-Wpmmcc-Trace", unauth_tid)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            r_unauth
+                .headers()
+                .get("x-wpmmcc-trace")
+                .and_then(|v| v.to_str().ok()),
+            Some(unauth_tid),
+            "401 rejection on /api/ui/* must still echo X-Wpmmcc-Trace"
+        );
+
+        // 3. Malformed JSON 400 on /api/ui/dispatch echoes X-Wpmmcc-Trace and stamps body error/meta
+        let bad_json_tid = "tr_22222222222222222222222222222222";
+        let r_bad = http
+            .post(format!("{base}/api/ui/dispatch"))
+            .header("X-Wpmmcc-Ui-Token", &token)
+            .header("X-Wpmmcc-Trace", bad_json_tid)
+            .body("{invalid-json")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_bad.status(), reqwest::StatusCode::BAD_REQUEST);
+        assert_eq!(
+            r_bad
+                .headers()
+                .get("x-wpmmcc-trace")
+                .and_then(|v| v.to_str().ok()),
+            Some(bad_json_tid)
+        );
+        let bad_body: serde_json::Value = r_bad.json().await.unwrap();
+        assert_eq!(bad_body["error"]["trace_id"].as_str(), Some(bad_json_tid));
+        assert_eq!(bad_body["meta"]["trace_id"].as_str(), Some(bad_json_tid));
+
+        // 4. Valid /api/ui/dispatch echoes X-Wpmmcc-Trace AND propagates it through Owner -> meta.trace_id
+        let dispatch_tid = "tr_feedface0123456789abcdef01234567";
+        let r_ok = http
+            .post(format!("{base}/api/ui/dispatch"))
+            .header("X-Wpmmcc-Ui-Token", &token)
+            .header("X-Wpmmcc-Trace", dispatch_tid)
+            .json(&serde_json::json!({
+                "request": CommandRequest::ProjectList
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_ok.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            r_ok.headers()
+                .get("x-wpmmcc-trace")
+                .and_then(|v| v.to_str().ok()),
+            Some(dispatch_tid),
+            "/api/ui/dispatch must echo X-Wpmmcc-Trace"
+        );
+        let ok_body: serde_json::Value = r_ok.json().await.unwrap();
+        assert_eq!(ok_body["ok"], true, "dispatch failed: {ok_body}");
+        assert_eq!(
+            ok_body["meta"]["trace_id"].as_str(),
+            Some(dispatch_tid),
+            "/api/ui/dispatch must propagate X-Wpmmcc-Trace through Owner into meta.trace_id"
+        );
+
+        server_task.abort();
+        owner_handle.shutdown().await;
         let _ = std::fs::remove_dir_all(&tmp_home);
     }
 

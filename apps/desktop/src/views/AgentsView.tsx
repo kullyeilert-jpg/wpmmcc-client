@@ -235,6 +235,65 @@ interface Props {
   onProbeTools?: () => void;
 }
 
+const CLI_TOOL_EN_OVERRIDES: Record<string, { display_name?: string; purpose: string }> = {
+  git: {
+    display_name: "Git & Worktree",
+    purpose: "Version control and multi-agent worktree isolation",
+  },
+  ripgrep: {
+    display_name: "Ripgrep (rg)",
+    purpose: "High-speed full-text regex code search for AI agents",
+  },
+  fd: {
+    display_name: "fd-find (fd)",
+    purpose: "Fast directory tree and filename discovery for AI agents",
+  },
+  jq: {
+    display_name: "jq JSON Processor",
+    purpose: "Structured CLI JSON extraction and validation",
+  },
+  uv: {
+    display_name: "Astral uv",
+    purpose: "Fast Python virtual environments and MCP script runner",
+  },
+  node: {
+    display_name: "Node.js Runtime",
+    purpose: "Frontend builds and npx MCP server execution",
+  },
+  pnpm: {
+    display_name: "pnpm Package Manager",
+    purpose: "Fast workspace dependency management for monorepos",
+  },
+  python3: {
+    display_name: "Python 3",
+    purpose: "Automated testing, data processing, and build scripts",
+  },
+  gh: {
+    display_name: "GitHub CLI (gh)",
+    purpose: "Pull requests, issue sync, and GitHub Actions inspection",
+  },
+  tmux: {
+    display_name: "tmux Terminal Multiplexer",
+    purpose: "Long-running build sessions and multi-agent keepalive",
+  },
+  curl: {
+    display_name: "cURL HTTP Probe",
+    purpose: "Local endpoint health checks and webhook debugging",
+  },
+  podman: {
+    display_name: "Podman Rootless Containers",
+    purpose: "Rootless OCI container isolation and orchestration",
+  },
+  docker: {
+    display_name: "Docker Engine",
+    purpose: "Standard OCI containers and Compose orchestration",
+  },
+  cloudflared: {
+    display_name: "Cloudflare Tunnel",
+    purpose: "Secure custom-domain tunnel ingress for local environments",
+  },
+};
+
 export default function AgentsView({
   projectDir = "",
   refreshToken,
@@ -989,9 +1048,18 @@ export default function AgentsView({
       });
       const detected =
         canonicalStatus === "ready" || canonicalStatus === "installed_unconfigured";
+      const rawName = inv?.name || scan?.display_name || scan?.name || choice.name;
+      const localizedName =
+        lang === "en"
+          ? choice.id === "trae"
+            ? "TRAE (CN / International)"
+            : choice.id === "qoder"
+              ? "Alibaba Qoder"
+              : rawName
+          : rawName;
       return {
         id: choice.id,
-        name: inv?.name || scan?.display_name || scan?.name || choice.name,
+        name: localizedName,
         region: inv?.region || choice.region || "global",
         kind: inv?.kind || "cli",
         detected,
@@ -1012,7 +1080,7 @@ export default function AgentsView({
         session_unsupported_reason: inv?.session_unsupported_reason ?? null,
       };
     });
-  }, [adapters, inventory, allTargetAgentChoices]);
+  }, [adapters, inventory, allTargetAgentChoices, lang]);
 
   // C06: Search filters ONLY adapter/tool names/IDs/purpose — NEVER credentials or config bodies!
   const searchKw = agentSearch.trim().toLowerCase();
@@ -2318,7 +2386,11 @@ export default function AgentsView({
           desc={t("v2AgentCliToolsDesc")}
         />
         <div className="grid gap-2.5 px-4 py-4 sm:grid-cols-2 lg:grid-cols-3">
-          {filteredCliTools.map((tool) => (
+          {filteredCliTools.map((tool) => {
+            const enTool = lang === "en" ? CLI_TOOL_EN_OVERRIDES[tool.tool_id] : undefined;
+            const displayName = enTool?.display_name ?? tool.display_name;
+            const purposeText = enTool?.purpose ?? tool.purpose;
+            return (
             <div
               key={tool.tool_id}
               className="space-y-1 rounded-xl border border-ink-200 bg-ink-50/50 p-3 text-xs"
@@ -2326,7 +2398,7 @@ export default function AgentsView({
               <div className="flex items-center justify-between gap-2">
                 <span className="inline-flex items-center gap-1.5 font-semibold text-ink-900">
                   <Wrench className="h-3.5 w-3.5 text-ink-600" />
-                  {tool.display_name}
+                  {displayName}
                 </span>
                 <Badge tone={tool.installed ? "good" : "warn"}>
                   {tool.installed ? (
@@ -2339,14 +2411,15 @@ export default function AgentsView({
                   )}
                 </Badge>
               </div>
-              <p className="text-[11px] text-ink-600">{tool.purpose}</p>
+              <p className="text-[11px] text-ink-600">{purposeText}</p>
               <div className="truncate font-mono text-[10px] text-ink-500">
                 {tool.installed
                   ? `${tool.version ?? tool.binary_name} (${tool.resolved_path ?? ""})`
                   : tool.install_hint}
               </div>
             </div>
-          ))}
+            );
+          })}
         </div>
       </Panel>
 

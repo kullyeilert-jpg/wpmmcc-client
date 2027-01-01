@@ -42,7 +42,7 @@ const primary = "rounded-lg bg-ink-900 px-3 py-2 text-sm font-semibold text-whit
 const input = "min-w-0 rounded-lg border border-ink-200 bg-white px-3 py-2 text-sm";
 
 export default function ChannelsView({ dispatch, onEntered, onConnect, activeUrl, onAccount, onOpenChannelTemplates }: Props) {
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
   const [mine, setMine] = useState(false);
   const [query, setQuery] = useState("");
   const [search, setSearch] = useState("");
@@ -65,11 +65,21 @@ export default function ChannelsView({ dispatch, onEntered, onConnect, activeUrl
   async function call<T>(request: Parameters<typeof send>[1]) {
     const result = await dispatch(null, request);
     if (!result.ok) {
-      const err = new Error(result.error?.message || t("channelHubOffline")) as Error & {
+      const rawMsg = result.error?.message || "";
+      const rawHint = result.error?.hint ?? null;
+      const localizedMsg =
+        lang === "en" && (!rawMsg || /[\u4e00-\u9fff]/.test(rawMsg))
+          ? t("channelHubOffline")
+          : rawMsg || t("channelHubOffline");
+      const localizedHint =
+        lang === "en" && rawHint && /[\u4e00-\u9fff]/.test(rawHint)
+          ? "Check your network connection and channel server address."
+          : rawHint;
+      const err = new Error(localizedMsg) as Error & {
         hint?: string | null;
         traceId?: string | null;
       };
-      err.hint = result.error?.hint ?? null;
+      err.hint = localizedHint;
       err.traceId = extractTraceId(result as unknown as { error?: { trace_id?: string | null }; meta?: { trace_id?: string | null } });
       throw err;
     }
