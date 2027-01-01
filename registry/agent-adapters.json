@@ -1,0 +1,683 @@
+{
+  "schema_version": "1.1",
+  "updated_at": "2026-12-29T03:00:00Z",
+  "mcp_server_binary": "wpmmcc-dev-mcp",
+  "adapters": [
+    {
+      "id": "codebuddy",
+      "name": "CodeBuddy / WorkBuddy",
+      "region": "cn",
+      "kind": "hybrid",
+      "cli_names": ["codebuddy", "workbuddy"],
+      "config_dirs": ["~/.codebuddy"],
+      "capabilities": {
+        "mcp_read": true,
+        "mcp_write": true,
+        "plugins": true,
+        "skills": true,
+        "sessions_list": true,
+        "sessions_cleanup": true,
+        "open_dir": true
+      },
+      "mcp": {
+        "scope": "global_and_project",
+        "global_path": "~/.codebuddy/.mcp.json",
+        "project_path": ".mcp.json",
+        "format": "json",
+        "root_key": "mcpServers",
+        "server_key": "wpmmcc-dev-codebuddy",
+        "install_mode": "surgical_merge"
+      },
+      "plugins": {
+        "supported": true,
+        "dirs": ["~/.codebuddy/plugins"],
+        "note": "Manages plugin directories under ~/.codebuddy/plugins."
+      },
+      "sessions": {
+        "layout": "jsonl_files",
+        "roots": ["~/.codebuddy/sessions"],
+        "extensions": ["jsonl", "json"],
+        "cleanup_supported": true
+      },
+      "skills_dir": "~/.codebuddy/skills/wpmmcc-dev"
+    },
+    {
+      "id": "trae",
+      "name": "TRAE (国内版 / 国际版)",
+      "region": "cn",
+      "kind": "gui",
+      "cli_names": ["trae"],
+      "config_dirs": ["~/.trae"],
+      "desktop_paths": {
+        "macos": ["/Applications/TRAE.app"],
+        "windows": ["%LOCALAPPDATA%\\Programs\\TRAE\\TRAE.exe"]
+      },
+      "capabilities": {
+        "mcp_read": true,
+        "mcp_write": true,
+        "plugins": false,
+        "skills": true,
+        "sessions_list": false,
+        "sessions_cleanup": false,
+        "open_dir": true
+      },
+      "mcp": {
+        "scope": "project_auto_global_guided",
+        "project_path": ".trae/mcp.json",
+        "format": "json",
+        "root_key": "mcpServers",
+        "install_mode": "guided_manual_global"
+      },
+      "plugins": {
+        "supported": false,
+        "dirs": ["~/.trae"],
+        "note": "TRAE extensions are managed inside the IDE Marketplace; use Open Directory for inspection."
+      },
+      "sessions": {
+        "layout": "unsupported",
+        "roots": ["~/.trae"],
+        "extensions": [],
+        "cleanup_supported": false,
+        "unsupported_reason": "TRAE stores session history in private IDE storage/SQLite databases; wpmmcc never parses or mutates private IDE DBs."
+      },
+      "skills_dir": "~/.trae/skills/wpmmcc-dev"
+    },
+    {
+      "id": "qoder",
+      "name": "阿里 Qoder",
+      "region": "cn",
+      "kind": "hybrid",
+      "cli_names": ["qoder"],
+      "config_dirs": ["~/.qoder"],
+      "capabilities": {
+        "mcp_read": true,
+        "mcp_write": true,
+        "plugins": true,
+        "skills": true,
+        "sessions_list": true,
+        "sessions_cleanup": true,
+        "open_dir": true
+      },
+      "mcp": {
+        "scope": "global_and_project",
+        "global_path": "~/.qoder/settings.json",
+        "project_path": ".qoder/settings.json",
+        "format": "json",
+        "root_key": "mcpServers",
+        "install_mode": "cli_or_merge"
+      },
+      "plugins": {
+        "supported": true,
+        "dirs": ["~/.qoder/plugins"],
+        "note": "Manages plugin folders under ~/.qoder/plugins."
+      },
+      "sessions": {
+        "layout": "jsonl_files",
+        "roots": ["~/.qoder/sessions"],
+        "extensions": ["jsonl", "json"],
+        "cleanup_supported": true
+      },
+      "skills_dir": "~/.qoder/skills/wpmmcc-dev"
+    },
+    {
+      "id": "kimi-code",
+      "name": "Kimi Code",
+      "region": "cn",
+      "kind": "cli",
+      "cli_names": ["kimi", "kimi-code"],
+      "config_dirs": ["~/.kimi-code"],
+      "capabilities": {
+        "mcp_read": true,
+        "mcp_write": true,
+        "plugins": true,
+        "skills": true,
+        "sessions_list": true,
+        "sessions_cleanup": true,
+        "open_dir": true
+      },
+      "mcp": {
+        "scope": "global_and_project",
+        "global_path": "~/.kimi-code/mcp.json",
+        "project_path": ".kimi-code/mcp.json",
+        "format": "json",
+        "root_key": "mcpServers",
+        "install_mode": "surgical_merge"
+      },
+      "plugins": {
+        "supported": true,
+        "dirs": ["~/.kimi-code/plugins"],
+        "note": "Manages plugin folders under ~/.kimi-code/plugins."
+      },
+      "sessions": {
+        "layout": "jsonl_files",
+        "roots": ["~/.kimi-code/sessions"],
+        "extensions": ["jsonl", "json"],
+        "cleanup_supported": true
+      },
+      "skills_dir": "~/.kimi-code/skills/wpmmcc-dev"
+    },
+    {
+      "id": "antigravity",
+      "name": "Google Antigravity (agy)",
+      "region": "global",
+      "kind": "hybrid",
+      "cli_names": ["agy"],
+      "config_dirs": ["~/.gemini/config", "~/.gemini/antigravity-cli"],
+      "desktop_paths": {
+        "macos": ["/Applications/Antigravity.app"],
+        "windows": ["%LOCALAPPDATA%\\Programs\\Antigravity\\Antigravity.exe"]
+      },
+      "capabilities": {
+        "mcp_read": true,
+        "mcp_write": true,
+        "plugins": true,
+        "skills": true,
+        "sessions_list": true,
+        "sessions_cleanup": true,
+        "open_dir": true
+      },
+      "mcp": {
+        "scope": "global_and_project",
+        "global_path": "~/.gemini/config/mcp_config.json",
+        "project_path": ".agents/plugins/wpmmcc-dev/mcp_config.json",
+        "format": "json",
+        "root_key": "mcpServers",
+        "install_mode": "surgical_merge"
+      },
+      "plugins": {
+        "supported": true,
+        "dirs": ["~/.gemini/antigravity-cli/plugins", "~/.agents/plugins"],
+        "note": "Manages Antigravity plugin bundles."
+      },
+      "sessions": {
+        "layout": "jsonl_files",
+        "roots": ["~/.gemini/antigravity-cli/brain"],
+        "extensions": ["jsonl", "json"],
+        "cleanup_supported": true
+      },
+      "skills_dir": "~/.gemini/config/skills/wpmmcc-dev"
+    },
+    {
+      "id": "claude-code",
+      "name": "Claude Code",
+      "region": "global",
+      "kind": "cli",
+      "cli_names": ["claude"],
+      "config_dirs": ["~/.claude"],
+      "rule_bridge_path": "CLAUDE.md",
+      "capabilities": {
+        "mcp_read": true,
+        "mcp_write": true,
+        "plugins": true,
+        "skills": true,
+        "sessions_list": true,
+        "sessions_cleanup": true,
+        "open_dir": true
+      },
+      "mcp": {
+        "scope": "global_and_project",
+        "global_path": "~/.claude.json",
+        "project_path": ".mcp.json",
+        "format": "json",
+        "root_key": "mcpServers",
+        "install_mode": "cli_or_merge"
+      },
+      "plugins": {
+        "supported": true,
+        "dirs": ["~/.claude/plugins"],
+        "note": "Manages Claude Code plugin folders under ~/.claude/plugins."
+      },
+      "sessions": {
+        "layout": "jsonl_files",
+        "roots": ["~/.claude/projects"],
+        "extensions": ["jsonl"],
+        "cleanup_supported": true
+      },
+      "skills_dir": "~/.claude/skills/wpmmcc-dev"
+    },
+    {
+      "id": "codex",
+      "name": "OpenAI Codex CLI",
+      "region": "global",
+      "kind": "cli",
+      "cli_names": ["codex"],
+      "config_dirs": ["~/.codex"],
+      "capabilities": {
+        "mcp_read": true,
+        "mcp_write": true,
+        "plugins": true,
+        "skills": true,
+        "sessions_list": true,
+        "sessions_cleanup": true,
+        "open_dir": true
+      },
+      "mcp": {
+        "scope": "global_and_project",
+        "global_path": "~/.codex/config.toml",
+        "project_path": ".codex/config.toml",
+        "format": "toml",
+        "root_key": "mcp_servers",
+        "install_mode": "toml_edit_merge"
+      },
+      "plugins": {
+        "supported": true,
+        "dirs": ["~/.codex/plugins"],
+        "note": "Manages Codex CLI plugin folders under ~/.codex/plugins."
+      },
+      "sessions": {
+        "layout": "jsonl_files",
+        "roots": ["~/.codex/sessions"],
+        "extensions": ["jsonl", "json"],
+        "cleanup_supported": true
+      },
+      "skills_dir": "~/.codex/skills/wpmmcc-dev"
+    },
+    {
+      "id": "factory-droid",
+      "name": "Factory Droid",
+      "region": "global",
+      "kind": "cli",
+      "cli_names": ["droid"],
+      "config_dirs": ["~/.factory"],
+      "capabilities": {
+        "mcp_read": true,
+        "mcp_write": true,
+        "plugins": true,
+        "skills": true,
+        "sessions_list": true,
+        "sessions_cleanup": true,
+        "open_dir": true
+      },
+      "mcp": {
+        "scope": "global_and_project",
+        "global_path": "~/.factory/mcp.json",
+        "project_path": ".factory/mcp.json",
+        "format": "json",
+        "root_key": "mcpServers",
+        "install_mode": "surgical_merge"
+      },
+      "plugins": {
+        "supported": true,
+        "dirs": ["~/.factory/plugins"],
+        "note": "Manages Factory Droid plugins under ~/.factory/plugins."
+      },
+      "sessions": {
+        "layout": "jsonl_files",
+        "roots": ["~/.factory/sessions"],
+        "extensions": ["jsonl", "json"],
+        "cleanup_supported": true
+      },
+      "skills_dir": "~/.factory/skills/wpmmcc-dev"
+    },
+    {
+      "id": "grok",
+      "name": "Grok Build CLI",
+      "region": "global",
+      "kind": "cli",
+      "cli_names": ["grok"],
+      "config_dirs": ["~/.grok"],
+      "capabilities": {
+        "mcp_read": true,
+        "mcp_write": true,
+        "plugins": true,
+        "skills": true,
+        "sessions_list": true,
+        "sessions_cleanup": true,
+        "open_dir": true
+      },
+      "mcp": {
+        "scope": "global_and_project",
+        "global_path": "~/.grok/mcp.json",
+        "project_path": ".grok/mcp.json",
+        "format": "json",
+        "root_key": "mcpServers",
+        "install_mode": "surgical_merge"
+      },
+      "plugins": {
+        "supported": true,
+        "dirs": ["~/.grok/plugins"],
+        "note": "Manages Grok CLI plugins under ~/.grok/plugins."
+      },
+      "sessions": {
+        "layout": "jsonl_files",
+        "roots": ["~/.grok/sessions"],
+        "extensions": ["jsonl", "json"],
+        "cleanup_supported": true
+      },
+      "skills_dir": "~/.grok/skills/wpmmcc-dev"
+    },
+    {
+      "id": "opencode",
+      "name": "OpenCode",
+      "region": "global",
+      "kind": "cli",
+      "cli_names": ["opencode"],
+      "config_dirs": ["~/.config/opencode"],
+      "capabilities": {
+        "mcp_read": true,
+        "mcp_write": true,
+        "plugins": true,
+        "skills": true,
+        "sessions_list": true,
+        "sessions_cleanup": true,
+        "open_dir": true
+      },
+      "mcp": {
+        "scope": "global_and_project",
+        "global_path": "~/.config/opencode/opencode.jsonc",
+        "project_path": "opencode.jsonc",
+        "format": "jsonc",
+        "root_key": "mcp",
+        "install_mode": "jsonc_merge"
+      },
+      "plugins": {
+        "supported": true,
+        "dirs": ["~/.config/opencode/plugins"],
+        "note": "Manages OpenCode plugin modules under ~/.config/opencode/plugins."
+      },
+      "sessions": {
+        "layout": "json_files",
+        "roots": ["~/.local/share/opencode/storage/session"],
+        "extensions": ["json", "jsonl"],
+        "cleanup_supported": true
+      },
+      "skills_dir": "~/.config/opencode/skills/wpmmcc-dev"
+    },
+    {
+      "id": "cursor",
+      "name": "Cursor",
+      "region": "global",
+      "kind": "gui",
+      "cli_names": ["cursor-agent", "cursor"],
+      "config_dirs": ["~/.cursor"],
+      "desktop_paths": {
+        "macos": ["/Applications/Cursor.app"],
+        "windows": ["%LOCALAPPDATA%\\Programs\\cursor\\Cursor.exe"]
+      },
+      "rule_bridge_path": ".cursor/rules/wpmmcc-dev.mdc",
+      "capabilities": {
+        "mcp_read": true,
+        "mcp_write": true,
+        "plugins": false,
+        "skills": true,
+        "sessions_list": false,
+        "sessions_cleanup": false,
+        "open_dir": true
+      },
+      "mcp": {
+        "scope": "global_and_project",
+        "global_path": "~/.cursor/mcp.json",
+        "project_path": ".cursor/mcp.json",
+        "format": "json",
+        "root_key": "mcpServers",
+        "install_mode": "surgical_merge"
+      },
+      "plugins": {
+        "supported": false,
+        "dirs": ["~/.cursor/extensions"],
+        "note": "Cursor extensions are managed in Cursor IDE; use Open Directory for read-only inspection."
+      },
+      "sessions": {
+        "layout": "unsupported",
+        "roots": ["~/.cursor"],
+        "extensions": [],
+        "cleanup_supported": false,
+        "unsupported_reason": "Cursor stores chat state inside private Electron/SQLite workspace databases; file-level cleanup is unsupported."
+      },
+      "skills_dir": "~/.cursor/rules"
+    },
+    {
+      "id": "vscode",
+      "name": "VS Code",
+      "region": "global",
+      "kind": "gui",
+      "cli_names": ["code"],
+      "config_dirs": ["~/.vscode"],
+      "desktop_paths": {
+        "macos": ["/Applications/Visual Studio Code.app"],
+        "windows": ["%LOCALAPPDATA%\\Programs\\Microsoft VS Code\\Code.exe"]
+      },
+      "rule_bridge_path": ".github/copilot-instructions.md",
+      "capabilities": {
+        "mcp_read": true,
+        "mcp_write": true,
+        "plugins": false,
+        "skills": true,
+        "sessions_list": false,
+        "sessions_cleanup": false,
+        "open_dir": true
+      },
+      "mcp": {
+        "scope": "project",
+        "project_path": ".vscode/mcp.json",
+        "format": "json",
+        "root_key": "servers",
+        "install_mode": "surgical_merge"
+      },
+      "plugins": {
+        "supported": false,
+        "dirs": ["~/.vscode/extensions"],
+        "note": "VS Code extensions are managed inside VS Code Extensions Marketplace."
+      },
+      "sessions": {
+        "layout": "unsupported",
+        "roots": ["~/.vscode"],
+        "extensions": [],
+        "cleanup_supported": false,
+        "unsupported_reason": "VS Code stores workspace chat state inside private SQLite databases; file-level session cleanup is unsupported."
+      },
+      "skills_dir": "~/.vscode/skills/wpmmcc-dev"
+    },
+    {
+      "id": "windsurf",
+      "name": "Windsurf",
+      "region": "global",
+      "kind": "gui",
+      "cli_names": ["windsurf"],
+      "config_dirs": ["~/.codeium/windsurf"],
+      "desktop_paths": {
+        "macos": ["/Applications/Windsurf.app"],
+        "windows": ["%LOCALAPPDATA%\\Programs\\Windsurf\\Windsurf.exe"]
+      },
+      "rule_bridge_path": ".windsurfrules",
+      "capabilities": {
+        "mcp_read": true,
+        "mcp_write": true,
+        "plugins": false,
+        "skills": true,
+        "sessions_list": false,
+        "sessions_cleanup": false,
+        "open_dir": true
+      },
+      "mcp": {
+        "scope": "global_only",
+        "global_path": "~/.codeium/windsurf/mcp_config.json",
+        "format": "json",
+        "root_key": "mcpServers",
+        "install_mode": "surgical_merge"
+      },
+      "plugins": {
+        "supported": false,
+        "dirs": ["~/.codeium/windsurf"],
+        "note": "Windsurf extensions are managed inside the Windsurf IDE."
+      },
+      "sessions": {
+        "layout": "unsupported",
+        "roots": ["~/.codeium/windsurf"],
+        "extensions": [],
+        "cleanup_supported": false,
+        "unsupported_reason": "Windsurf Cascade sessions use private IDE state storage; file-level session management is unsupported."
+      },
+      "skills_dir": "~/.codeium/windsurf/memories"
+    },
+    {
+      "id": "cline",
+      "name": "Cline (VS Code Extension)",
+      "region": "global",
+      "kind": "gui",
+      "cli_names": ["cline"],
+      "config_dirs": ["~/.cline"],
+      "rule_bridge_path": ".clinerules",
+      "capabilities": {
+        "mcp_read": true,
+        "mcp_write": true,
+        "plugins": false,
+        "skills": true,
+        "sessions_list": false,
+        "sessions_cleanup": false,
+        "open_dir": true
+      },
+      "mcp": {
+        "scope": "global_and_project",
+        "global_path": "~/.cline/mcp_settings.json",
+        "project_path": ".cline/mcp.json",
+        "format": "json",
+        "root_key": "mcpServers",
+        "install_mode": "surgical_merge"
+      },
+      "plugins": {
+        "supported": false,
+        "dirs": ["~/.cline"],
+        "note": "Cline runs as a VS Code extension; manage extensions inside VS Code."
+      },
+      "sessions": {
+        "layout": "unsupported",
+        "roots": ["~/.cline"],
+        "extensions": [],
+        "cleanup_supported": false,
+        "unsupported_reason": "Cline task history lives inside VS Code globalStorage; open the directory manually to inspect."
+      },
+      "skills_dir": "~/.cline/skills/wpmmcc-dev"
+    },
+    {
+      "id": "claude-desktop",
+      "name": "Claude Desktop",
+      "region": "global",
+      "kind": "gui",
+      "cli_names": [],
+      "config_dirs": [
+        "~/Library/Application Support/Claude",
+        "~/.config/Claude"
+      ],
+      "desktop_paths": {
+        "macos": ["/Applications/Claude.app"],
+        "windows": ["%LOCALAPPDATA%\\AnthropicClaude\\Claude.exe"]
+      },
+      "capabilities": {
+        "mcp_read": true,
+        "mcp_write": true,
+        "plugins": false,
+        "skills": true,
+        "sessions_list": false,
+        "sessions_cleanup": false,
+        "open_dir": true
+      },
+      "mcp": {
+        "scope": "global_only",
+        "global_path": "~/Library/Application Support/Claude/claude_desktop_config.json",
+        "global_paths_by_os": {
+          "macos": "~/Library/Application Support/Claude/claude_desktop_config.json",
+          "windows": "%APPDATA%\\Claude\\claude_desktop_config.json",
+          "linux": "~/.config/Claude/claude_desktop_config.json"
+        },
+        "format": "json",
+        "root_key": "mcpServers",
+        "install_mode": "surgical_merge"
+      },
+      "plugins": {
+        "supported": false,
+        "dirs": ["~/Library/Application Support/Claude"],
+        "note": "Claude Desktop extensions are managed inside the desktop application."
+      },
+      "sessions": {
+        "layout": "unsupported",
+        "roots": ["~/Library/Application Support/Claude", "~/.config/Claude"],
+        "extensions": [],
+        "cleanup_supported": false,
+        "unsupported_reason": "Claude Desktop conversations are cloud-synced / stored in private Electron storage; file-level session cleanup is unsupported."
+      },
+      "skills_dir": "~/.claude/skills/wpmmcc-dev"
+    },
+    {
+      "id": "gemini-cli",
+      "name": "Google Gemini CLI",
+      "region": "global",
+      "kind": "cli",
+      "cli_names": ["gemini"],
+      "config_dirs": ["~/.gemini"],
+      "rule_bridge_path": "GEMINI.md",
+      "capabilities": {
+        "mcp_read": true,
+        "mcp_write": true,
+        "plugins": true,
+        "skills": true,
+        "sessions_list": true,
+        "sessions_cleanup": true,
+        "open_dir": true
+      },
+      "mcp": {
+        "scope": "global_and_project",
+        "global_path": "~/.gemini/settings.json",
+        "project_path": ".gemini/settings.json",
+        "format": "json",
+        "root_key": "mcpServers",
+        "install_mode": "surgical_merge"
+      },
+      "plugins": {
+        "supported": true,
+        "dirs": ["~/.gemini/extensions"],
+        "note": "Manages Gemini CLI extensions under ~/.gemini/extensions."
+      },
+      "sessions": {
+        "layout": "json_files",
+        "roots": ["~/.gemini/tmp"],
+        "extensions": ["json", "jsonl"],
+        "cleanup_supported": true
+      },
+      "skills_dir": "~/.gemini/skills/wpmmcc-dev"
+    },
+    {
+      "id": "github-copilot",
+      "name": "GitHub Copilot",
+      "region": "global",
+      "kind": "gui",
+      "cli_names": ["code"],
+      "config_dirs": ["~/.vscode"],
+      "desktop_paths": {
+        "macos": ["/Applications/Visual Studio Code.app"],
+        "windows": ["%LOCALAPPDATA%\\Programs\\Microsoft VS Code\\Code.exe"]
+      },
+      "rule_bridge_path": ".github/copilot-instructions.md",
+      "capabilities": {
+        "mcp_read": true,
+        "mcp_write": true,
+        "plugins": false,
+        "skills": true,
+        "sessions_list": false,
+        "sessions_cleanup": false,
+        "open_dir": true
+      },
+      "mcp": {
+        "scope": "project",
+        "project_path": ".vscode/mcp.json",
+        "format": "json",
+        "root_key": "servers",
+        "server_key": "wpmmcc-dev-copilot",
+        "install_mode": "surgical_merge"
+      },
+      "plugins": {
+        "supported": false,
+        "dirs": ["~/.vscode/extensions"],
+        "note": "GitHub Copilot extensions are managed inside VS Code and GitHub Marketplace."
+      },
+      "sessions": {
+        "layout": "unsupported",
+        "roots": ["~/.vscode"],
+        "extensions": [],
+        "cleanup_supported": false,
+        "unsupported_reason": "GitHub Copilot Chat sessions are stored inside VS Code private workspace storage; file-level cleanup is unsupported."
+      },
+      "skills_dir": "~/.vscode/skills/wpmmcc-dev"
+    }
+  ]
+}

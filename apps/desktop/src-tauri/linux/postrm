@@ -1,0 +1,17 @@
+#!/bin/sh
+# T5-10 (REQ-36): Debian postrm hook for wpmmcc-dev.
+# `remove` preserves all user profiles (~/.wpmmcc-dev*), projects, backups, containers & volumes.
+# `purge` only cleans system-level desktop integration caches and NEVER deletes user projects,
+# containers, volumes, backups, or OS keychain entries.
+set -eu
+
+case "${1:-}" in
+  remove)
+    echo "wpmmcc-dev removed. User profiles (~/.wpmmcc-dev*), projects (~/wpmmcc-projects), backups, containers, volumes, and external tools were preserved."
+    ;;
+  purge)
+    rm -f /usr/share/applications/wpmmcc-dev.desktop 2>/dev/null || true
+    echo "wpmmcc-dev purged (system integration removed). User projects, backups, containers, volumes, and OS keychain entries were preserved; use in-app Uninstall or 'wpmmcc-dev uninstall execute --include-profile-data' to remove personal profile data."
+    ;;
+esac
+exit 0

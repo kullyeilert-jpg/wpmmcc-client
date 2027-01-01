@@ -1,0 +1,8580 @@
+//! Thin Tauri 2 adapter delegating runtime execution, preview proxies, L3 tickets,
+//! and typed events to the single per-profile runtime execution owner (`OwnerClient`).
+
+pub mod shell_log;
+
+use std::io::Write;
+#[cfg(any(test, debug_assertions, feature = "ui-bridge"))]
+use std::path::Component;
+use std::path::{Path, PathBuf};
+use std::sync::{
+    Arc, Mutex as StdMutex, RwLock as StdRwLock,
+    atomic::{AtomicBool, Ordering},
+};
+use std::time::{Duration, Instant};
+
+use axum::{
+    Router,
+    extract::{Path as AxumPath, Query, State},
+    http::{HeaderValue, StatusCode, header},
+    response::{Html, IntoResponse, Response},
+    routing::get,
+};
+#[cfg(any(test, debug_assertions, feature = "ui-bridge"))]
+use axum::{
+    Json,
+    body::Bytes,
+    extract::Request,
+    http::HeaderMap,
+    middleware::{self, Next},
+    routing::post,
+};
+use base64::{
+    Engine as _,
+    engine::general_purpose::{STANDARD as B64, URL_SAFE_NO_PAD},
+};
+use ring::rand::{SecureRandom, SystemRandom};
+use sha2::{Digest, Sha256};
+use shell_log::DesktopShellLogger;
+use specta_typescript::{Number, Typescript, Unknown};
+use tauri::{Emitter, Manager, RunEvent};
+use tauri_plugin_dialog::DialogExt;
+use tauri_plugin_updater::UpdaterExt;
+use tauri_specta::{Builder, collect_commands};
+use tokio::net::TcpListener;
+use uuid::Uuid;
+use wpmmcc_core_bus::{
+    CallerContext, L3PendingRequest, ProfileConfig, WorkspaceServiceSummary,
+    owner::{OwnerClient, is_owner_lock_held},
+};
+use wpmmcc_protocol::{
+    AdvisoryWarning, AgentRunRecord, AgentRunStatus, ArchetypePresetDto, BusEvent, CapabilityAtom,
+    CapabilityCatalogReport, CloudTemplatePublishReport, CommandDescriptorDto, CommandEnvelope,
+    CommandError, CommandRequest, CommandSurface, ContainerRuleAdvisory, ContainerSynthesisPlan,
+    DockerAssistReport, DockerImageInfo, DockerImagesListReport, DockerImagesPruneReport,
+    ErrorCode, EventsPollResponse, ExecutionRecord, HardwareReport, IdempotencyMode,
+    MirrorCompatIssueDto, MirrorCompatReport, MirrorEndpointHealthDto, MirrorPresetState,
+    MirrorProbe, MirrorProviderSummaryDto, MirrorRaceResult, MirrorResolveCandidateDto,
+    MirrorResolveReport, MirrorRouteStatusReport, OperationRecord, OperationState,
+    P2pEnvCheckReport, PermissionLevel,
+    PreviewProxyInfo, PreviewTelemetryEvent, ProfileRuntimeInfo, ProtocolHandshake,
+    RegistryOfficialSyncReport, RegistryRefreshReport, RemoteClusterSpecDto,
+    RemoteDeployBriefSummary, RemoteDeployReportDto, RemoteDeployStepDto, RemoteLogsReportDto,
+    RemoteNodeProbeDto, RemotePlanProfileDto, RemotePlanProposalSummaryDto, RemotePlanReportDto,
+    RemoteProbeReportDto, RemoteServiceBindingDto, RemoteStagingLeaseDto,
+    RemoteTargetPanelSummary, RemoteTargetSshSummary, RemoteTargetSummaryDto, ResponseMeta,
+    RunTargetDef, SetupCheckItem, SetupCheckReport, TemplateLockSummary, WpmmccProject,
+};
+
+pub const OFFICIAL_CLOUD_API_BASE_URL: &str = "https://api.wpmmcc.dev";
+pub const OFFICIAL_WEB_PORTAL_URL: &str = "https://wpmmcc.dev";
+pub const OWNER_MAX_AUTO_RESTARTS_PER_WINDOW: usize = 2;
+pub const OWNER_RESTART_WINDOW: Duration = Duration::from_secs(60);
+pub const CLOUD_AUTH_CALLBACK_TTL_SECS: u32 = 300;
+
+/// Constant-time string comparison folding length and byte differences without early exit (zero `unsafe`).
+pub fn constant_time_str_eq(a: &str, b: &str) -> bool {
+    let a_bytes = a.as_bytes();
+    let b_bytes = b.as_bytes();
+    let max_len = a_bytes.len().max(b_bytes.len());
+    let mut diff: usize = a_bytes.len() ^ b_bytes.len();
+    for i in 0..max_len {
+        let x = a_bytes.get(i).copied().unwrap_or(0);
+        let y = b_bytes.get(i).copied().unwrap_or(0);
+        diff |= usize::from(x ^ y);
+    }
+    std::hint::black_box(diff) == 0
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, specta::Type)]
+#[serde(rename_all = "snake_case")]
+pub enum OwnerSupervisorPhase {
+    Starting,
+    Recovering,
+    Ready,
+    Error,
+    Stopped,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, specta::Type)]
+pub struct OwnerStatusDto {
+    pub state: OwnerSupervisorPhase,
+    pub safe_mode: bool,
+    pub recent_restarts: u32,
+    pub max_restarts_per_window: u32,
+    pub last_error: Option<String>,
+    pub instance_id: Option<String>,
+    pub epoch: Option<String>,
+}
+
+/// Explicit supervisor state machine for per-profile Owner lifecycle (`A5`).
+#[derive(Debug, Clone)]
+pub struct OwnerSupervisorState {
+    pub phase: OwnerSupervisorPhase,
+    pub safe_mode: bool,
+    pub recent_restart_timestamps: Vec<Instant>,
+    pub last_error: Option<String>,
+}
+
+impl Default for OwnerSupervisorState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl OwnerSupervisorState {
+    pub fn new() -> Self {
+        Self {
+            phase: OwnerSupervisorPhase::Starting,
+            safe_mode: false,
+            recent_restart_timestamps: Vec::new(),
+            last_error: None,
+        }
+    }
+
+    pub fn prune_window(&mut self, now: Instant) {
+        self.recent_restart_timestamps
+            .retain(|ts| now.saturating_duration_since(*ts) < OWNER_RESTART_WINDOW);
+    }
+
+    pub fn mark_ready(&mut self) {
+        self.phase = OwnerSupervisorPhase::Ready;
+        self.last_error = None;
+    }
+
+    pub fn mark_error(&mut self, err_msg: String) {
+        self.phase = OwnerSupervisorPhase::Error;
+        self.last_error = Some(err_msg);
+    }
+
+    pub fn mark_stopped(&mut self) {
+        self.phase = OwnerSupervisorPhase::Stopped;
+    }
+
+    /// Record an owner failure and either return the backoff duration for the next automatic
+    /// restart (up to 2 restarts per 60s window: 500ms -> 2000ms) or transition to `Error` and
+    /// return `None` once the budget is exhausted.
+    pub fn record_failure_and_plan_restart(
+        &mut self,
+        now: Instant,
+        err_msg: String,
+    ) -> Option<Duration> {
+        self.prune_window(now);
+        self.last_error = Some(err_msg);
+        if self.recent_restart_timestamps.len() >= OWNER_MAX_AUTO_RESTARTS_PER_WINDOW {
+            self.phase = OwnerSupervisorPhase::Error;
+            return None;
+        }
+        self.recent_restart_timestamps.push(now);
+        self.phase = OwnerSupervisorPhase::Recovering;
+        let attempt = self.recent_restart_timestamps.len();
+        let backoff = match attempt {
+            1 => Duration::from_millis(500),
+            _ => Duration::from_millis(2000),
+        };
+        Some(backoff)
+    }
+
+    /// Reset automatic restart budget for an explicit human-initiated restart (`restart_owner`).
+    pub fn reset_for_manual_restart(&mut self, safe_mode: bool) {
+        self.recent_restart_timestamps.clear();
+        self.safe_mode = safe_mode;
+        self.phase = OwnerSupervisorPhase::Starting;
+        self.last_error = None;
+    }
+
+    pub fn snapshot(
+        &mut self,
+        now: Instant,
+        instance_id: Option<String>,
+        epoch: Option<String>,
+    ) -> OwnerStatusDto {
+        self.prune_window(now);
+        OwnerStatusDto {
+            state: self.phase,
+            safe_mode: self.safe_mode,
+            recent_restarts: self.recent_restart_timestamps.len() as u32,
+            max_restarts_per_window: OWNER_MAX_AUTO_RESTARTS_PER_WINDOW as u32,
+            last_error: self.last_error.clone(),
+            instance_id: instance_id.filter(|s| !s.is_empty()),
+            epoch: epoch.filter(|s| !s.is_empty()),
+        }
+    }
+}
+
+fn reconstruct_envelope_from_operation(op: &OperationRecord) -> CommandEnvelope<serde_json::Value> {
+    if !op.state.is_terminal() {
+        return CommandEnvelope::failure(
+            &op.command_id,
+            op.project_id.clone(),
+            CommandError {
+                code: ErrorCode::ResourceBusy,
+                message: format!(
+                    "操作 `{}` 仍在后台执行中 (operation_id={}, state={})",
+                    op.command_id,
+                    op.operation_id,
+                    op.state.as_str()
+                ),
+                hint: "桌面端已重连并确认该操作仍在执行，请稍候或在操作状态中查看结果，切勿重复发起写操作。"
+                    .to_string(),
+                retryable: true,
+                trace_id: None,
+            },
+            ResponseMeta::default(),
+        );
+    }
+
+    if let Some(ref val) = op.result_json
+        && let Ok(env) = serde_json::from_value::<CommandEnvelope<serde_json::Value>>(val.clone())
+    {
+        return env;
+    }
+
+    if op.state == OperationState::Succeeded {
+        return CommandEnvelope::success(
+            &op.command_id,
+            op.project_id.clone(),
+            op.result_json
+                .clone()
+                .unwrap_or_else(|| serde_json::json!({})),
+            vec![],
+            ResponseMeta::default(),
+        );
+    }
+
+    let err = op.error.clone().unwrap_or_else(|| CommandError {
+        code: ErrorCode::InternalError,
+        message: format!(
+            "操作 `{}` 已终止 (operation_id={}, state={})",
+            op.command_id,
+            op.operation_id,
+            op.state.as_str()
+        ),
+        hint: "请检查操作记录详情后再决定是否重试。".to_string(),
+        retryable: false,
+        trace_id: None,
+    });
+    CommandEnvelope::failure(&op.command_id, op.project_id.clone(), err, ResponseMeta::default())
+}
+
+fn generate_ui_secret() -> String {
+    format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
+}
+
+fn owner_unavailable_err(msg: &str) -> CommandError {
+    CommandError {
+        code: ErrorCode::OwnerUnavailable,
+        message: msg.to_string(),
+        hint: "请检查 runtime owner 进程与 owner.lock 状态后重试。".to_string(),
+        retryable: true,
+        trace_id: None,
+    }
+}
+
+fn is_owner_unavailable_or_transport_err(err: &CommandError) -> bool {
+    err.code == ErrorCode::OwnerUnavailable
+}
+
+fn is_l0_pure_read_request(request: &CommandRequest) -> bool {
+    request.permission_level() == PermissionLevel::L0Read
+        && request.descriptor().idempotency_mode == IdempotencyMode::PureRead
+}
+
+/// Shared connection & lifecycle manager for the per-profile `OwnerServer` (`A-01` / `R-12` / `A5`).
+#[derive(Clone)]
+pub struct OwnerManager {
+    pub profile_cfg: ProfileConfig,
+    pub ui_secret: String,
+    pub client: Arc<tokio::sync::RwLock<Option<OwnerClient>>>,
+    pub startup_error: Arc<StdMutex<Option<CommandError>>>,
+    pub current_epoch: Arc<StdMutex<Option<String>>>,
+    pub current_instance_id: Arc<StdMutex<Option<String>>>,
+    pub resync_events: tokio::sync::broadcast::Sender<BusEvent>,
+    pub supervisor: Arc<StdMutex<OwnerSupervisorState>>,
+    pub status_events: tokio::sync::broadcast::Sender<OwnerStatusDto>,
+    pub watched_project_dir: Arc<StdMutex<Option<String>>>,
+    pub cli_bin_override: Option<PathBuf>,
+}
+
+impl OwnerManager {
+    pub fn new(profile_cfg: ProfileConfig, ui_secret: String) -> Self {
+        let (resync_events, _) = tokio::sync::broadcast::channel(64);
+        let (status_events, _) = tokio::sync::broadcast::channel(32);
+        Self {
+            profile_cfg,
+            ui_secret,
+            client: Arc::new(tokio::sync::RwLock::new(None)),
+            startup_error: Arc::new(StdMutex::new(None)),
+            current_epoch: Arc::new(StdMutex::new(None)),
+            current_instance_id: Arc::new(StdMutex::new(None)),
+            resync_events,
+            supervisor: Arc::new(StdMutex::new(OwnerSupervisorState::new())),
+            status_events,
+            watched_project_dir: Arc::new(StdMutex::new(None)),
+            cli_bin_override: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn from_existing_client(
+        profile_cfg: ProfileConfig,
+        ui_secret: String,
+        client: OwnerClient,
+    ) -> Self {
+        let epoch = client.daemon_info().epoch.clone();
+        let instance_id = client.daemon_info().instance_id.clone();
+        let (resync_events, _) = tokio::sync::broadcast::channel(64);
+        let (status_events, _) = tokio::sync::broadcast::channel(32);
+        let mut sup = OwnerSupervisorState::new();
+        sup.mark_ready();
+        Self {
+            profile_cfg,
+            ui_secret,
+            client: Arc::new(tokio::sync::RwLock::new(Some(client))),
+            startup_error: Arc::new(StdMutex::new(None)),
+            current_epoch: Arc::new(StdMutex::new(Some(epoch))),
+            current_instance_id: Arc::new(StdMutex::new(Some(instance_id))),
+            resync_events,
+            supervisor: Arc::new(StdMutex::new(sup)),
+            status_events,
+            watched_project_dir: Arc::new(StdMutex::new(None)),
+            cli_bin_override: None,
+        }
+    }
+
+    pub fn subscribe_resync_events(&self) -> tokio::sync::broadcast::Receiver<BusEvent> {
+        self.resync_events.subscribe()
+    }
+
+    pub fn subscribe_status_events(&self) -> tokio::sync::broadcast::Receiver<OwnerStatusDto> {
+        self.status_events.subscribe()
+    }
+
+    pub fn get_status(&self) -> OwnerStatusDto {
+        let inst = self.current_instance_id();
+        let ep = self.current_epoch();
+        if let Ok(mut sup) = self.supervisor.lock() {
+            sup.snapshot(Instant::now(), Some(inst), Some(ep))
+        } else {
+            OwnerStatusDto {
+                state: OwnerSupervisorPhase::Error,
+                safe_mode: false,
+                recent_restarts: 0,
+                max_restarts_per_window: OWNER_MAX_AUTO_RESTARTS_PER_WINDOW as u32,
+                last_error: Some("supervisor lock poisoned".to_string()),
+                instance_id: None,
+                epoch: None,
+            }
+        }
+    }
+
+    fn publish_status(&self) -> OwnerStatusDto {
+        let dto = self.get_status();
+        let _ = self.status_events.send(dto.clone());
+        dto
+    }
+
+    fn is_circuit_open(&self) -> Option<String> {
+        self.supervisor.lock().ok().and_then(|sup| {
+            if matches!(sup.phase, OwnerSupervisorPhase::Error | OwnerSupervisorPhase::Stopped) {
+                Some(
+                    sup.last_error
+                        .clone()
+                        .unwrap_or_else(|| "runtime owner 处于停止或熔断错误状态".to_string()),
+                )
+            } else {
+                None
+            }
+        })
+    }
+
+    fn current_safe_mode(&self) -> bool {
+        self.supervisor.lock().map(|s| s.safe_mode).unwrap_or(false)
+    }
+
+    fn record_owner_identity(&self, instance_id: Option<&str>, epoch: &str) -> bool {
+        let prev_epoch = self
+            .current_epoch
+            .lock()
+            .ok()
+            .and_then(|mut g| g.replace(epoch.to_string()));
+        let prev_instance = if let Some(inst) = instance_id {
+            self.current_instance_id
+                .lock()
+                .ok()
+                .and_then(|mut g| g.replace(inst.to_string()))
+        } else {
+            self.current_instance_id
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+        };
+
+        let epoch_changed = prev_epoch.as_deref().is_some_and(|p| p != epoch);
+        let instance_changed = match (prev_instance.as_deref(), instance_id) {
+            (Some(prev), Some(curr)) => prev != curr,
+            _ => false,
+        };
+        let changed = epoch_changed || instance_changed;
+        if changed {
+            let evt = BusEvent {
+                event_id: format!("ev_{}", Uuid::new_v4().simple()),
+                epoch: epoch.to_string(),
+                seq: 0,
+                event: "bus.resync_required".to_string(),
+                project_id: None,
+                env_id: None,
+                execution_id: None,
+                detail: serde_json::json!({
+                    "reason": "owner_instance_or_epoch_changed",
+                    "previous_instance_id": prev_instance,
+                    "instance_id": instance_id,
+                    "previous_epoch": prev_epoch,
+                    "epoch": epoch,
+                }),
+                resync_required: true,
+            };
+            let _ = self.resync_events.send(evt);
+        }
+        changed
+    }
+
+    fn set_epoch(&self, epoch: &str) {
+        let _ = self.record_owner_identity(None, epoch);
+    }
+
+    pub fn current_epoch(&self) -> String {
+        self.current_epoch
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn current_instance_id(&self) -> String {
+        self.current_instance_id
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    /// Invalidate the cached `OwnerClient` if it still matches `stale` (CAS-safe against concurrent reconnects).
+    pub async fn invalidate_cached_client(&self, stale: &OwnerClient) {
+        let mut guard = self.client.write().await;
+        if guard.as_ref().is_some_and(|c| {
+            c.daemon_info().instance_id == stale.daemon_info().instance_id
+                && c.daemon_info().listen_addr == stale.daemon_info().listen_addr
+        }) {
+            *guard = None;
+        }
+    }
+
+    async fn reattach_watched_project(&self, client: &OwnerClient) {
+        let watched = self
+            .watched_project_dir
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
+        if let Some(root) = watched {
+            let _ = client.watch_project(&root).await;
+        }
+    }
+
+    pub async fn connect_with_options(&self, safe_mode: bool) -> Result<OwnerClient, CommandError> {
+        match connect_or_spawn_desktop_owner_with_options(
+            &self.profile_cfg,
+            &self.ui_secret,
+            self.cli_bin_override.as_deref(),
+            safe_mode,
+        )
+        .await
+        {
+            Ok(c) => {
+                let info = c.daemon_info().clone();
+                let _ = self.record_owner_identity(Some(&info.instance_id), &info.epoch);
+                if let Ok(mut err_guard) = self.startup_error.lock() {
+                    *err_guard = None;
+                }
+                {
+                    let mut guard = self.client.write().await;
+                    *guard = Some(c.clone());
+                }
+                if let Ok(mut sup) = self.supervisor.lock() {
+                    sup.safe_mode = safe_mode;
+                    sup.mark_ready();
+                }
+                self.publish_status();
+                self.reattach_watched_project(&c).await;
+                Ok(c)
+            }
+            Err(err) => {
+                if let Ok(mut err_guard) = self.startup_error.lock() {
+                    *err_guard = Some(err.clone());
+                }
+                if let Ok(mut sup) = self.supervisor.lock() {
+                    sup.last_error = Some(err.message.clone());
+                }
+                self.publish_status();
+                Err(err)
+            }
+        }
+    }
+
+    pub async fn connect_initial(&self) -> Result<OwnerClient, CommandError> {
+        let safe_mode = self.current_safe_mode();
+        self.connect_with_options(safe_mode).await
+    }
+
+    /// Explicit user-triggered restart resetting automatic restart budget and optionally enabling `--safe-mode` (`A5`).
+    pub async fn restart(&self, safe_mode: bool) -> Result<OwnerStatusDto, CommandError> {
+        let prev_client = self.client.read().await.clone();
+        if let Some(prev) = &prev_client {
+            let shutdown = tokio::time::timeout(Duration::from_secs(2), async {
+                prev.shutdown_if_idle().await?;
+                for _ in 0..40 {
+                    if !is_owner_lock_held(&self.profile_cfg.owner_lock_file) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                Ok::<(), CommandError>(())
+            })
+            .await;
+            if let Ok(Err(err)) = shutdown
+                && err.code == ErrorCode::ResourceBusy
+            {
+                return Err(err);
+            }
+            self.invalidate_cached_client(prev).await;
+        }
+
+        if let Ok(mut sup) = self.supervisor.lock() {
+            sup.reset_for_manual_restart(safe_mode);
+        }
+        self.publish_status();
+
+        match self.connect_with_options(safe_mode).await {
+            Ok(_) => Ok(self.get_status()),
+            Err(err) => {
+                if let Ok(mut sup) = self.supervisor.lock() {
+                    sup.mark_error(err.message.clone());
+                }
+                self.publish_status();
+                Err(err)
+            }
+        }
+    }
+
+    pub async fn get_client(&self) -> Result<OwnerClient, CommandError> {
+        {
+            let guard = self.client.read().await;
+            if let Some(ref c) = *guard {
+                return Ok(c.clone());
+            }
+        }
+        if let Some(reason) = self.is_circuit_open() {
+            return Err(owner_unavailable_err(&format!(
+                "runtime owner 已进入保护/熔断状态，请点击「重启服务」或「安全模式重启」恢复：{reason}"
+            )));
+        }
+        self.connect_initial().await
+    }
+
+    /// Invalidate `stale` and reconnect via `OwnerClient::connect_or_spawn_with_options` (`R-12`).
+    async fn reconnect_after_failure(&self, stale: &OwnerClient) -> Result<OwnerClient, CommandError> {
+        self.invalidate_cached_client(stale).await;
+        self.get_client().await
+    }
+
+    async fn try_idle_handoff_if_unauthorized(&self, prev: &OwnerClient) -> Option<OwnerClient> {
+        if prev.spawned_by_this_client() {
+            return None;
+        }
+        // Only perform idle handoff if the owner actually rejects our `ui_secret`
+        // (probe `l3_issue_ticket` with `BoardList`, which hits `check_ui_secret` before `InvalidParams`).
+        match prev
+            .l3_issue_ticket(None, &CommandRequest::BoardList, 5)
+            .await
+        {
+            Err(err) if err.code == ErrorCode::AuthHumanApprovalRequired => {}
+            _ => return None,
+        }
+        let Ok(active) = prev.list_operations(None, true).await else {
+            return None;
+        };
+        if !active.is_empty() {
+            return None;
+        }
+        if prev.shutdown_if_idle().await.is_err() {
+            return None;
+        }
+        for _ in 0..40 {
+            if !is_owner_lock_held(&self.profile_cfg.owner_lock_file) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let safe_mode = self.current_safe_mode();
+        match OwnerClient::connect_or_spawn_with_options(
+            &self.profile_cfg,
+            Some(&self.ui_secret),
+            self.cli_bin_override.as_deref(),
+            safe_mode,
+        )
+        .await
+        {
+            Ok(fresh) => {
+                let info = fresh.daemon_info().clone();
+                let _ = self.record_owner_identity(Some(&info.instance_id), &info.epoch);
+                let mut guard = self.client.write().await;
+                *guard = Some(fresh.clone());
+                Some(fresh)
+            }
+            Err(_) => None,
+        }
+    }
+
+    pub async fn handshake(&self) -> Result<ProtocolHandshake, CommandError> {
+        let client = self.get_client().await?;
+        match client.handshake().await {
+            Ok(hs) => {
+                let _ = self.record_owner_identity(Some(&hs.owner_instance_id), &hs.epoch);
+                Ok(hs)
+            }
+            Err(err) if is_owner_unavailable_or_transport_err(&err) => {
+                let fresh = self.reconnect_after_failure(&client).await?;
+                let hs = fresh.handshake().await?;
+                let _ = self.record_owner_identity(Some(&hs.owner_instance_id), &hs.epoch);
+                Ok(hs)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub async fn poll_events(
+        &self,
+        since_seq: Option<u64>,
+        epoch: Option<&str>,
+    ) -> Result<EventsPollResponse, CommandError> {
+        let client = self.get_client().await?;
+        match client.poll_events(since_seq, epoch).await {
+            Ok(poll) => {
+                self.set_epoch(&poll.epoch);
+                Ok(poll)
+            }
+            Err(err) if is_owner_unavailable_or_transport_err(&err) => {
+                let fresh = self.reconnect_after_failure(&client).await?;
+                let poll = fresh.poll_events(since_seq, epoch).await?;
+                self.set_epoch(&poll.epoch);
+                Ok(poll)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Single-attempt poll used by the A5 supervisor loop so crashes flow through the
+    /// sliding-window restart budget instead of silently respawning in a tight loop.
+    async fn poll_events_once_supervised(
+        &self,
+        since_seq: Option<u64>,
+        epoch: Option<&str>,
+    ) -> Result<EventsPollResponse, CommandError> {
+        let client_opt = {
+            let guard = self.client.read().await;
+            guard.clone()
+        };
+        let Some(client) = client_opt else {
+            return Err(owner_unavailable_err("runtime owner 尚未就绪"));
+        };
+        match client.poll_events(since_seq, epoch).await {
+            Ok(poll) => {
+                self.set_epoch(&poll.epoch);
+                Ok(poll)
+            }
+            Err(err) => {
+                if is_owner_unavailable_or_transport_err(&err) {
+                    self.invalidate_cached_client(&client).await;
+                }
+                Err(err)
+            }
+        }
+    }
+
+    pub async fn dispatch_human_ui(
+        &self,
+        project_dir: Option<&Path>,
+        request: CommandRequest,
+    ) -> Result<CommandEnvelope<serde_json::Value>, CommandError> {
+        self.dispatch_human_ui_with_idempotency(project_dir, request, None)
+            .await
+    }
+
+    /// Dispatch a HumanUi command with `R-12` + `F-06` owner crash/replacement recovery:
+    /// - On `OwnerUnavailable` / transport error: invalidate cached `OwnerClient` and reconnect.
+    /// - `L0Read` + `PureRead` commands automatically retry ONCE on the freshly reconnected owner.
+    /// - Mutating `L1`/`L2`/`L3` commands NEVER blindly replay: if `idempotency_key` is supplied,
+    ///   reconciles directly via `GET /v1/operations/by-idempotency-key/{key}` (bypassing the 200-row
+    ///   list cap) and handles `Succeeded`, `Failed`/`Cancelled`, and `Running`/`Queued` (`wait_operation`)!
+    pub async fn dispatch_human_ui_with_idempotency(
+        &self,
+        project_dir: Option<&Path>,
+        request: CommandRequest,
+        idempotency_key: Option<&str>,
+    ) -> Result<CommandEnvelope<serde_json::Value>, CommandError> {
+        let clean_idem = idempotency_key
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let client = self.get_client().await?;
+        let first_attempt = client
+            .dispatch_with_idempotency(&CallerContext::HumanUi, project_dir, request.clone(), clean_idem)
+            .await;
+
+        let transport_err: Option<CommandError> = match first_attempt {
+            Ok(resp) => {
+                if !resp.envelope.ok
+                    && resp
+                        .envelope
+                        .error
+                        .as_ref()
+                        .is_some_and(is_owner_unavailable_or_transport_err)
+                {
+                    resp.envelope.error
+                } else {
+                    if !resp.envelope.ok
+                        && resp
+                            .envelope
+                            .error
+                            .as_ref()
+                            .is_some_and(|e| e.code == ErrorCode::AuthHumanApprovalRequired)
+                        && let Some(fresh) = self.try_idle_handoff_if_unauthorized(&client).await
+                    {
+                        let handoff_resp = fresh
+                            .dispatch_with_idempotency(
+                                &CallerContext::HumanUi,
+                                project_dir,
+                                request,
+                                clean_idem,
+                            )
+                            .await?;
+                        return Ok(handoff_resp.envelope);
+                    }
+                    return Ok(resp.envelope);
+                }
+            }
+            Err(err) if is_owner_unavailable_or_transport_err(&err) => Some(err),
+            Err(err) => return Err(err),
+        };
+
+        let orig_err = transport_err.unwrap_or_else(|| owner_unavailable_err("runtime owner 不可用"));
+        let fresh = self.reconnect_after_failure(&client).await?;
+
+        if is_l0_pure_read_request(&request) {
+            let retry_resp = fresh
+                .dispatch_with_idempotency(
+                    &CallerContext::HumanUi,
+                    project_dir,
+                    request.clone(),
+                    clean_idem,
+                )
+                .await?;
+            if !retry_resp.envelope.ok
+                && retry_resp
+                    .envelope
+                    .error
+                    .as_ref()
+                    .is_some_and(|e| e.code == ErrorCode::AuthHumanApprovalRequired)
+                && let Some(handed_off) = self.try_idle_handoff_if_unauthorized(&fresh).await
+            {
+                let h_resp = handed_off
+                    .dispatch_with_idempotency(
+                        &CallerContext::HumanUi,
+                        project_dir,
+                        request,
+                        clean_idem,
+                    )
+                    .await?;
+                return Ok(h_resp.envelope);
+            }
+            return Ok(retry_resp.envelope);
+        }
+
+        // F-06: Mutating L1/L2/L3 command — NEVER blindly replay!
+        // Query `GET /v1/operations/by-idempotency-key/{key}` directly (no 200-row limit)
+        // and reconcile Succeeded, Failed/Cancelled, and Running/Queued (wait up to 45s).
+        if let Some(key) = clean_idem
+            && request.descriptor().idempotency_mode == IdempotencyMode::IdempotentWithKey
+            && let Ok(Some(existing)) = fresh.get_operation_by_idempotency_key(key).await
+            && existing.command_id == request.command_id()
+        {
+            return match existing.state {
+                OperationState::Succeeded
+                | OperationState::Failed
+                | OperationState::Cancelled
+                | OperationState::Unknown => Ok(reconstruct_envelope_from_operation(&existing)),
+                OperationState::Running | OperationState::Queued => {
+                    match fresh.wait_operation(&existing.operation_id, 45_000).await {
+                        Ok(waited) => Ok(reconstruct_envelope_from_operation(&waited.operation)),
+                        Err(_) => Ok(reconstruct_envelope_from_operation(&existing)),
+                    }
+                }
+            };
+        }
+
+        Err(CommandError {
+            code: ErrorCode::OwnerUnavailable,
+            message: format!(
+                "runtime owner 连接中断并已重新连接到新实例 ({})；为避免重复副作用，写操作 `{}` 未自动重放（原错误：{}）",
+                fresh.daemon_info().instance_id,
+                request.command_id(),
+                orig_err.message
+            ),
+            hint: "桌面端已自动完成重连并触发状态重同步，请确认当前项目状态后再决定是否重新发起该写操作。"
+                .to_string(),
+            retryable: true,
+            trace_id: None,
+        })
+    }
+
+    pub async fn l3_pending(&self) -> Result<Vec<L3PendingRequest>, CommandError> {
+        let client = self.get_client().await?;
+        match client.l3_pending().await {
+            Ok(v) => Ok(v),
+            Err(err) if is_owner_unavailable_or_transport_err(&err) => {
+                let fresh = self.reconnect_after_failure(&client).await?;
+                fresh.l3_pending().await
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub async fn l3_approve(&self, request_id: &str, ttl_secs: u64) -> Result<String, CommandError> {
+        let client = self.get_client().await?;
+        match client.l3_approve(request_id, ttl_secs).await {
+            Ok(t) => Ok(t),
+            Err(err) if err.code == ErrorCode::AuthHumanApprovalRequired => {
+                if let Some(fresh) = self.try_idle_handoff_if_unauthorized(&client).await {
+                    fresh.l3_approve(request_id, ttl_secs).await
+                } else {
+                    Err(err)
+                }
+            }
+            Err(err) if is_owner_unavailable_or_transport_err(&err) => {
+                let _ = self.reconnect_after_failure(&client).await;
+                Err(err)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub async fn l3_issue_ticket(
+        &self,
+        project_dir: Option<&Path>,
+        request: &CommandRequest,
+        ttl_secs: u64,
+    ) -> Result<String, CommandError> {
+        let client = self.get_client().await?;
+        match client.l3_issue_ticket(project_dir, request, ttl_secs).await {
+            Ok(t) => Ok(t),
+            Err(err) if err.code == ErrorCode::AuthHumanApprovalRequired => {
+                if let Some(fresh) = self.try_idle_handoff_if_unauthorized(&client).await {
+                    fresh.l3_issue_ticket(project_dir, request, ttl_secs).await
+                } else {
+                    Err(err)
+                }
+            }
+            Err(err) if is_owner_unavailable_or_transport_err(&err) => {
+                let _ = self.reconnect_after_failure(&client).await;
+                Err(err)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub async fn list_operations(
+        &self,
+        project_dir: Option<&str>,
+        active_only: bool,
+    ) -> Result<Vec<OperationRecord>, CommandError> {
+        let client = self.get_client().await?;
+        let pid = resolve_project_id_for_operations(project_dir);
+        match client.list_operations(pid.as_deref(), active_only).await {
+            Ok(ops) => Ok(ops),
+            Err(err) if is_owner_unavailable_or_transport_err(&err) => {
+                let fresh = self.reconnect_after_failure(&client).await?;
+                fresh.list_operations(pid.as_deref(), active_only).await
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub async fn cancel_operation(&self, operation_id: &str) -> Result<OperationRecord, CommandError> {
+        let client = self.get_client().await?;
+        match client.cancel_operation(operation_id).await {
+            Ok(op) => Ok(op),
+            Err(err) if is_owner_unavailable_or_transport_err(&err) => {
+                let _ = self.reconnect_after_failure(&client).await;
+                Err(err)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub async fn list_run_targets(&self, project_dir: &str) -> Result<Vec<RunTargetDef>, CommandError> {
+        let client = self.get_client().await?;
+        match client.list_run_targets(project_dir).await {
+            Ok(v) => Ok(v),
+            Err(err) if is_owner_unavailable_or_transport_err(&err) => {
+                let fresh = self.reconnect_after_failure(&client).await?;
+                fresh.list_run_targets(project_dir).await
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub async fn list_workspace_services(
+        &self,
+        project_dir: &str,
+    ) -> Result<Vec<WorkspaceServiceSummary>, CommandError> {
+        let client = self.get_client().await?;
+        match client.list_workspace_services(project_dir).await {
+            Ok(v) => Ok(v),
+            Err(err) if is_owner_unavailable_or_transport_err(&err) => {
+                let fresh = self.reconnect_after_failure(&client).await?;
+                fresh.list_workspace_services(project_dir).await
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub async fn preview_start(
+        &self,
+        service_id: &str,
+        upstream_url: &str,
+        project_dir: Option<&str>,
+    ) -> Result<PreviewProxyInfo, CommandError> {
+        let client = self.get_client().await?;
+        match client.preview_start(service_id, upstream_url, project_dir).await {
+            Ok(v) => Ok(v),
+            Err(err) if is_owner_unavailable_or_transport_err(&err) => {
+                let _ = self.reconnect_after_failure(&client).await;
+                Err(err)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub async fn preview_stop(
+        &self,
+        service_id: &str,
+        project_dir: Option<&str>,
+    ) -> Result<PreviewProxyInfo, CommandError> {
+        let client = self.get_client().await?;
+        match client.preview_stop(service_id, project_dir).await {
+            Ok(v) => Ok(v),
+            Err(err) if is_owner_unavailable_or_transport_err(&err) => {
+                let _ = self.reconnect_after_failure(&client).await;
+                Err(err)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub async fn preview_telemetry(
+        &self,
+        service_id: &str,
+        project_dir: Option<&str>,
+    ) -> Result<Vec<PreviewTelemetryEvent>, CommandError> {
+        let client = self.get_client().await?;
+        match client.preview_telemetry(service_id, project_dir).await {
+            Ok(v) => Ok(v),
+            Err(err) if is_owner_unavailable_or_transport_err(&err) => {
+                let fresh = self.reconnect_after_failure(&client).await?;
+                fresh.preview_telemetry(service_id, project_dir).await
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// B6: Renew lease for an active `preview-proxy` instance (non-fatal if none active).
+    pub async fn preview_touch_lease(
+        &self,
+        service_id: &str,
+        project_dir: Option<&str>,
+    ) -> Result<bool, CommandError> {
+        let client = self.get_client().await?;
+        client.preview_touch_lease(service_id, project_dir).await
+    }
+
+    /// K22: Register a project directory with the single in-owner `ProjectWatcher`.
+    pub async fn watch_project(&self, project_dir: &str) -> Result<(), CommandError> {
+        let client = self.get_client().await?;
+        match client.watch_project(project_dir).await {
+            Ok(()) => Ok(()),
+            Err(err) if is_owner_unavailable_or_transport_err(&err) => {
+                let fresh = self.reconnect_after_failure(&client).await?;
+                fresh.watch_project(project_dir).await
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// K22: Unregister a project directory from the single in-owner `ProjectWatcher`.
+    pub async fn unwatch_project(&self, project_dir: &str) -> Result<bool, CommandError> {
+        let client_opt = {
+            let guard = self.client.read().await;
+            guard.clone()
+        };
+        let Some(client) = client_opt else {
+            return Ok(false);
+        };
+        client.unwatch_project(project_dir).await
+    }
+
+    pub async fn shutdown_if_spawned_and_idle(&self) {
+        if let Ok(mut sup) = self.supervisor.lock() {
+            sup.mark_stopped();
+        }
+        let watched = self
+            .watched_project_dir
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take());
+        let client_opt = {
+            let guard = self.client.read().await;
+            guard.clone()
+        };
+        if let Some(client) = client_opt {
+            if let Some(root) = watched {
+                let _ = client.unwatch_project(&root).await;
+            }
+            shutdown_desktop_owner_if_idle(&client).await;
+        }
+    }
+
+    /// T4-14 (REQ-35): Gracefully stop the local Owner and release the cached client
+    /// BEFORE invoking `update.install()` so replacement never races with an active writer
+    /// or leaves two competing Owner processes on restart.
+    pub async fn shutdown_for_upgrade(&self) -> bool {
+        if let Ok(mut sup) = self.supervisor.lock() {
+            sup.mark_stopped();
+        }
+        let watched = self
+            .watched_project_dir
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take());
+        let client_opt = {
+            let mut guard = self.client.write().await;
+            guard.take()
+        };
+        let Some(client) = client_opt else {
+            return !is_owner_lock_held(&self.profile_cfg.owner_lock_file);
+        };
+        if let Some(root) = watched {
+            let _ = client.unwatch_project(&root).await;
+        }
+        let shutdown_ok = tokio::time::timeout(Duration::from_secs(3), async {
+            if client.shutdown_if_idle().await.is_ok() {
+                for _ in 0..60 {
+                    if !is_owner_lock_held(&self.profile_cfg.owner_lock_file) {
+                        return true;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            }
+            !is_owner_lock_held(&self.profile_cfg.owner_lock_file)
+        })
+        .await
+        .unwrap_or(false);
+        shutdown_ok
+    }
+}
+
+/// Attach to an existing per-profile owner or spawn `wpmmcc-dev __owner`.
+/// If attached to an idle owner lacking `ui_secret`, shuts it down cleanly and respawns with `ui_secret`.
+/// If active operations exist on the pre-existing owner, stays attached without killing them.
+/// Fails closed with `ErrorCode::OwnerUnavailable` if `owner.lock` is held and `/health` fails/times out.
+pub async fn connect_or_spawn_desktop_owner(
+    profile_cfg: &ProfileConfig,
+    ui_secret: &str,
+    cli_bin_override: Option<&Path>,
+) -> Result<OwnerClient, CommandError> {
+    connect_or_spawn_desktop_owner_with_options(profile_cfg, ui_secret, cli_bin_override, false)
+        .await
+}
+
+pub async fn connect_or_spawn_desktop_owner_with_options(
+    profile_cfg: &ProfileConfig,
+    ui_secret: &str,
+    cli_bin_override: Option<&Path>,
+    safe_mode: bool,
+) -> Result<OwnerClient, CommandError> {
+    let client = OwnerClient::connect_or_spawn_with_options(
+        profile_cfg,
+        Some(ui_secret),
+        cli_bin_override,
+        safe_mode,
+    )
+    .await?;
+    if client.spawned_by_this_client() {
+        return Ok(client);
+    }
+
+    // Check whether the pre-existing owner accepts our in-memory `ui_secret`.
+    // Probing `l3_issue_ticket` with `BoardList` hits `check_ui_secret` before touching SQLite.
+    let probe = client
+        .l3_issue_ticket(None, &CommandRequest::BoardList, 5)
+        .await;
+    if let Err(err) = probe
+        && err.code == ErrorCode::AuthHumanApprovalRequired
+        && let Ok(active_ops) = client.list_operations(None, true).await
+        && active_ops.is_empty()
+        && client.shutdown_if_idle().await.is_ok()
+    {
+        for _ in 0..40 {
+            if !is_owner_lock_held(&profile_cfg.owner_lock_file) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        return OwnerClient::connect_or_spawn_with_options(
+            profile_cfg,
+            Some(ui_secret),
+            cli_bin_override,
+            safe_mode,
+        )
+        .await;
+    }
+
+    Ok(client)
+}
+
+async fn shutdown_desktop_owner_if_idle(client: &OwnerClient) {
+    if !client.spawned_by_this_client() {
+        return;
+    }
+    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+        if let Ok(active_ops) = client.list_operations(None, true).await
+            && active_ops.is_empty()
+            && client.shutdown_if_idle().await.is_ok()
+        {
+            for _ in 0..40 {
+                if !is_owner_lock_held(&client.profile().owner_lock_file) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }
+    })
+    .await;
+}
+
+fn resolve_project_id_for_operations(project_dir: Option<&str>) -> Option<String> {
+    let raw = project_dir.map(str::trim).filter(|s| !s.is_empty())?;
+    let manifest_path = Path::new(raw).join("wpmmcc.json");
+    if manifest_path.is_file()
+        && let Ok(text) = std::fs::read_to_string(&manifest_path)
+        && let Ok(proj) = serde_json::from_str::<WpmmccProject>(&text)
+    {
+        return Some(proj.project_id);
+    }
+    Some(raw.to_string())
+}
+
+/// K26: Refresh live `ProfileRuntimeInfo` from `ProfileConfig` + `storage-override.json`.
+pub fn refresh_profile_info(
+    profile_cfg: &ProfileConfig,
+    store: &StdRwLock<ProfileRuntimeInfo>,
+    migrated_runtimes_dir: Option<&str>,
+) -> ProfileRuntimeInfo {
+    if let Some(dir) = migrated_runtimes_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        profile_cfg.set_effective_runtimes_dir(PathBuf::from(dir));
+    } else if let Ok(raw) = std::fs::read_to_string(profile_cfg.data_dir.join("storage-override.json"))
+        && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw)
+        && let Some(dir) = parsed
+            .get("runtimes_dir")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        profile_cfg.set_effective_runtimes_dir(PathBuf::from(dir));
+    }
+    let fresh = profile_cfg.to_runtime_info();
+    if let Ok(mut guard) = store.write() {
+        *guard = fresh.clone();
+    }
+    fresh
+}
+
+pub struct AppState {
+    pub owner: OwnerManager,
+    pub profile_info: Arc<StdRwLock<ProfileRuntimeInfo>>,
+    pub shell_logger: DesktopShellLogger,
+    pub event_pump_task: StdMutex<Option<tauri::async_runtime::JoinHandle<()>>>,
+    pub auth_callback_cancel: StdMutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    #[cfg(any(test, debug_assertions, feature = "ui-e2e"))]
+    pub ui_e2e_report_path: Option<PathBuf>,
+    #[cfg(any(test, debug_assertions, feature = "ui-e2e"))]
+    pub native_window_meta: StdMutex<Option<serde_json::Value>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, specta::Type)]
+pub struct DeeplinkAuthPayload {
+    pub api_url: String,
+    pub email: String,
+    pub token: String,
+    #[serde(default)]
+    pub code: Option<String>,
+}
+
+/// Payload emitted via `"wpmmcc-oauth-callback"` when an external MCP connector OAuth2 PKCE
+/// callback (`wpmmcc://oauth/callback` or `wpmmcc-dev://oauth/callback`) arrives.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DeeplinkOauthCallbackPayload {
+    pub code: Option<String>,
+    pub state: Option<String>,
+    pub error: Option<String>,
+    pub error_description: Option<String>,
+    pub platform_id: Option<String>,
+    pub raw_url: String,
+}
+
+/// K30 / B5: Event emitted to React when the loopback HTTP PKCE callback completes.
+/// Never triggers silent login; React MUST display ConfirmL3Modal first.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, specta::Type)]
+pub struct CloudAuthCallbackPayload {
+    pub code: String,
+    pub code_verifier: String,
+    pub api_url: String,
+    pub source: String,
+    pub allow_custom_api_url: bool,
+}
+
+/// K30 / B5: Returned by `start_desktop_cloud_auth` so UI opens web-portal with PKCE params.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, specta::Type)]
+pub struct DesktopCloudAuthStartDto {
+    pub callback_url: String,
+    pub code_challenge: String,
+    pub state: String,
+    pub api_base_url: String,
+    pub authorize_url: String,
+    pub expires_in_secs: u32,
+}
+
+#[derive(Debug, Clone, serde::Serialize, specta::Type)]
+pub struct WorkspaceServiceBrief {
+    pub id: String,
+    pub label: String,
+    pub provider: String,
+    pub port: Option<u32>,
+    pub health_url: Option<String>,
+}
+
+impl From<WorkspaceServiceSummary> for WorkspaceServiceBrief {
+    fn from(s: WorkspaceServiceSummary) -> Self {
+        Self {
+            id: s.id,
+            label: s.label,
+            provider: s.provider,
+            port: s.port,
+            health_url: s.health_url,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, specta::Type)]
+pub struct UpdaterCandidateMeta {
+    pub component: String,
+    pub channel: String,
+    pub target: String,
+    pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_number: Option<String>,
+    #[serde(default)]
+    pub sha256: String,
+    #[serde(default)]
+    #[specta(type = Number)]
+    pub revision_seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
+    #[serde(default)]
+    pub revoked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct UpdaterInstallLock {
+    pub version: String,
+    #[serde(default)]
+    pub build_number: Option<String>,
+    #[serde(default)]
+    pub sha256: String,
+    #[serde(default)]
+    pub revision_seq: Option<u64>,
+    #[serde(default)]
+    pub expires_at: Option<String>,
+    #[serde(default)]
+    pub last_seen_revision_seq: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, specta::Type)]
+#[serde(tag = "code")]
+pub enum UpdaterLockError {
+    #[serde(rename = "UPDATE_REVOKED")]
+    UpdateRevoked {
+        version: String,
+        detail: String,
+    },
+    #[serde(rename = "UPDATE_MANIFEST_EXPIRED")]
+    UpdateManifestExpired {
+        expires_at: String,
+        now: String,
+        detail: String,
+    },
+    #[serde(rename = "UPDATE_REPLAY_REJECTED")]
+    UpdateReplayRejected {
+        #[specta(type = Number)]
+        last_seen_revision_seq: u64,
+        #[specta(type = Number)]
+        fetched_revision_seq: u64,
+        detail: String,
+    },
+    #[serde(rename = "UPDATE_CANDIDATE_CHANGED")]
+    UpdateCandidateChanged {
+        expected_version: String,
+        actual_version: String,
+        expected_sha256: String,
+        actual_sha256: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_build_number: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        actual_build_number: Option<String>,
+        detail: String,
+    },
+}
+
+impl UpdaterLockError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::UpdateRevoked { .. } => "UPDATE_REVOKED",
+            Self::UpdateManifestExpired { .. } => "UPDATE_MANIFEST_EXPIRED",
+            Self::UpdateReplayRejected { .. } => "UPDATE_REPLAY_REJECTED",
+            Self::UpdateCandidateChanged { .. } => "UPDATE_CANDIDATE_CHANGED",
+        }
+    }
+
+    pub fn detail(&self) -> &str {
+        match self {
+            Self::UpdateRevoked { detail, .. }
+            | Self::UpdateManifestExpired { detail, .. }
+            | Self::UpdateReplayRejected { detail, .. }
+            | Self::UpdateCandidateChanged { detail, .. } => detail,
+        }
+    }
+}
+
+impl std::fmt::Display for UpdaterLockError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.code(), self.detail())
+    }
+}
+
+impl std::error::Error for UpdaterLockError {}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, specta::Type)]
+pub struct PendingUpgradeVerification {
+    pub target_version: String,
+    pub target_sha256: String,
+    pub previous_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_build_number: Option<String>,
+    #[serde(default)]
+    #[specta(type = Number)]
+    pub target_revision_seq: u64,
+    pub staged_at: String,
+    /// T4-14: Stage recorded BEFORE `update.install()` (`"staged_before_install"` -> `"installed_pending_restart"`).
+    #[serde(default)]
+    pub stage: String,
+    /// T4-14: Whether local Owner stopped cleanly before invoking package replacement.
+    #[serde(default)]
+    pub owner_stopped_before_install: bool,
+    /// T4-14: Pre-upgrade recovery / backup directory hint persisted before replacement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_hint_dir: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, specta::Type)]
+pub struct UpgradeVerificationOutcome {
+    /// `"none"` | `"upgraded_ok"` | `"pending_restart"` | `"version_mismatch"` | `"health_check_failed_rollback_eligible"` | `"health_check_failed_readonly_recovery"`
+    pub state: String,
+    pub running_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_version: Option<String>,
+    pub verified_at: String,
+    pub detail: String,
+    /// T4-14: True when post-upgrade health check failed and writes must stay frozen in recovery mode.
+    #[serde(default)]
+    pub readonly_recovery_required: bool,
+    /// T4-14: When health check failed, whether previous binary is schema-compatible for safe rollback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollback_compatible: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, specta::Type)]
+pub struct UpdaterProgressEventDto {
+    /// `"checking"` | `"downloading"` | `"verifying_signature"` | `"installing"` | `"pending_restart"` | `"failed"`
+    pub stage: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub downloaded_bytes: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_bytes: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub percent: Option<u32>,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, specta::Type)]
+pub struct UpdateCheckDto {
+    pub current_version: String,
+    pub update_available: bool,
+    pub latest_version: Option<String>,
+    pub endpoint_configured: bool,
+    pub detail: String,
+    /// D03 structured status: `"update_available"` | `"up_to_date"` | `"source_unavailable"` | `"revoked"`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate: Option<UpdaterCandidateMeta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_upgrade: Option<UpgradeVerificationOutcome>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, specta::Type)]
+pub struct UpdateInstallDto {
+    pub installed: bool,
+    pub version: Option<String>,
+    pub detail: String,
+    /// D03 stage: `"checking"` | `"downloading"` | `"verifying_signature"` | `"installing"` | `"pending_restart"` | `"failed"` | `"up_to_date"`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_build_number: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual_build_number: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual_candidate: Option<UpdaterCandidateMeta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_restart: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upgraded_ok: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification_file: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, specta::Type)]
+pub struct L3PendingRequestDto {
+    pub request_id: String,
+    pub command_id: String,
+    pub project_dir: Option<String>,
+    pub project_scope: String,
+    pub params_sha256: String,
+    pub request_json: String,
+    #[specta(type = Number)]
+    pub created_at_ms: i64,
+    #[specta(type = Number)]
+    pub expires_at_ms: i64,
+    pub status: String,
+}
+
+impl From<L3PendingRequest> for L3PendingRequestDto {
+    fn from(req: L3PendingRequest) -> Self {
+        Self {
+            request_id: req.request_id,
+            command_id: req.command_id,
+            project_dir: req.project_dir,
+            project_scope: req.project_scope,
+            params_sha256: req.params_sha256,
+            request_json: req.request_json,
+            created_at_ms: req.created_at_ms,
+            expires_at_ms: req.expires_at_ms,
+            status: req.status,
+        }
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, specta::Type)]
+pub struct L3ApprovalTicketDto {
+    pub ok: bool,
+    pub request_id: Option<String>,
+    pub ticket: String,
+    #[specta(type = Number)]
+    pub ttl_secs: u64,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, specta::Type)]
+#[serde(transparent)]
+pub struct JsonPayload(#[specta(type = Unknown)] pub serde_json::Value);
+
+/// Concrete non-generic envelope for `run_hardware_doctor` so `tauri-specta` emits exact TS types.
+#[derive(serde::Serialize, specta::Type)]
+pub struct HardwareDoctorResponse {
+    pub protocol_version: String,
+    pub ok: bool,
+    pub command_id: String,
+    pub project_id: Option<String>,
+    pub advisory_warnings: Vec<AdvisoryWarning>,
+    pub data: Option<HardwareReport>,
+    pub error: Option<CommandError>,
+    pub meta: ResponseMeta,
+}
+
+/// Concrete non-generic envelope for `dispatch_command` so `tauri-specta` emits exact TS types.
+#[derive(serde::Serialize, specta::Type)]
+pub struct DynamicCommandResponse {
+    pub protocol_version: String,
+    pub ok: bool,
+    pub command_id: String,
+    pub project_id: Option<String>,
+    pub advisory_warnings: Vec<AdvisoryWarning>,
+    pub data: Option<JsonPayload>,
+    pub error: Option<CommandError>,
+    pub meta: ResponseMeta,
+}
+
+#[tauri::command]
+#[specta::specta]
+fn get_profile_info(state: tauri::State<'_, AppState>) -> ProfileRuntimeInfo {
+    refresh_profile_info(&state.owner.profile_cfg, &state.profile_info, None)
+}
+
+#[tauri::command]
+#[specta::specta]
+fn get_owner_status(state: tauri::State<'_, AppState>) -> OwnerStatusDto {
+    state.owner.get_status()
+}
+
+#[tauri::command]
+#[specta::specta]
+async fn restart_owner(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    safe_mode: bool,
+) -> Result<OwnerStatusDto, String> {
+    state.shell_logger.log_line(
+        "INFO",
+        "supervisor",
+        &format!("manual restart_owner requested (safe_mode={safe_mode})"),
+    );
+    match state.owner.restart(safe_mode).await {
+        Ok(status) => {
+            let _ = app.emit("wpmmcc://owner-status", status.clone());
+            Ok(status)
+        }
+        Err(err) => {
+            let status = state.owner.get_status();
+            let _ = app.emit("wpmmcc://owner-status", status);
+            state.shell_logger.log_line(
+                "ERROR",
+                "supervisor",
+                &format!("manual restart_owner failed: {}", err.message),
+            );
+            Err(err.message)
+        }
+    }
+}
+
+fn read_redacted_log_tail(path: &Path, max_lines: usize, max_bytes: usize) -> Vec<String> {
+    let Ok(raw) = std::fs::read(path) else {
+        return vec![];
+    };
+    let slice = if raw.len() > max_bytes {
+        &raw[raw.len() - max_bytes..]
+    } else {
+        &raw[..]
+    };
+    let text = String::from_utf8_lossy(slice);
+    let redacted = wpmmcc_env_providers::redact_secrets(&text);
+    let mut lines: Vec<String> = redacted.lines().map(ToString::to_string).collect();
+    if lines.len() > max_lines {
+        let start = lines.len() - max_lines;
+        lines = lines.split_off(start);
+    }
+    lines
+}
+
+/// A10: Owner-down fallback diagnostics bundle writer usable even when Owner is dead or in `error` state.
+pub fn export_fallback_diagnostics_inner(
+    profile_cfg: &ProfileConfig,
+    profile_info: &ProfileRuntimeInfo,
+    owner_status: &OwnerStatusDto,
+    shell_logger: &DesktopShellLogger,
+) -> Result<String, String> {
+    std::fs::create_dir_all(&profile_cfg.logs_dir)
+        .map_err(|e| format!("无法创建日志目录 {}: {e}", profile_cfg.logs_dir.display()))?;
+
+    let ts = chrono::Utc::now().format("%Y%m%dT%H%M%SZ");
+    let unique = &Uuid::new_v4().simple().to_string()[..8];
+    let out_path = profile_cfg
+        .logs_dir
+        .join(format!("fallback-diagnostics-{ts}-{unique}.json"));
+
+    let shell_log_tail = read_redacted_log_tail(&shell_logger.active_log_path(), 200, 64 * 1024);
+    let owner_log_tail = read_redacted_log_tail(&profile_cfg.logs_dir.join("owner.log"), 150, 32 * 1024);
+    let redacted_last_error = owner_status
+        .last_error
+        .as_deref()
+        .map(wpmmcc_env_providers::redact_secrets);
+
+    let trace_id = wpmmcc_protocol::channel::generate_trace_id();
+    let payload = serde_json::json!({
+        "mode": "fallback_shell_diagnostics",
+        "degraded": true,
+        "incomplete": true,
+        "degraded_reasons": ["owner_unavailable_fallback"],
+        "trace_id": trace_id,
+        "generated_at": chrono::Utc::now().to_rfc3339(),
+        "os": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
+        "profile_info": profile_info,
+        "owner_status": {
+            "state": owner_status.state,
+            "safe_mode": owner_status.safe_mode,
+            "recent_restarts": owner_status.recent_restarts,
+            "max_restarts_per_window": owner_status.max_restarts_per_window,
+            "last_error": redacted_last_error,
+            "instance_id": owner_status.instance_id,
+            "epoch": owner_status.epoch,
+        },
+        "daemon_file_exists": profile_cfg.daemon_file.is_file(),
+        "owner_lock_held": is_owner_lock_held(&profile_cfg.owner_lock_file),
+        "desktop_shell_log_tail": shell_log_tail,
+        "owner_log_tail": owner_log_tail,
+    });
+
+    let serialized = serde_json::to_string_pretty(&payload)
+        .map_err(|e| format!("序列化降级诊断包失败: {e}"))?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(&out_path)
+        .map_err(|e| format!("创建降级诊断包失败 ({}): {e}", out_path.display()))?;
+    file.write_all(serialized.as_bytes())
+        .and_then(|_| file.flush())
+        .map_err(|e| format!("写入降级诊断包失败 ({}): {e}", out_path.display()))?;
+
+    let out_str = out_path.to_string_lossy().to_string();
+    shell_logger.log_line(
+        "INFO",
+        "diagnostics",
+        &format!("exported fallback diagnostics bundle to {out_str}"),
+    );
+    Ok(out_str)
+}
+
+#[tauri::command]
+#[specta::specta]
+async fn export_fallback_diagnostics(state: tauri::State<'_, AppState>) -> Result<String, String> {
+    let profile_info = refresh_profile_info(&state.owner.profile_cfg, &state.profile_info, None);
+    let owner_status = state.owner.get_status();
+    let profile_cfg = state.owner.profile_cfg.clone();
+    let shell_logger = state.shell_logger.clone();
+    tokio::task::spawn_blocking(move || {
+        export_fallback_diagnostics_inner(&profile_cfg, &profile_info, &owner_status, &shell_logger)
+    })
+    .await
+    .map_err(|e| format!("导出降级诊断包任务异常: {e}"))?
+}
+
+async fn run_hardware_doctor_inner(owner: &OwnerManager) -> HardwareDoctorResponse {
+    let raw: CommandEnvelope<serde_json::Value> = match owner
+        .dispatch_human_ui(None, CommandRequest::HwDoctor)
+        .await
+    {
+        Ok(env) => env,
+        Err(err) => CommandEnvelope::failure("hw.doctor", None, err, ResponseMeta::default()),
+    };
+    let data = raw
+        .data
+        .and_then(|v| serde_json::from_value::<HardwareReport>(v).ok());
+    HardwareDoctorResponse {
+        protocol_version: raw.protocol_version,
+        ok: raw.ok && data.is_some(),
+        command_id: raw.command_id,
+        project_id: raw.project_id,
+        advisory_warnings: raw.advisory_warnings,
+        data,
+        error: raw.error,
+        meta: raw.meta,
+    }
+}
+
+async fn dispatch_command_inner(
+    owner: &OwnerManager,
+    profile_info_store: Option<&StdRwLock<ProfileRuntimeInfo>>,
+    shell_logger: Option<&DesktopShellLogger>,
+    project_dir: Option<String>,
+    request: CommandRequest,
+    idempotency_key: Option<String>,
+) -> DynamicCommandResponse {
+    let path_opt = project_dir
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from);
+    let is_hw_migrate = matches!(request, CommandRequest::HwMigrateStorage { .. });
+    let command_id = request.command_id().to_string();
+
+    // T5-10 (REQ-36): `uninstall.execute` must stop the per-profile Owner daemon BEFORE
+    // executing in-process; routing it *through* Owner would deadlock on its own `owner.lock`
+    // and active dispatch slot (`ResourceBusy`). Only shut down Owner after verifying the
+    // caller confirmed stop and supplied a valid preview `plan_sha256`.
+    let raw = if let CommandRequest::UninstallExecute {
+        ref plan_sha256,
+        include_profile_data,
+        include_keychain_entries,
+        include_agent_mcp_cleanup,
+        include_webview_cache,
+        confirm_stop_owner,
+        ..
+    } = request
+    {
+        let local_bus = wpmmcc_core_bus::CommandBus::new(owner.profile_cfg.clone());
+        let trimmed_sha = plan_sha256.trim();
+        if confirm_stop_owner && !trimmed_sha.is_empty() {
+            let preview_env = local_bus
+                .dispatch(
+                    &wpmmcc_core_bus::CallerContext::HumanUi,
+                    path_opt.as_deref(),
+                    CommandRequest::UninstallPreview {
+                        include_profile_data,
+                        include_keychain_entries,
+                        include_agent_mcp_cleanup,
+                        include_webview_cache,
+                    },
+                )
+                .await;
+            let preview_sha = preview_env
+                .data
+                .as_ref()
+                .and_then(|d| d.get("plan_sha256"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if preview_sha == trimmed_sha {
+                let _ = owner.shutdown_for_upgrade().await;
+            }
+        }
+        local_bus
+            .dispatch(
+                &wpmmcc_core_bus::CallerContext::HumanUi,
+                path_opt.as_deref(),
+                request,
+            )
+            .await
+    } else {
+        // F-06: Preserve caller-supplied user-intent idempotency key; generate a per-call key
+        // for idempotent mutating commands when omitted so reconnect reconciliation always works.
+        let effective_idem = idempotency_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| {
+                if !is_l0_pure_read_request(&request)
+                    && request.descriptor().idempotency_mode == IdempotencyMode::IdempotentWithKey
+                {
+                    Some(format!("ui_{}", Uuid::new_v4().simple()))
+                } else {
+                    None
+                }
+            });
+
+        match owner
+            .dispatch_human_ui_with_idempotency(
+                path_opt.as_deref(),
+                request,
+                effective_idem.as_deref(),
+            )
+            .await
+        {
+            Ok(env) => {
+                if !env.ok
+                    && let Some(ref err) = env.error
+                    && matches!(err.code, ErrorCode::OwnerUnavailable | ErrorCode::InternalError)
+                    && let Some(logger) = shell_logger
+                {
+                    logger.log_line(
+                        "ERROR",
+                        "ipc",
+                        &format!("command `{command_id}` failed [{:?}]: {}", err.code, err.message),
+                    );
+                }
+                if is_hw_migrate
+                    && env.ok
+                    && let Some(store) = profile_info_store
+                {
+                    let migrated_dir = env
+                        .data
+                        .as_ref()
+                        .and_then(|d| d.get("new_runtimes_dir"))
+                        .and_then(|v| v.as_str());
+                    let _ = refresh_profile_info(&owner.profile_cfg, store, migrated_dir);
+                }
+                env
+            }
+            Err(mut err) => {
+                let tid = err
+                    .trace_id
+                    .clone()
+                    .unwrap_or_else(wpmmcc_protocol::channel::generate_trace_id);
+                err.trace_id = Some(tid.clone());
+                if let Some(logger) = shell_logger {
+                    logger.log_line(
+                        "ERROR",
+                        "ipc",
+                        &format!(
+                            "dispatch `{command_id}` trace={tid} IPC error [{:?}]: {}",
+                            err.code, err.message
+                        ),
+                    );
+                }
+                CommandEnvelope::failure(
+                    command_id,
+                    None,
+                    err,
+                    ResponseMeta {
+                        trace_id: Some(tid),
+                        ..ResponseMeta::default()
+                    },
+                )
+            }
+        }
+    };
+    DynamicCommandResponse {
+        protocol_version: raw.protocol_version,
+        ok: raw.ok,
+        command_id: raw.command_id,
+        project_id: raw.project_id,
+        advisory_warnings: raw.advisory_warnings,
+        data: raw.data.map(JsonPayload),
+        error: raw.error,
+        meta: raw.meta,
+    }
+}
+
+fn validate_registered_or_valid_project_dir(project_dir: &str) -> Option<PathBuf> {
+    let trimmed = project_dir.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let canon = std::fs::canonicalize(Path::new(trimmed)).ok()?;
+    if !canon.is_dir() {
+        return None;
+    }
+    let manifest = canon.join("wpmmcc.json");
+    if !manifest.is_file() {
+        return None;
+    }
+    let canon_manifest = std::fs::canonicalize(&manifest).ok()?;
+    if !canon_manifest.starts_with(&canon) || !canon_manifest.is_file() {
+        return None;
+    }
+    Some(canon)
+}
+
+async fn list_run_targets_inner(owner: &OwnerManager, project_dir: &str) -> Vec<RunTargetDef> {
+    if project_dir.trim().is_empty() {
+        return vec![];
+    }
+    owner.list_run_targets(project_dir).await.unwrap_or_default()
+}
+
+async fn list_workspace_services_inner(
+    owner: &OwnerManager,
+    project_dir: &str,
+) -> Vec<WorkspaceServiceBrief> {
+    if project_dir.trim().is_empty() {
+        return vec![];
+    }
+    owner
+        .list_workspace_services(project_dir)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(WorkspaceServiceBrief::from)
+        .collect()
+}
+
+#[tauri::command]
+#[specta::specta]
+async fn get_owner_handshake(
+    state: tauri::State<'_, AppState>,
+) -> Result<ProtocolHandshake, CommandError> {
+    state.owner.handshake().await
+}
+
+#[tauri::command]
+#[specta::specta]
+async fn list_operations(
+    state: tauri::State<'_, AppState>,
+    project_dir: Option<String>,
+    active_only: bool,
+) -> Result<Vec<OperationRecord>, CommandError> {
+    state
+        .owner
+        .list_operations(project_dir.as_deref(), active_only)
+        .await
+}
+
+#[tauri::command]
+#[specta::specta]
+async fn cancel_operation(
+    state: tauri::State<'_, AppState>,
+    operation_id: String,
+) -> Result<OperationRecord, CommandError> {
+    state.owner.cancel_operation(&operation_id).await
+}
+
+#[tauri::command]
+#[specta::specta]
+async fn run_hardware_doctor(state: tauri::State<'_, AppState>) -> Result<HardwareDoctorResponse, String> {
+    Ok(run_hardware_doctor_inner(&state.owner).await)
+}
+
+#[tauri::command]
+#[specta::specta]
+async fn dispatch_command(
+    state: tauri::State<'_, AppState>,
+    project_dir: Option<String>,
+    request: CommandRequest,
+    idempotency_key: Option<String>,
+) -> Result<DynamicCommandResponse, String> {
+    Ok(dispatch_command_inner(
+        &state.owner,
+        Some(&state.profile_info),
+        Some(&state.shell_logger),
+        project_dir,
+        request,
+        idempotency_key,
+    )
+    .await)
+}
+
+#[tauri::command]
+#[specta::specta]
+async fn data_connection_grants_list(
+    state: tauri::State<'_, AppState>,
+    workspace_id: Option<String>,
+    app_id: Option<String>,
+) -> Result<DynamicCommandResponse, String> {
+    Ok(dispatch_command_inner(
+        &state.owner,
+        Some(&state.profile_info),
+        Some(&state.shell_logger),
+        None,
+        CommandRequest::DataConnectionGrantsList {
+            workspace_id,
+            app_id,
+        },
+        None,
+    )
+    .await)
+}
+
+#[tauri::command]
+#[specta::specta]
+async fn data_connection_grant_revoke(
+    state: tauri::State<'_, AppState>,
+    workspace_id: Option<String>,
+    grant_id: String,
+) -> Result<DynamicCommandResponse, String> {
+    Ok(dispatch_command_inner(
+        &state.owner,
+        Some(&state.profile_info),
+        Some(&state.shell_logger),
+        None,
+        CommandRequest::DataConnectionGrantRevoke {
+            workspace_id,
+            grant_id,
+        },
+        None,
+    )
+    .await)
+}
+
+#[tauri::command]
+#[specta::specta]
+async fn list_run_targets(
+    state: tauri::State<'_, AppState>,
+    project_dir: String,
+) -> Result<Vec<RunTargetDef>, String> {
+    Ok(list_run_targets_inner(&state.owner, &project_dir).await)
+}
+
+#[tauri::command]
+#[specta::specta]
+async fn list_workspace_services(
+    state: tauri::State<'_, AppState>,
+    project_dir: String,
+) -> Result<Vec<WorkspaceServiceBrief>, String> {
+    Ok(list_workspace_services_inner(&state.owner, &project_dir).await)
+}
+
+#[tauri::command]
+#[specta::specta]
+async fn pick_directory(app: tauri::AppHandle) -> Result<Option<String>, String> {
+    let picked = tokio::task::spawn_blocking(move || {
+        app.dialog()
+            .file()
+            .blocking_pick_folder()
+            .and_then(|fp| fp.into_path().ok())
+            .map(|p| p.to_string_lossy().to_string())
+    })
+    .await
+    .map_err(|e| format!("打开文件夹选择框失败: {e}"))?;
+    Ok(picked)
+}
+
+#[tauri::command]
+#[specta::specta]
+async fn pick_file(app: tauri::AppHandle) -> Result<Option<String>, String> {
+    let picked = tokio::task::spawn_blocking(move || {
+        app.dialog()
+            .file()
+            .blocking_pick_file()
+            .and_then(|fp| fp.into_path().ok())
+            .map(|p| p.to_string_lossy().to_string())
+    })
+    .await
+    .map_err(|e| format!("打开文件选择框失败: {e}"))?;
+    Ok(picked)
+}
+
+#[tauri::command]
+#[specta::specta]
+fn parse_deeplink_auth(url: String) -> Option<DeeplinkAuthPayload> {
+    parse_deeplink_auth_url(&url)
+}
+
+/// Pure-Rust parser for external MCP connector OAuth2 PKCE callbacks:
+/// accepts `wpmmcc://oauth/callback` and `wpmmcc-dev://oauth/callback`.
+pub fn parse_deeplink_oauth_callback_url(raw: &str) -> Option<DeeplinkOauthCallbackPayload> {
+    let trimmed = raw.trim();
+    let rest = trimmed
+        .strip_prefix("wpmmcc://oauth/callback")
+        .or_else(|| trimmed.strip_prefix("wpmmcc-dev://oauth/callback"))?;
+    let query = rest.strip_prefix('?').or_else(|| rest.strip_prefix("/?"))?;
+    let mut code = None;
+    let mut state = None;
+    let mut error = None;
+    let mut error_description = None;
+    let mut platform_id = None;
+
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = pair.split_once('=')?;
+        let key = percent_decode(k.trim());
+        let val = percent_decode(v.trim());
+        if val.is_empty() {
+            continue;
+        }
+        match key.as_str() {
+            "code" => code = Some(val),
+            "state" => state = Some(val),
+            "error" => error = Some(val),
+            "error_description" => error_description = Some(val),
+            "platform_id" | "platform" => platform_id = Some(val),
+            _ => {}
+        }
+    }
+
+    if code.is_none() && error.is_none() {
+        return None;
+    }
+
+    Some(DeeplinkOauthCallbackPayload {
+        code,
+        state,
+        error,
+        error_description,
+        platform_id,
+        raw_url: trimmed.to_string(),
+    })
+}
+
+/// Pure-Rust parser supporting `wpmmcc://auth/callback`, `wpmmcc-dev://auth/callback`,
+/// AND `wpmmcc://oauth/callback` / `wpmmcc-dev://oauth/callback`.
+/// K30: Defaults missing `api_url` to official `https://api.wpmmcc.dev` (NEVER plaintext `http://127.0.0.1:8787`),
+/// and supports both 60s single-use `code` and legacy `token` parameters for confirmation-modal review.
+pub fn parse_deeplink_auth_url(raw: &str) -> Option<DeeplinkAuthPayload> {
+    let trimmed = raw.trim();
+    let rest = trimmed
+        .strip_prefix("wpmmcc://auth/callback")
+        .or_else(|| trimmed.strip_prefix("wpmmcc-dev://auth/callback"))
+        .or_else(|| trimmed.strip_prefix("wpmmcc://oauth/callback"))
+        .or_else(|| trimmed.strip_prefix("wpmmcc-dev://oauth/callback"))?;
+    let query = rest.strip_prefix('?').or_else(|| rest.strip_prefix("/?"))?;
+    let mut api_url = None;
+    let mut email = None;
+    let mut token = None;
+    let mut code = None;
+
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = pair.split_once('=')?;
+        let key = percent_decode(k.trim());
+        let val = percent_decode(v.trim());
+        if val.is_empty() {
+            continue;
+        }
+        match key.as_str() {
+            "api_url" => api_url = Some(val),
+            "email" => email = Some(val),
+            "token" => token = Some(val),
+            "code" => code = Some(val),
+            _ => {}
+        }
+    }
+
+    let resolved_api_url = api_url.unwrap_or_else(|| OFFICIAL_CLOUD_API_BASE_URL.to_string());
+    if let Some(exchange_code) = code {
+        return Some(DeeplinkAuthPayload {
+            api_url: resolved_api_url,
+            email: email.unwrap_or_default(),
+            token: String::new(),
+            code: Some(exchange_code),
+        });
+    }
+
+    Some(DeeplinkAuthPayload {
+        api_url: resolved_api_url,
+        email: email?,
+        token: token?,
+        code: None,
+    })
+}
+
+fn percent_decode(input: &str) -> String {
+    let mut bytes = Vec::with_capacity(input.len());
+    let raw = input.as_bytes();
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == b'%'
+            && i + 2 < raw.len()
+            && let (Some(h), Some(l)) = (hex_val(raw[i + 1]), hex_val(raw[i + 2]))
+        {
+            bytes.push((h << 4) | l);
+            i += 3;
+            continue;
+        }
+        if raw[i] == b'+' {
+            bytes.push(b' ');
+        } else {
+            bytes.push(raw[i]);
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn url_encode_query_component(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for &b in input.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn is_loopback_http_url(parsed: &tauri::Url) -> bool {
+    parsed.scheme() == "http"
+        && matches!(
+            parsed.host_str(),
+            Some("127.0.0.1" | "localhost" | "::1" | "[::1]")
+        )
+}
+
+/// K30 / B5: Validate cloud API URL against official HTTPS allowlist, optional custom HTTPS,
+/// or loopback in dev/test mode.
+pub fn validate_desktop_cloud_api_url(
+    raw: &str,
+    allow_custom_api_url: bool,
+    allow_loopback_dev: bool,
+) -> Result<String, String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err("云端 API 地址不能为空".to_string());
+    }
+    let parsed = tauri::Url::parse(trimmed)
+        .map_err(|e| format!("无效的云端 API 地址 `{trimmed}`: {e}"))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("云端 API 地址禁止内嵌用户名或密码凭据".to_string());
+    }
+    if trimmed.eq_ignore_ascii_case(OFFICIAL_CLOUD_API_BASE_URL) {
+        return Ok(OFFICIAL_CLOUD_API_BASE_URL.to_string());
+    }
+    if is_loopback_http_url(&parsed) {
+        if allow_loopback_dev || allow_custom_api_url {
+            return Ok(trimmed.to_string());
+        }
+        return Err(format!(
+            "当前模式禁止连接本地回环云端 API `{trimmed}`，请使用官方地址 `{OFFICIAL_CLOUD_API_BASE_URL}` 或启用自定义服务器开关"
+        ));
+    }
+    if !allow_custom_api_url {
+        return Err(format!(
+            "默认仅放行官方 HTTPS 云端 API（{OFFICIAL_CLOUD_API_BASE_URL}），已拒绝非官方地址 `{trimmed}`"
+        ));
+    }
+    if parsed.scheme() != "https" {
+        return Err(format!(
+            "自定义云端 API 地址必须使用 HTTPS 协议，已拒绝 `{trimmed}`"
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_web_portal_url(
+    raw: Option<&str>,
+    allow_custom_api_url: bool,
+    allow_loopback_dev: bool,
+) -> Result<String, String> {
+    let Some(trimmed) = raw.map(|s| s.trim().trim_end_matches('/')).filter(|s| !s.is_empty()) else {
+        return Ok(OFFICIAL_WEB_PORTAL_URL.to_string());
+    };
+    let parsed = tauri::Url::parse(trimmed)
+        .map_err(|e| format!("无效的官网登录门户地址 `{trimmed}`: {e}"))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("官网门户地址禁止内嵌凭据".to_string());
+    }
+    if trimmed.eq_ignore_ascii_case(OFFICIAL_WEB_PORTAL_URL) {
+        return Ok(OFFICIAL_WEB_PORTAL_URL.to_string());
+    }
+    if is_loopback_http_url(&parsed) && (allow_loopback_dev || allow_custom_api_url) {
+        return Ok(trimmed.to_string());
+    }
+    if parsed.scheme() == "https" && allow_custom_api_url {
+        return Ok(trimmed.to_string());
+    }
+    Err(format!(
+        "仅允许打开官方 HTTPS 登录门户（{OFFICIAL_WEB_PORTAL_URL}）或经显式允许的自定义 HTTPS/本地开发地址，已拒绝 `{trimmed}`"
+    ))
+}
+
+fn generate_pkce_verifier() -> Result<String, String> {
+    let rng = SystemRandom::new();
+    let mut buf = [0u8; 48];
+    rng.fill(&mut buf)
+        .map_err(|_| "生成 PKCE 随机数失败".to_string())?;
+    Ok(URL_SAFE_NO_PAD.encode(buf))
+}
+
+fn compute_pkce_s256_challenge(verifier: &str) -> String {
+    let digest = Sha256::digest(verifier.as_bytes());
+    URL_SAFE_NO_PAD.encode(digest)
+}
+
+fn generate_random_state() -> Result<String, String> {
+    let rng = SystemRandom::new();
+    let mut buf = [0u8; 32];
+    rng.fill(&mut buf)
+        .map_err(|_| "生成登录 state 随机数失败".to_string())?;
+    Ok(URL_SAFE_NO_PAD.encode(buf))
+}
+
+fn generate_random_alphanumeric(len: usize) -> Result<String, String> {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    let max_valid = (256usize / ALPHABET.len()) * ALPHABET.len();
+    let rng = SystemRandom::new();
+    let mut out = String::with_capacity(len);
+    let mut buf = [0u8; 64];
+    while out.len() < len {
+        rng.fill(&mut buf)
+            .map_err(|_| "生成回调 nonce 随机数失败".to_string())?;
+        for &b in &buf {
+            if (b as usize) < max_valid {
+                out.push(ALPHABET[(b as usize) % ALPHABET.len()] as char);
+                if out.len() == len {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+struct LoopbackAuthCallbackQuery {
+    #[serde(default)]
+    code: Option<String>,
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    api_url: Option<String>,
+}
+
+struct LoopbackAuthCallbackState {
+    expected_nonce: String,
+    expected_state: String,
+    code_verifier: String,
+    expected_api_base_url: String,
+    allow_custom_api_url: bool,
+    allow_loopback_dev: bool,
+    consumed: AtomicBool,
+    on_callback: Arc<dyn Fn(CloudAuthCallbackPayload) + Send + Sync>,
+    shutdown_tx: StdMutex<Option<tokio::sync::oneshot::Sender<()>>>,
+}
+
+fn auth_callback_html_response(status: StatusCode, title: &str, body_msg: &str) -> Response {
+    let html = format!(
+        "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\" /><title>{title}</title>\
+        <style>body{{font-family:-apple-system,BlinkMacSystemFont,sans-serif;background:#f8fafc;color:#0f172a;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;}}\
+        .card{{max-width:440px;background:#fff;border:1px solid #e2e8f0;border-radius:16px;padding:28px;box-shadow:0 8px 30px rgba(15,23,42,.06);}}\
+        h1{{font-size:18px;margin:0 0 10px 0;}}p{{font-size:14px;line-height:1.6;color:#475569;margin:0;}}</style></head>\
+        <body><div class=\"card\"><h1>{title}</h1><p>{body_msg}</p></div></body></html>"
+    );
+    let mut resp = (status, Html(html)).into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
+    resp
+}
+
+async fn handle_loopback_auth_callback(
+    State(state): State<Arc<LoopbackAuthCallbackState>>,
+    AxumPath(nonce): AxumPath<String>,
+    Query(query): Query<LoopbackAuthCallbackQuery>,
+) -> Response {
+    if !constant_time_str_eq(nonce.trim(), &state.expected_nonce) {
+        return auth_callback_html_response(
+            StatusCode::NOT_FOUND,
+            "无效的授权回调路径",
+            "未匹配到当前有效的登录会话，请回到 wpmmcc-dev 桌面端重新发起授权登录。",
+        );
+    }
+    let received_state = query.state.as_deref().map(str::trim).unwrap_or("");
+    if received_state.is_empty() || !constant_time_str_eq(received_state, &state.expected_state) {
+        return auth_callback_html_response(
+            StatusCode::BAD_REQUEST,
+            "登录状态校验失败 (state mismatch)",
+            "安全校验未通过，请求已被拦截。请回到 wpmmcc-dev 桌面端重新发起授权登录。",
+        );
+    }
+    let code = query.code.as_deref().map(str::trim).unwrap_or("");
+    if code.is_empty() {
+        return auth_callback_html_response(
+            StatusCode::BAD_REQUEST,
+            "缺少一次性登录换取码",
+            "回调参数缺少 code，请回到 wpmmcc-dev 桌面端重新发起授权登录。",
+        );
+    }
+    let resolved_api_url = match query.api_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw_api) => match validate_desktop_cloud_api_url(
+            raw_api,
+            state.allow_custom_api_url,
+            state.allow_loopback_dev,
+        ) {
+            Ok(valid) => valid,
+            Err(_) => {
+                return auth_callback_html_response(
+                    StatusCode::BAD_REQUEST,
+                    "拒绝非允许的云端 API 地址",
+                    "回调中的云端 API 地址不符合当前安全策略，请求已被拦截。",
+                );
+            }
+        },
+        None => state.expected_api_base_url.clone(),
+    };
+
+    if state.consumed.swap(true, Ordering::SeqCst) {
+        return auth_callback_html_response(
+            StatusCode::GONE,
+            "授权回调已失效",
+            "该一次性回调链接已被使用，请勿重复提交。",
+        );
+    }
+
+    (state.on_callback)(CloudAuthCallbackPayload {
+        code: code.to_string(),
+        code_verifier: state.code_verifier.clone(),
+        api_url: resolved_api_url,
+        source: "loopback".to_string(),
+        allow_custom_api_url: state.allow_custom_api_url,
+    });
+
+    if let Ok(mut guard) = state.shutdown_tx.lock()
+        && let Some(tx) = guard.take()
+    {
+        let _ = tx.send(());
+    }
+
+    auth_callback_html_response(
+        StatusCode::OK,
+        "请返回 wpmmcc-dev 桌面端确认登录",
+        "桌面端已收到一次性 PKCE 授权码，正在等待你在应用内确认目标服务器与账号后完成绑定。你可以安全关闭此浏览器标签页。",
+    )
+}
+
+async fn spawn_loopback_pkce_callback_server<F>(
+    api_base_url: String,
+    allow_custom_api_url: bool,
+    web_portal_url: Option<String>,
+    allow_loopback_dev: bool,
+    ttl: Duration,
+    on_callback: F,
+) -> Result<(DesktopCloudAuthStartDto, tokio::sync::oneshot::Sender<()>), String>
+where
+    F: Fn(CloudAuthCallbackPayload) + Send + Sync + 'static,
+{
+    let validated_api =
+        validate_desktop_cloud_api_url(&api_base_url, allow_custom_api_url, allow_loopback_dev)?;
+    let validated_portal =
+        validate_web_portal_url(web_portal_url.as_deref(), allow_custom_api_url, allow_loopback_dev)?;
+    let code_verifier = generate_pkce_verifier()?;
+    let code_challenge = compute_pkce_s256_challenge(&code_verifier);
+    let state_token = generate_random_state()?;
+    let nonce = generate_random_alphanumeric(24)?;
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| format!("无法绑定本机回环登录回调端口: {e}"))?;
+    let addr = listener
+        .local_addr()
+        .map_err(|e| format!("获取本机回环回调端口失败: {e}"))?;
+    let callback_url = format!("http://127.0.0.1:{}/auth/callback/{nonce}", addr.port());
+
+    let device_name = format!("wpmmcc-desktop-{}", std::env::consts::OS);
+    let authorize_url = format!(
+        "{validated_portal}/?desktop_callback={}&state={}&code_challenge={}&code_challenge_method=S256&device_name={}",
+        url_encode_query_component(&callback_url),
+        url_encode_query_component(&state_token),
+        url_encode_query_component(&code_challenge),
+        url_encode_query_component(&device_name),
+    );
+
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let cb_state = Arc::new(LoopbackAuthCallbackState {
+        expected_nonce: nonce,
+        expected_state: state_token.clone(),
+        code_verifier,
+        expected_api_base_url: validated_api.clone(),
+        allow_custom_api_url,
+        allow_loopback_dev,
+        consumed: AtomicBool::new(false),
+        on_callback: Arc::new(on_callback),
+        shutdown_tx: StdMutex::new(Some(done_tx)),
+    });
+
+    let router = Router::new()
+        .route("/auth/callback/{nonce}", get(handle_loopback_auth_callback))
+        .with_state(cb_state);
+
+    tokio::spawn(async move {
+        let shutdown = async move {
+            tokio::select! {
+                _ = done_rx => {
+                    // Brief grace window so HTTP 200 HTML flushes cleanly to browser before socket closes.
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+                _ = cancel_rx => {}
+                _ = tokio::time::sleep(ttl) => {}
+            }
+        };
+        let _ = axum::serve(listener, router)
+            .with_graceful_shutdown(shutdown)
+            .await;
+    });
+
+    Ok((
+        DesktopCloudAuthStartDto {
+            callback_url,
+            code_challenge,
+            state: state_token,
+            api_base_url: validated_api,
+            authorize_url,
+            expires_in_secs: ttl.as_secs().min(u64::from(u32::MAX)) as u32,
+        },
+        cancel_tx,
+    ))
+}
+
+#[tauri::command]
+#[specta::specta]
+async fn start_desktop_cloud_auth(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    api_base_url: String,
+    allow_custom_api_url: bool,
+    web_portal_url: Option<String>,
+) -> Result<DesktopCloudAuthStartDto, String> {
+    let allow_loopback_dev = cfg!(test)
+        || cfg!(debug_assertions)
+        || read_nonempty_env("WPMMCC_ALLOW_LOCAL_API_URL").as_deref() == Some("1");
+
+    // Cancel any previous pending loopback callback listener.
+    if let Ok(mut guard) = state.auth_callback_cancel.lock()
+        && let Some(prev_cancel) = guard.take()
+    {
+        let _ = prev_cancel.send(());
+    }
+
+    let app_for_cb = app.clone();
+    let logger_for_cb = state.shell_logger.clone();
+    let (dto, cancel_tx) = spawn_loopback_pkce_callback_server(
+        api_base_url,
+        allow_custom_api_url,
+        web_portal_url,
+        allow_loopback_dev,
+        Duration::from_secs(u64::from(CLOUD_AUTH_CALLBACK_TTL_SECS)),
+        move |payload| {
+            logger_for_cb.log_line(
+                "INFO",
+                "cloud-auth",
+                &format!(
+                    "received loopback PKCE callback for api_url={} (awaiting human confirmation)",
+                    payload.api_url
+                ),
+            );
+            let _ = app_for_cb.emit("wpmmcc://cloud-auth-callback", payload);
+            if let Some(window) = app_for_cb.get_webview_window("main") {
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+        },
+    )
+    .await?;
+
+    if let Ok(mut guard) = state.auth_callback_cancel.lock() {
+        *guard = Some(cancel_tx);
+    }
+
+    Ok(dto)
+}
+
+#[tauri::command]
+#[specta::specta]
+async fn start_preview_proxy(
+    state: tauri::State<'_, AppState>,
+    upstream_url: String,
+) -> Result<PreviewProxyInfo, String> {
+    start_service_preview_proxy(state, "default".to_string(), upstream_url, None).await
+}
+
+#[tauri::command]
+#[specta::specta]
+async fn stop_preview_proxy(state: tauri::State<'_, AppState>) -> Result<PreviewProxyInfo, String> {
+    stop_service_preview_proxy(state, "default".to_string(), None).await
+}
+
+#[tauri::command]
+#[specta::specta]
+async fn get_preview_telemetry(
+    state: tauri::State<'_, AppState>,
+) -> Result<Vec<PreviewTelemetryEvent>, String> {
+    get_service_preview_telemetry(state, "default".to_string(), None).await
+}
+
+async fn start_service_preview_proxy_inner(
+    owner: &OwnerManager,
+    service_id: &str,
+    upstream_url: String,
+    project_dir: Option<&str>,
+) -> PreviewProxyInfo {
+    let empty = PreviewProxyInfo {
+        running: false,
+        proxy_url: None,
+        upstream_url: None,
+        telemetry_count: 0,
+    };
+    owner
+        .preview_start(service_id, &upstream_url, project_dir)
+        .await
+        .unwrap_or(empty)
+}
+
+async fn stop_service_preview_proxy_inner(
+    owner: &OwnerManager,
+    service_id: &str,
+    project_dir: Option<&str>,
+) -> PreviewProxyInfo {
+    let empty = PreviewProxyInfo {
+        running: false,
+        proxy_url: None,
+        upstream_url: None,
+        telemetry_count: 0,
+    };
+    owner
+        .preview_stop(service_id, project_dir)
+        .await
+        .unwrap_or(empty)
+}
+
+async fn get_service_preview_telemetry_inner(
+    owner: &OwnerManager,
+    service_id: &str,
+    project_dir: Option<&str>,
+) -> Vec<PreviewTelemetryEvent> {
+    owner
+        .preview_telemetry(service_id, project_dir)
+        .await
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+#[specta::specta]
+async fn start_service_preview_proxy(
+    state: tauri::State<'_, AppState>,
+    service_id: String,
+    upstream_url: String,
+    project_dir: Option<String>,
+) -> Result<PreviewProxyInfo, String> {
+    Ok(start_service_preview_proxy_inner(
+        &state.owner,
+        &service_id,
+        upstream_url,
+        project_dir.as_deref(),
+    )
+    .await)
+}
+
+#[tauri::command]
+#[specta::specta]
+async fn stop_service_preview_proxy(
+    state: tauri::State<'_, AppState>,
+    service_id: String,
+    project_dir: Option<String>,
+) -> Result<PreviewProxyInfo, String> {
+    Ok(
+        stop_service_preview_proxy_inner(&state.owner, &service_id, project_dir.as_deref()).await,
+    )
+}
+
+#[tauri::command]
+#[specta::specta]
+async fn get_service_preview_telemetry(
+    state: tauri::State<'_, AppState>,
+    service_id: String,
+    project_dir: Option<String>,
+) -> Result<Vec<PreviewTelemetryEvent>, String> {
+    Ok(get_service_preview_telemetry_inner(
+        &state.owner,
+        &service_id,
+        project_dir.as_deref(),
+    )
+    .await)
+}
+
+/// B6: Renew scoped preview-proxy lease while an active preview iframe is open.
+#[tauri::command]
+#[specta::specta]
+async fn touch_preview_proxy_lease(
+    state: tauri::State<'_, AppState>,
+    service_id: String,
+    project_dir: Option<String>,
+) -> Result<bool, String> {
+    let svc = if service_id.trim().is_empty() {
+        "default"
+    } else {
+        service_id.trim()
+    };
+    Ok(state
+        .owner
+        .preview_touch_lease(svc, project_dir.as_deref())
+        .await
+        .unwrap_or(false))
+}
+
+#[cfg(test)]
+fn normalize_preview_key(project_dir: Option<&str>, raw: &str) -> String {
+    let t = raw.trim();
+    let svc = if t.is_empty() { "default" } else { t };
+    let Some(raw_proj) = project_dir.map(str::trim).filter(|s| !s.is_empty()) else {
+        return svc.to_string();
+    };
+    let normalized_proj = std::fs::canonicalize(Path::new(raw_proj))
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| raw_proj.to_string());
+    format!("{normalized_proj}::{svc}")
+}
+
+/// K22: Delegate file watching to the single in-owner `ProjectWatcher` (never duplicate in Desktop shell).
+#[tauri::command]
+#[specta::specta]
+async fn watch_project(
+    state: tauri::State<'_, AppState>,
+    project_dir: String,
+) -> Result<bool, String> {
+    let previous = state
+        .owner
+        .watched_project_dir
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
+
+    let Some(root) = validate_registered_or_valid_project_dir(&project_dir) else {
+        if let Some(prev) = previous {
+            let _ = state.owner.unwatch_project(&prev).await;
+            if let Ok(mut g) = state.owner.watched_project_dir.lock() {
+                *g = None;
+            }
+        }
+        return Ok(false);
+    };
+
+    let root_str = root.to_string_lossy().to_string();
+    if let Some(prev) = previous
+        && prev != root_str
+    {
+        let _ = state.owner.unwatch_project(&prev).await;
+    }
+
+    match state.owner.watch_project(&root_str).await {
+        Ok(()) => {
+            if let Ok(mut g) = state.owner.watched_project_dir.lock() {
+                *g = Some(root_str);
+            }
+            Ok(true)
+        }
+        Err(err) => {
+            state.shell_logger.log_line(
+                "WARN",
+                "fs-watcher",
+                &format!("in-owner watch_project failed for `{project_dir}`: {}", err.message),
+            );
+            Ok(false)
+        }
+    }
+}
+
+/// K22: Unregister a watched project directory from the single in-owner `ProjectWatcher`.
+#[tauri::command]
+#[specta::specta]
+async fn unwatch_project(
+    state: tauri::State<'_, AppState>,
+    project_dir: Option<String>,
+) -> Result<bool, String> {
+    let target = project_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| {
+            state
+                .owner
+                .watched_project_dir
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+        });
+    let Some(dir) = target else {
+        return Ok(false);
+    };
+    let removed = state.owner.unwatch_project(&dir).await.unwrap_or(false);
+    if let Ok(mut g) = state.owner.watched_project_dir.lock()
+        && g.as_deref() == Some(dir.as_str())
+    {
+        *g = None;
+    }
+    Ok(removed)
+}
+
+#[cfg(any(test, debug_assertions, feature = "ui-e2e"))]
+fn write_ui_e2e_report(
+    path: &Path,
+    mut payload: serde_json::Value,
+    native_window_meta: Option<&serde_json::Value>,
+) -> Result<bool, String> {
+    let ok = payload.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+    for field in ["checkpoint_restore_diagnostic", "project_delete_error"] {
+        if let Some(value) = payload.get_mut(field)
+            && let Some(message) = value.as_str()
+        {
+            *value = wpmmcc_env_providers::redact_secrets(message)
+                .chars()
+                .take(500)
+                .collect::<String>()
+                .into();
+        }
+    }
+    if let Some(meta) = native_window_meta
+        && let Some(obj) = payload.as_object_mut()
+    {
+        obj.insert("native_window".to_string(), meta.clone());
+    }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create UI E2E report parent dir: {e}"))?;
+    }
+    let pretty = serde_json::to_string_pretty(&payload)
+        .map_err(|e| format!("Failed to serialize UI E2E report: {e}"))?;
+    std::fs::write(path, pretty)
+        .map_err(|e| format!("Failed to write UI E2E report: {e}"))?;
+    Ok(ok)
+}
+
+#[cfg(any(test, debug_assertions, feature = "ui-e2e"))]
+fn exit_ui_e2e_with_fallback(app: &tauri::AppHandle, code: i32) {
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        std::process::exit(code);
+    });
+    app.exit(code);
+}
+
+#[cfg(any(test, debug_assertions, feature = "ui-e2e"))]
+#[tauri::command]
+#[specta::specta]
+fn finish_ui_e2e(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    report: JsonPayload,
+) -> Result<bool, String> {
+    let Some(path) = state.ui_e2e_report_path.as_ref() else {
+        return Ok(false);
+    };
+    let meta_snapshot = state
+        .native_window_meta
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone());
+    let ok = write_ui_e2e_report(path, report.0, meta_snapshot.as_ref())?;
+    let app_for_exit = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        exit_ui_e2e_with_fallback(&app_for_exit, if ok { 0 } else { 1 });
+    });
+    Ok(true)
+}
+
+#[tauri::command]
+#[specta::specta]
+async fn list_pending_l3_cli_requests(
+    state: tauri::State<'_, AppState>,
+) -> Result<Vec<L3PendingRequestDto>, String> {
+    state
+        .owner
+        .l3_pending()
+        .await
+        .map(|items| items.into_iter().map(L3PendingRequestDto::from).collect())
+        .map_err(|e| e.message)
+}
+
+#[tauri::command]
+#[specta::specta]
+async fn approve_pending_l3_cli_request(
+    state: tauri::State<'_, AppState>,
+    request_id: String,
+    ttl_secs: Option<u32>,
+) -> Result<L3ApprovalTicketDto, String> {
+    let effective_ttl = ttl_secs.map(u64::from).unwrap_or(60).clamp(1, 300);
+    let ticket = state
+        .owner
+        .l3_approve(&request_id, effective_ttl)
+        .await
+        .map_err(|e| e.message)?;
+    Ok(L3ApprovalTicketDto {
+        ok: true,
+        request_id: Some(request_id.trim().to_string()),
+        ticket,
+        ttl_secs: effective_ttl,
+    })
+}
+
+#[cfg(any(test, debug_assertions, feature = "ui-e2e"))]
+#[derive(Debug, Clone, serde::Serialize, specta::Type)]
+struct E2eLoopbackGetResult {
+    status: u16,
+    body: String,
+}
+
+/// ui-e2e only: fetch a loopback URL from Rust so WKWebView App Transport / local-network
+/// privacy cannot raise `TypeError: Load failed` on macOS CI.
+#[cfg(any(test, debug_assertions, feature = "ui-e2e"))]
+#[tauri::command]
+#[specta::specta]
+async fn e2e_loopback_get(
+    state: tauri::State<'_, AppState>,
+    url: String,
+) -> Result<E2eLoopbackGetResult, String> {
+    if state.ui_e2e_report_path.is_none() {
+        return Err("e2e_loopback_get is only available during --ui-e2e".into());
+    }
+    let parsed = tauri::Url::parse(&url).map_err(|e| e.to_string())?;
+    if !is_loopback_http_url(&parsed) {
+        return Err("e2e_loopback_get only allows http://127.0.0.1|localhost".into());
+    }
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let resp = client
+        .get(parsed.as_str())
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(E2eLoopbackGetResult {
+        status: resp.status().as_u16(),
+        body: resp.text().await.map_err(|e| e.to_string())?,
+    })
+}
+
+/// ui-e2e only: POST a synthetic console_error into PreviewProxy telemetry so macOS
+/// WKWebView local-network blocks on the live iframe cannot leave the count at 0.
+#[cfg(any(test, debug_assertions, feature = "ui-e2e"))]
+#[tauri::command]
+#[specta::specta]
+async fn e2e_seed_preview_telemetry(
+    state: tauri::State<'_, AppState>,
+    proxy_url: String,
+) -> Result<bool, String> {
+    if state.ui_e2e_report_path.is_none() {
+        return Err("e2e_seed_preview_telemetry is only available during --ui-e2e".into());
+    }
+    let base = proxy_url.trim_end_matches('/');
+    let parsed = tauri::Url::parse(base).map_err(|e| e.to_string())?;
+    if !is_loopback_http_url(&parsed) {
+        return Err("e2e_seed_preview_telemetry only allows http://127.0.0.1|localhost".into());
+    }
+    let telemetry_url = format!("{base}/__wpmmcc/telemetry");
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let resp = client
+        .post(&telemetry_url)
+        .json(&serde_json::json!({
+            "kind": "console_error",
+            "message": "native-e2e-seeded console error",
+            "url": base,
+            "status": null
+        }))
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !resp.status().is_success() && resp.status().as_u16() != 204 {
+        return Err(format!(
+            "e2e_seed_preview_telemetry unexpected status {}",
+            resp.status()
+        ));
+    }
+    Ok(true)
+}
+
+#[cfg(any(test, debug_assertions, feature = "ui-e2e"))]
+#[tauri::command]
+#[specta::specta]
+async fn emit_e2e_native_probes(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<bool, String> {
+    if state.ui_e2e_report_path.is_none() {
+        return Ok(false);
+    }
+    // Prefer one-time code deeplink (legacy bare-token deeplinks are rejected in UI).
+    let _ = app.emit(
+        "wpmmcc://deeplink-auth",
+        DeeplinkAuthPayload {
+            api_url: "http://127.0.0.1:18999".to_string(),
+            email: "native-e2e@example.com".to_string(),
+            token: String::new(),
+            code: Some("e2e_native_code".to_string()),
+        },
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    emit_e2e_bus_ping_inner(&app, &state);
+    Ok(true)
+}
+
+/// ui-e2e only: re-emit `e2e.native.ping` after the deeplink modal is handled so the
+/// status-bar probe is not overwritten by intervening Owner/bus traffic.
+#[cfg(any(test, debug_assertions, feature = "ui-e2e"))]
+#[tauri::command]
+#[specta::specta]
+async fn e2e_emit_bus_ping(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<bool, String> {
+    if state.ui_e2e_report_path.is_none() {
+        return Ok(false);
+    }
+    emit_e2e_bus_ping_inner(&app, &state);
+    Ok(true)
+}
+
+#[cfg(any(test, debug_assertions, feature = "ui-e2e"))]
+fn emit_e2e_bus_ping_inner(app: &tauri::AppHandle, state: &AppState) {
+    let _ = app.emit(
+        "wpmmcc://bus-event",
+        BusEvent {
+            event_id: format!("ev_{}", Uuid::new_v4().simple()),
+            epoch: state.owner.current_epoch(),
+            seq: 0,
+            event: "e2e.native.ping".to_string(),
+            project_id: None,
+            env_id: None,
+            execution_id: None,
+            detail: serde_json::Value::String("native-window-ok".to_string()),
+            resync_required: false,
+        },
+    );
+}
+
+/// Shared Specta DTO type registry reused identically across dev, e2e, and release builds.
+fn register_specta_types(builder: Builder<tauri::Wry>) -> Builder<tauri::Wry> {
+    builder
+        .typ::<BusEvent>()
+        .typ::<EventsPollResponse>()
+        .typ::<ProtocolHandshake>()
+        .typ::<OperationRecord>()
+        .typ::<OperationState>()
+        .typ::<ExecutionRecord>()
+        .typ::<CommandDescriptorDto>()
+        .typ::<CommandSurface>()
+        .typ::<IdempotencyMode>()
+        .typ::<AgentRunRecord>()
+        .typ::<AgentRunStatus>()
+        .typ::<OwnerSupervisorPhase>()
+        .typ::<OwnerStatusDto>()
+        .typ::<CloudAuthCallbackPayload>()
+        .typ::<DesktopCloudAuthStartDto>()
+        .typ::<DockerAssistReport>()
+        .typ::<CapabilityCatalogReport>()
+        .typ::<CapabilityAtom>()
+        .typ::<ArchetypePresetDto>()
+        .typ::<ContainerSynthesisPlan>()
+        .typ::<ContainerRuleAdvisory>()
+        .typ::<SetupCheckItem>()
+        .typ::<SetupCheckReport>()
+        .typ::<DockerImageInfo>()
+        .typ::<DockerImagesListReport>()
+        .typ::<DockerImagesPruneReport>()
+        .typ::<MirrorProbe>()
+        .typ::<MirrorRaceResult>()
+        .typ::<P2pEnvCheckReport>()
+        .typ::<TemplateLockSummary>()
+        .typ::<CloudTemplatePublishReport>()
+        .typ::<RegistryRefreshReport>()
+        .typ::<RegistryOfficialSyncReport>()
+        .typ::<MirrorPresetState>()
+        .typ::<MirrorEndpointHealthDto>()
+        .typ::<MirrorProviderSummaryDto>()
+        .typ::<MirrorRouteStatusReport>()
+        .typ::<MirrorResolveCandidateDto>()
+        .typ::<MirrorResolveReport>()
+        .typ::<MirrorCompatIssueDto>()
+        .typ::<MirrorCompatReport>()
+        .typ::<RemoteTargetSshSummary>()
+        .typ::<RemoteTargetPanelSummary>()
+        .typ::<RemoteTargetSummaryDto>()
+        .typ::<RemoteServiceBindingDto>()
+        .typ::<RemoteClusterSpecDto>()
+        .typ::<RemotePlanProfileDto>()
+        .typ::<RemotePlanProposalSummaryDto>()
+        .typ::<RemoteStagingLeaseDto>()
+        .typ::<RemotePlanReportDto>()
+        .typ::<RemoteNodeProbeDto>()
+        .typ::<RemoteProbeReportDto>()
+        .typ::<RemoteDeployStepDto>()
+        .typ::<RemoteDeployReportDto>()
+        .typ::<RemoteLogsReportDto>()
+        .typ::<RemoteDeployBriefSummary>()
+        .typ::<UpdaterCandidateMeta>()
+        .typ::<UpdaterLockError>()
+        .typ::<PendingUpgradeVerification>()
+        .typ::<UpgradeVerificationOutcome>()
+        .typ::<UpdaterProgressEventDto>()
+        .typ::<wpmmcc_protocol::FadeApplication>()
+        .typ::<wpmmcc_protocol::CatalogEnvVarSpec>()
+        .typ::<wpmmcc_protocol::DataConnectionGrantRecord>()
+        .typ::<wpmmcc_protocol::DataConnectionTestResult>()
+        .typ::<wpmmcc_protocol::CatalogTaxonomyBundle>()
+        .typ::<wpmmcc_protocol::InstalledExtensionRecord>()
+        .typ::<wpmmcc_protocol::InstalledExtensionsListResp>()
+        .typ::<wpmmcc_protocol::WorkflowTemplateItem>()
+        .typ::<wpmmcc_protocol::WorkflowTemplateListResponse>()
+        .typ::<wpmmcc_protocol::PluginBundleSpec>()
+        .typ::<wpmmcc_protocol::TemplateVoteSummaryDto>()
+        .typ::<wpmmcc_protocol::TemplateFeedbackRecordDto>()
+        .typ::<wpmmcc_protocol::AgentCapabilityMatrixDto>()
+        .typ::<wpmmcc_protocol::AgentInventoryItemDto>()
+        .typ::<wpmmcc_protocol::AgentMcpServerEntryDto>()
+        .typ::<wpmmcc_protocol::AgentPluginEntryDto>()
+        .typ::<wpmmcc_protocol::AgentSkillEntryDto>()
+        .typ::<wpmmcc_protocol::AgentSessionFileEntryDto>()
+        .semantic_types(
+            specta_typescript::semantic::Configuration::empty().define::<serde_json::Value>(
+                |_| specta_typescript::define("unknown").into(),
+                None,
+                None,
+            ),
+        )
+}
+
+#[cfg(any(test, debug_assertions, feature = "ui-e2e"))]
+fn create_specta_builder() -> Builder<tauri::Wry> {
+    register_specta_types(Builder::<tauri::Wry>::new().commands(collect_commands![
+        get_profile_info,
+        get_owner_status,
+        restart_owner,
+        export_fallback_diagnostics,
+        get_owner_handshake,
+        list_operations,
+        cancel_operation,
+        run_hardware_doctor,
+        dispatch_command,
+        data_connection_grants_list,
+        data_connection_grant_revoke,
+        list_run_targets,
+        list_workspace_services,
+        pick_directory,
+        pick_file,
+        parse_deeplink_auth,
+        start_desktop_cloud_auth,
+        start_preview_proxy,
+        stop_preview_proxy,
+        get_preview_telemetry,
+        start_service_preview_proxy,
+        stop_service_preview_proxy,
+        get_service_preview_telemetry,
+        touch_preview_proxy_lease,
+        watch_project,
+        unwatch_project,
+        check_desktop_update,
+        install_desktop_update,
+        desktop_updater_check,
+        desktop_updater_install,
+        finish_ui_e2e,
+        emit_e2e_native_probes,
+        e2e_emit_bus_ping,
+        e2e_loopback_get,
+        e2e_seed_preview_telemetry,
+        list_pending_l3_cli_requests,
+        approve_pending_l3_cli_request
+    ]))
+}
+
+#[cfg(not(any(test, debug_assertions, feature = "ui-e2e")))]
+fn create_specta_builder() -> Builder<tauri::Wry> {
+    register_specta_types(Builder::<tauri::Wry>::new().commands(collect_commands![
+        get_profile_info,
+        get_owner_status,
+        restart_owner,
+        export_fallback_diagnostics,
+        get_owner_handshake,
+        list_operations,
+        cancel_operation,
+        run_hardware_doctor,
+        dispatch_command,
+        data_connection_grants_list,
+        data_connection_grant_revoke,
+        list_run_targets,
+        list_workspace_services,
+        pick_directory,
+        pick_file,
+        parse_deeplink_auth,
+        start_desktop_cloud_auth,
+        start_preview_proxy,
+        stop_preview_proxy,
+        get_preview_telemetry,
+        start_service_preview_proxy,
+        stop_service_preview_proxy,
+        get_service_preview_telemetry,
+        touch_preview_proxy_lease,
+        watch_project,
+        unwatch_project,
+        check_desktop_update,
+        install_desktop_update,
+        desktop_updater_check,
+        desktop_updater_install,
+        list_pending_l3_cli_requests,
+        approve_pending_l3_cli_request
+    ]))
+}
+
+fn read_nonempty_env(key: &str) -> Option<String> {
+    std::env::var(key)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+fn is_loopback_updater_url(url: &tauri::Url) -> bool {
+    matches!(
+        url.host_str(),
+        Some("127.0.0.1" | "localhost" | "::1" | "[::1]")
+    )
+}
+
+const DUMMY_SEQUENTIAL_UPDATER_PUBKEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IHdwbW1jYy1kZXYgdXBkYXRlciBwdWJsaWMga2V5ClJXUUFBUUlEQkFVR0J3QUJBZ01FQlFZSENBa0tDd3dORGc4UUVSSVRGQlVXRnhnWkdoc2NIUjRm";
+
+/// Pure-Rust validation of a Minisign updater public key string, failing closed on empty,
+/// malformed, sequential-byte dummy, or uniform-byte placeholder keys.
+pub fn validate_minisign_updater_pubkey(pubkey_b64: &str) -> Result<(), String> {
+    let trimmed = pubkey_b64.trim();
+    if trimmed.is_empty() {
+        return Err("更新签名公钥为空".to_string());
+    }
+    if trimmed == DUMMY_SEQUENTIAL_UPDATER_PUBKEY {
+        return Err("检测到禁止使用的占位测试公钥".to_string());
+    }
+    let decoded_outer = B64
+        .decode(trimmed.as_bytes())
+        .map_err(|e| format!("更新公钥 Base64 解码失败: {e}"))?;
+    let outer_text = std::str::from_utf8(&decoded_outer)
+        .map_err(|_| "更新公钥外层文本非有效 UTF-8".to_string())?;
+    let mut lines = outer_text.lines();
+    let comment_line = lines.next().unwrap_or("").trim();
+    if !comment_line.starts_with("untrusted comment:") {
+        return Err("更新公钥缺少 Minisign 'untrusted comment:' 头".to_string());
+    }
+    let key_line = lines
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "更新公钥缺少第二行密钥体".to_string())?;
+    let raw_key = B64
+        .decode(key_line.as_bytes())
+        .map_err(|e| format!("更新公钥密钥体 Base64 解码失败: {e}"))?;
+    if raw_key.len() != 42 || (!raw_key.starts_with(b"Ed") && !raw_key.starts_with(b"ED")) {
+        return Err("更新公钥必须为 42 字节 Minisign Ed25519 公钥".to_string());
+    }
+    let key_id = &raw_key[2..10];
+    let pk = &raw_key[10..42];
+    let seq_id: [u8; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
+    let seq_pk: Vec<u8> = (0u8..32).collect();
+    if pk == seq_pk.as_slice() || key_id == seq_id {
+        return Err("检测到顺序字节占位测试公钥，已拒绝".to_string());
+    }
+    if pk.iter().all(|&b| b == pk[0]) {
+        return Err("检测到全等弱字节无效公钥，已拒绝".to_string());
+    }
+    Ok(())
+}
+
+/// T4-14 (REQ-35 Rule 1): Enforce production fail-closed ban on `WPMMCC_UPDATER_*` env overrides.
+pub fn resolve_updater_overrides(
+    is_production: bool,
+    env_endpoint: Option<String>,
+    env_pubkey: Option<String>,
+) -> Result<(Option<String>, Option<String>), String> {
+    let ep = env_endpoint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let pk = env_pubkey
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    if is_production && (ep.is_some() || pk.is_some()) {
+        return Err(
+            "生产构建禁止通过 WPMMCC_UPDATER_ENDPOINT / WPMMCC_UPDATER_PUBKEY 环境变量覆盖更新源或签名公钥"
+                .to_string(),
+        );
+    }
+    Ok((ep, pk))
+}
+
+/// T4-14 (REQ-35 Rule 1): Validate updater endpoint transport; production strictly requires HTTPS
+/// (rejecting even loopback `http://`), while debug/test allows loopback `http://` for local mocks.
+pub fn validate_updater_endpoint_url(
+    endpoint_raw: &str,
+    is_production: bool,
+) -> Result<tauri::Url, String> {
+    let trimmed = endpoint_raw.trim();
+    let parsed_url = trimmed
+        .parse::<tauri::Url>()
+        .map_err(|err| format!("更新源 URL 无效（{trimmed}）：{err}"))?;
+    match parsed_url.scheme() {
+        "https" => Ok(parsed_url),
+        "http" if !is_production && is_loopback_updater_url(&parsed_url) => Ok(parsed_url),
+        "http" if is_production => Err(format!(
+            "生产构建更新源 `{trimmed}` 必须使用 HTTPS，禁止任何明文 HTTP（含本机回环）"
+        )),
+        "http" => Err(format!(
+            "自定义更新源 `{trimmed}` 禁止非回环明文 HTTP，请使用 HTTPS 或本机回环地址"
+        )),
+        other => Err(format!(
+            "更新源 `{trimmed}` 使用了不受支持的协议 `{other}`，仅允许 HTTPS"
+        )),
+    }
+}
+
+/// T4-14 (REQ-35 Rule 2): Verify official release manifest Ed25519 signature independently of
+/// Tauri's Minisign updater package signature. Explicitly rejects Minisign blobs so the two
+/// signature domains and formats can never be conflated or reused.
+pub fn verify_updater_manifest_ed25519_signature(
+    manifest_bytes: &[u8],
+    signature_b64: &str,
+    ed25519_pubkey_b64: &str,
+) -> Result<(), String> {
+    let sig_trimmed = signature_b64.trim();
+    let pk_trimmed = ed25519_pubkey_b64.trim();
+    if sig_trimmed.is_empty() || pk_trimmed.is_empty() {
+        return Err("清单 Ed25519 签名或公钥为空".to_string());
+    }
+    if sig_trimmed.contains("untrusted comment:") || pk_trimmed.contains("untrusted comment:") {
+        return Err("禁止将 Minisign 格式复用为发布清单 Ed25519 签名/公钥".to_string());
+    }
+    let pk_bytes = B64
+        .decode(pk_trimmed.as_bytes())
+        .map_err(|e| format!("清单 Ed25519 公钥 Base64 解码失败: {e}"))?;
+    if pk_bytes.len() != 32 {
+        return Err(format!(
+            "清单 Ed25519 公钥长度必须为 32 字节（收到 {} 字节，请勿传入 Minisign 密钥）",
+            pk_bytes.len()
+        ));
+    }
+    let sig_bytes = B64
+        .decode(sig_trimmed.as_bytes())
+        .map_err(|e| format!("清单 Ed25519 签名 Base64 解码失败: {e}"))?;
+    if sig_bytes.len() != 64 {
+        return Err(format!(
+            "清单 Ed25519 签名长度必须为 64 字节（收到 {} 字节）",
+            sig_bytes.len()
+        ));
+    }
+    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, &pk_bytes)
+        .verify(manifest_bytes, &sig_bytes)
+        .map_err(|_| "发布清单 Ed25519 签名验证失败".to_string())
+}
+
+fn build_desktop_updater_with_overrides<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    custom_endpoint: Option<String>,
+    custom_pubkey: Option<String>,
+) -> Result<tauri_plugin_updater::Updater, String> {
+    let is_production = !cfg!(any(debug_assertions, test));
+    let (custom_endpoint, custom_pubkey) =
+        resolve_updater_overrides(is_production, custom_endpoint, custom_pubkey)?;
+
+    let config_pubkey = app
+        .config()
+        .plugins
+        .0
+        .get("updater")
+        .and_then(|v| v.get("pubkey"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let effective_pubkey = custom_pubkey
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&config_pubkey)
+        .to_string();
+
+    validate_minisign_updater_pubkey(&effective_pubkey).map_err(|reason| {
+        format!("桌面端自动更新器未配置有效签名公钥（已按 fail-closed 拦截）：{reason}")
+    })?;
+
+    if custom_endpoint.is_none()
+        && let Some(arr) = app
+            .config()
+            .plugins
+            .0
+            .get("updater")
+            .and_then(|v| v.get("endpoints"))
+            .and_then(|v| v.as_array())
+    {
+        for ep in arr {
+            if let Some(raw) = ep.as_str() {
+                validate_updater_endpoint_url(raw, is_production)?;
+            }
+        }
+    }
+
+    let mut builder = app.updater_builder().pubkey(effective_pubkey);
+    if let Some(ref endpoint_raw) = custom_endpoint {
+        let parsed_url = validate_updater_endpoint_url(endpoint_raw, is_production)?;
+        if is_loopback_updater_url(&parsed_url) {
+            builder = builder.no_proxy();
+        }
+        builder = builder
+            .endpoints(vec![parsed_url])
+            .map_err(|err| format!("自定义更新源配置被拒绝（{endpoint_raw}）：{err}"))?;
+    }
+
+    builder
+        .build()
+        .map_err(|err| format!("桌面端自动更新器初始化失败：{err}"))
+}
+
+fn build_desktop_updater(app: &tauri::AppHandle) -> Result<tauri_plugin_updater::Updater, String> {
+    let is_production = !cfg!(any(debug_assertions, test));
+    let (ep, pk) = resolve_updater_overrides(
+        is_production,
+        read_nonempty_env("WPMMCC_UPDATER_ENDPOINT"),
+        read_nonempty_env("WPMMCC_UPDATER_PUBKEY"),
+    )?;
+    build_desktop_updater_with_overrides(app, ep, pk)
+}
+
+const PENDING_UPGRADE_VERIFICATION_FILE: &str = "pending_upgrade_verification.json";
+const LAST_UPGRADE_VERIFICATION_FILE: &str = "upgrade_verification_last.json";
+const UPDATER_LAST_SEEN_REVISION_FILE: &str = "updater_last_seen_revision.json";
+
+fn bytes_to_lower_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn sha256_lower_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    bytes_to_lower_hex(&digest)
+}
+
+fn atomic_write_json_file<T: serde::Serialize>(path: &Path, value: &T) -> Result<(), String> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("无法创建目录 {}: {e}", parent.display()))?;
+    }
+    let serialized = serde_json::to_string_pretty(value)
+        .map_err(|e| format!("序列化 JSON 失败 ({}): {e}", path.display()))?;
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("state.json");
+    let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{}", Uuid::new_v4().simple()));
+
+    let write_result = (|| -> Result<(), String> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts
+            .open(&tmp_path)
+            .map_err(|e| format!("创建临时文件失败 ({}): {e}", tmp_path.display()))?;
+        file.write_all(serialized.as_bytes())
+            .and_then(|_| file.flush())
+            .and_then(|_| file.sync_all())
+            .map_err(|e| format!("写入并同步临时文件失败 ({}): {e}", tmp_path.display()))?;
+        drop(file);
+        std::fs::rename(&tmp_path, path)
+            .map_err(|e| format!("原子替换文件失败 ({} -> {}): {e}", tmp_path.display(), path.display()))?;
+        Ok(())
+    })();
+
+    if write_result.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    write_result
+}
+
+fn normalize_opt_str(val: &Option<String>) -> Option<String> {
+    val.as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+fn parse_rfc3339_utc(raw: &str) -> Result<chrono::DateTime<chrono::Utc>, String> {
+    chrono::DateTime::parse_from_rfc3339(raw.trim())
+        .map(|dt| dt.with_timezone(&chrono::Utc))
+        .map_err(|e| format!("无效的 RFC3339 时间戳 `{raw}`: {e}"))
+}
+
+/// D03 pure-Rust candidate lock validation executed prior to downloading/installing an update.
+/// Enforces fail-closed revocation, manifest expiry, monotonic anti-replay revision sequence,
+/// and exact `(version, sha256, build_number)` lock parity against the user-confirmed candidate.
+#[allow(clippy::result_large_err)]
+pub fn validate_updater_candidate_lock(
+    expected: &UpdaterInstallLock,
+    fetched: &UpdaterCandidateMeta,
+    now_rfc3339: &str,
+) -> Result<(), UpdaterLockError> {
+    if fetched.revoked {
+        return Err(UpdaterLockError::UpdateRevoked {
+            version: fetched.version.clone(),
+            detail: format!(
+                "渠道版本 v{} 已被发布方撤回，已中止安装。",
+                fetched.version
+            ),
+        });
+    }
+
+    let now_dt = parse_rfc3339_utc(now_rfc3339).map_err(|detail| {
+        UpdaterLockError::UpdateManifestExpired {
+            expires_at: fetched
+                .expires_at
+                .clone()
+                .or_else(|| expected.expires_at.clone())
+                .unwrap_or_default(),
+            now: now_rfc3339.to_string(),
+            detail,
+        }
+    })?;
+
+    if let Some(exp_str) = normalize_opt_str(&fetched.expires_at)
+        .or_else(|| normalize_opt_str(&expected.expires_at))
+    {
+        let exp_dt = parse_rfc3339_utc(&exp_str).map_err(|detail| {
+            UpdaterLockError::UpdateManifestExpired {
+                expires_at: exp_str.clone(),
+                now: now_rfc3339.to_string(),
+                detail,
+            }
+        })?;
+        if exp_dt < now_dt {
+            return Err(UpdaterLockError::UpdateManifestExpired {
+                expires_at: exp_str.clone(),
+                now: now_rfc3339.to_string(),
+                detail: format!(
+                    "更新清单已于 {exp_str} 过期（当前时间 {now_rfc3339}），已拒绝安装。"
+                ),
+            });
+        }
+    }
+
+    let min_allowed_seq = match (expected.last_seen_revision_seq, expected.revision_seq) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    if let Some(last_seen) = min_allowed_seq
+        && fetched.revision_seq < last_seen
+    {
+        return Err(UpdaterLockError::UpdateReplayRejected {
+            last_seen_revision_seq: last_seen,
+            fetched_revision_seq: fetched.revision_seq,
+            detail: format!(
+                "检测到渠道修订序号回退/重放（当前获取 revision_seq={} < 已见序号 {}），已拒绝安装。",
+                fetched.revision_seq, last_seen
+            ),
+        });
+    }
+
+    let expected_ver = expected.version.trim();
+    let actual_ver = fetched.version.trim();
+    let expected_sha = expected.sha256.trim().to_ascii_lowercase();
+    let actual_sha = fetched.sha256.trim().to_ascii_lowercase();
+    let expected_build = normalize_opt_str(&expected.build_number);
+    let actual_build = normalize_opt_str(&fetched.build_number);
+
+    let version_changed = !expected_ver.is_empty() && expected_ver != actual_ver;
+    let sha_changed = (!expected_sha.is_empty() || !actual_sha.is_empty())
+        && !constant_time_str_eq(&expected_sha, &actual_sha);
+    let build_changed = expected_build != actual_build;
+
+    if version_changed || sha_changed || build_changed {
+        return Err(UpdaterLockError::UpdateCandidateChanged {
+            expected_version: expected_ver.to_string(),
+            actual_version: actual_ver.to_string(),
+            expected_sha256: expected_sha,
+            actual_sha256: actual_sha,
+            expected_build_number: expected_build,
+            actual_build_number: actual_build,
+            detail: format!(
+                "更新候选在确认与安装之间发生变化（已确认 v{}，当前渠道 v{}），请核对差异并重新确认后再安装。",
+                expected_ver, actual_ver
+            ),
+        });
+    }
+
+    Ok(())
+}
+
+fn json_string_field(val: &serde_json::Value, key: &str) -> Option<String> {
+    val.get(key).and_then(|v| match v {
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    })
+}
+
+pub fn extract_updater_candidate_meta(
+    version: &str,
+    target: &str,
+    body: Option<&str>,
+    raw_json: &serde_json::Value,
+) -> UpdaterCandidateMeta {
+    let platform_entry = raw_json
+        .get("platforms")
+        .and_then(|p| p.get(target))
+        .unwrap_or(&serde_json::Value::Null);
+
+    let component = json_string_field(raw_json, "component")
+        .unwrap_or_else(|| "desktop_client".to_string());
+    let channel =
+        json_string_field(raw_json, "channel").unwrap_or_else(|| "stable".to_string());
+    let resolved_target = json_string_field(raw_json, "target")
+        .or_else(|| {
+            let t = target.trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some(t.to_string())
+            }
+        })
+        .unwrap_or_else(|| format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH));
+    let build_number = json_string_field(platform_entry, "build_number")
+        .or_else(|| json_string_field(raw_json, "build_number"));
+    let sha256 = json_string_field(platform_entry, "sha256")
+        .or_else(|| json_string_field(raw_json, "sha256"))
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let revision_seq = raw_json
+        .get("revision_seq")
+        .and_then(|v| v.as_u64())
+        .or_else(|| platform_entry.get("revision_seq").and_then(|v| v.as_u64()))
+        .unwrap_or(0);
+    let expires_at = json_string_field(raw_json, "expires_at")
+        .or_else(|| json_string_field(platform_entry, "expires_at"));
+    let revoked = raw_json
+        .get("revoked")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+        || platform_entry
+            .get("revoked")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        || json_string_field(raw_json, "status")
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("revoked"))
+        || json_string_field(platform_entry, "status")
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("revoked"));
+    let notes = body
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| json_string_field(raw_json, "notes"));
+
+    UpdaterCandidateMeta {
+        component,
+        channel,
+        target: resolved_target,
+        version: version.trim().to_string(),
+        build_number,
+        sha256,
+        revision_seq,
+        expires_at,
+        revoked,
+        notes,
+    }
+}
+
+pub fn read_last_seen_updater_revision(data_dir: &Path) -> Option<u64> {
+    let path = data_dir.join(UPDATER_LAST_SEEN_REVISION_FILE);
+    let raw = std::fs::read_to_string(&path).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    val.get("last_seen_revision_seq").and_then(|v| v.as_u64())
+}
+
+pub fn record_last_seen_updater_revision(data_dir: &Path, rev: u64) -> Result<(), String> {
+    if rev == 0 {
+        return Ok(());
+    }
+    let current = read_last_seen_updater_revision(data_dir).unwrap_or(0);
+    if rev <= current {
+        return Ok(());
+    }
+    let path = data_dir.join(UPDATER_LAST_SEEN_REVISION_FILE);
+    atomic_write_json_file(
+        &path,
+        &serde_json::json!({
+            "last_seen_revision_seq": rev,
+            "updated_at": chrono::Utc::now().to_rfc3339(),
+        }),
+    )
+}
+
+pub fn persist_pending_upgrade_verification(
+    data_dir: &Path,
+    record: &PendingUpgradeVerification,
+) -> Result<PathBuf, String> {
+    let path = data_dir.join(PENDING_UPGRADE_VERIFICATION_FILE);
+    atomic_write_json_file(&path, record)?;
+    Ok(path)
+}
+
+/// D03 / T4-14: Verify pending upgrade on launch using both version readback AND real Owner/DB health.
+/// - Never marks `pending_restart` as `upgraded_ok` while still running `previous_version`.
+/// - When running `target_version` but Owner/DB health fails, keeps recovery state and halts writes:
+///   if `schema_compatible_with_previous` is true -> `health_check_failed_rollback_eligible`;
+///   otherwise -> `health_check_failed_readonly_recovery` (never auto-downgrades/overwrites DB).
+pub fn verify_pending_upgrade_on_launch_with_health(
+    data_dir: &Path,
+    running_version: &str,
+    owner_healthy: bool,
+    schema_compatible_with_previous: bool,
+    now_rfc3339: &str,
+) -> Result<UpgradeVerificationOutcome, String> {
+    let path = data_dir.join(PENDING_UPGRADE_VERIFICATION_FILE);
+    if !path.is_file() {
+        return Ok(UpgradeVerificationOutcome {
+            state: "none".to_string(),
+            running_version: running_version.trim().to_string(),
+            target_version: None,
+            target_sha256: None,
+            previous_version: None,
+            verified_at: now_rfc3339.to_string(),
+            detail: "无待核验的升级记录。".to_string(),
+            readonly_recovery_required: false,
+            rollback_compatible: None,
+        });
+    }
+
+    let raw = std::fs::read_to_string(&path)
+        .map_err(|e| format!("读取待核验升级记录失败 ({}): {e}", path.display()))?;
+    let pending: PendingUpgradeVerification = serde_json::from_str(&raw)
+        .map_err(|e| format!("解析待核验升级记录失败 ({}): {e}", path.display()))?;
+
+    let running = running_version.trim();
+    if running == pending.target_version.trim() {
+        if owner_healthy {
+            let outcome = UpgradeVerificationOutcome {
+                state: "upgraded_ok".to_string(),
+                running_version: running.to_string(),
+                target_version: Some(pending.target_version.clone()),
+                target_sha256: Some(pending.target_sha256.clone()),
+                previous_version: Some(pending.previous_version.clone()),
+                verified_at: now_rfc3339.to_string(),
+                detail: format!(
+                    "重启后已核验运行版本 v{} 与目标版本一致且本地 Owner 健康检查通过（由 v{} 升级完成）。",
+                    pending.target_version, pending.previous_version
+                ),
+                readonly_recovery_required: false,
+                rollback_compatible: None,
+            };
+            let last_path = data_dir.join(LAST_UPGRADE_VERIFICATION_FILE);
+            let _ = atomic_write_json_file(&last_path, &outcome);
+            let _ = std::fs::remove_file(&path);
+            Ok(outcome)
+        } else {
+            let (state, detail) = if schema_compatible_with_previous {
+                (
+                    "health_check_failed_rollback_eligible".to_string(),
+                    format!(
+                        "新版本 v{} 启动后本地 Owner 健康检查失败；已冻结写入，旧版本 v{} 数据库结构兼容，可核对校验值后安全恢复旧版安装包。",
+                        pending.target_version, pending.previous_version
+                    ),
+                )
+            } else {
+                (
+                    "health_check_failed_readonly_recovery".to_string(),
+                    format!(
+                        "新版本 v{} 启动后本地 Owner 健康检查失败且数据库结构已升级；已进入只读恢复模式并保留迁移前备份与升级后新增数据，严禁自动降库覆盖。",
+                        pending.target_version
+                    ),
+                )
+            };
+            let outcome = UpgradeVerificationOutcome {
+                state,
+                running_version: running.to_string(),
+                target_version: Some(pending.target_version.clone()),
+                target_sha256: Some(pending.target_sha256.clone()),
+                previous_version: Some(pending.previous_version.clone()),
+                verified_at: now_rfc3339.to_string(),
+                detail,
+                readonly_recovery_required: true,
+                rollback_compatible: Some(schema_compatible_with_previous),
+            };
+            let last_path = data_dir.join(LAST_UPGRADE_VERIFICATION_FILE);
+            let _ = atomic_write_json_file(&last_path, &outcome);
+            Ok(outcome)
+        }
+    } else if running == pending.previous_version.trim() {
+        Ok(UpgradeVerificationOutcome {
+            state: "pending_restart".to_string(),
+            running_version: running.to_string(),
+            target_version: Some(pending.target_version.clone()),
+            target_sha256: Some(pending.target_sha256.clone()),
+            previous_version: Some(pending.previous_version.clone()),
+            verified_at: now_rfc3339.to_string(),
+            detail: format!(
+                "更新包 v{} 已写入待重启状态，当前仍在运行 v{}，请重启桌面端后完成核验。",
+                pending.target_version, pending.previous_version
+            ),
+            readonly_recovery_required: false,
+            rollback_compatible: None,
+        })
+    } else {
+        Ok(UpgradeVerificationOutcome {
+            state: "version_mismatch".to_string(),
+            running_version: running.to_string(),
+            target_version: Some(pending.target_version.clone()),
+            target_sha256: Some(pending.target_sha256.clone()),
+            previous_version: Some(pending.previous_version.clone()),
+            verified_at: now_rfc3339.to_string(),
+            detail: format!(
+                "启动版本核验不一致：期望目标 v{}，当前实际运行 v{}。",
+                pending.target_version, running
+            ),
+            readonly_recovery_required: true,
+            rollback_compatible: None,
+        })
+    }
+}
+
+/// D03: Verify pending upgrade only after a real relaunch confirms `running_version == target_version`.
+pub fn verify_pending_upgrade_on_launch(
+    data_dir: &Path,
+    running_version: &str,
+    now_rfc3339: &str,
+) -> Result<UpgradeVerificationOutcome, String> {
+    verify_pending_upgrade_on_launch_with_health(data_dir, running_version, true, true, now_rfc3339)
+}
+
+fn emit_updater_progress(
+    app: &tauri::AppHandle,
+    stage: &str,
+    version: Option<String>,
+    downloaded_bytes: Option<f64>,
+    total_bytes: Option<f64>,
+    percent: Option<u32>,
+    detail: impl Into<String>,
+) {
+    let _ = app.emit(
+        "wpmmcc://updater-progress",
+        UpdaterProgressEventDto {
+            stage: stage.to_string(),
+            version,
+            downloaded_bytes,
+            total_bytes,
+            percent,
+            detail: detail.into(),
+        },
+    );
+}
+
+/// Detect whether an updater error string indicates HTTP `410 Gone` / revoked release channel.
+pub fn is_updater_error_revoked_410(err_msg: &str) -> bool {
+    let lower = err_msg.to_ascii_lowercase();
+    lower.contains("410 gone")
+        || lower.contains("status code 410")
+        || lower.contains("status: 410")
+        || lower.contains("http 410")
+        || lower.contains("(410")
+        || lower.contains("update_revoked")
+}
+
+/// Probe a concrete updater endpoint URL to determine whether it returned HTTP `410 Gone`
+/// (in case `tauri_plugin_updater` collapsed a 410 response into a generic fetch error).
+pub async fn probe_updater_url_is_410_gone(endpoint_url: &str) -> Option<String> {
+    let parsed = endpoint_url.trim().parse::<tauri::Url>().ok()?;
+    if parsed.scheme() == "http" && !is_loopback_updater_url(&parsed) {
+        return None;
+    }
+    let mut builder = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_millis(1800))
+        .redirect(reqwest::redirect::Policy::none());
+    if is_loopback_updater_url(&parsed) {
+        builder = builder.no_proxy();
+    }
+    let client = builder.build().ok()?;
+    let resp = client.get(parsed.as_str()).send().await.ok()?;
+    if resp.status() == reqwest::StatusCode::GONE {
+        let body_txt = resp.text().await.unwrap_or_default();
+        let reason = serde_json::from_str::<serde_json::Value>(&body_txt)
+            .ok()
+            .and_then(|v| {
+                v.get("detail")
+                    .or_else(|| v.get("message"))
+                    .or_else(|| v.get("error"))
+                    .and_then(|s| s.as_str())
+                    .map(|s| s.trim().to_string())
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "渠道版本已被发布方撤回（HTTP 410 Gone），已安全保留当前版本。".to_string());
+        return Some(reason);
+    }
+    None
+}
+
+async fn probe_configured_updater_endpoints_for_410(app: &tauri::AppHandle) -> Option<String> {
+    let current_ver = app.package_info().version.to_string();
+    let target = match std::env::consts::OS {
+        "macos" => "darwin",
+        other => other,
+    };
+    let arch = std::env::consts::ARCH;
+    let expand_tpl = |raw: &str| -> String {
+        raw.replace("{{current_version}}", &current_ver)
+            .replace("{{target}}", target)
+            .replace("{{arch}}", arch)
+    };
+    if let Some(custom_ep) = read_nonempty_env("WPMMCC_UPDATER_ENDPOINT") {
+        return probe_updater_url_is_410_gone(&expand_tpl(&custom_ep)).await;
+    }
+    if let Some(arr) = app
+        .config()
+        .plugins
+        .0
+        .get("updater")
+        .and_then(|v| v.get("endpoints"))
+        .and_then(|v| v.as_array())
+    {
+        for ep in arr {
+            if let Some(raw) = ep.as_str()
+                && let Some(reason) = probe_updater_url_is_410_gone(&expand_tpl(raw)).await
+            {
+                return Some(reason);
+            }
+        }
+    }
+    None
+}
+
+async fn desktop_updater_check_inner(
+    app: &tauri::AppHandle,
+    state: &AppState,
+) -> UpdateCheckDto {
+    let current_version = app.package_info().version.to_string();
+    let now_rfc3339 = chrono::Utc::now().to_rfc3339();
+    let data_dir = &state.owner.profile_cfg.data_dir;
+    let pending_upgrade = verify_pending_upgrade_on_launch(data_dir, &current_version, &now_rfc3339)
+        .ok()
+        .filter(|v| v.state != "none");
+
+    let updater = match build_desktop_updater(app) {
+        Ok(u) => u,
+        Err(detail) => {
+            state.shell_logger.log_line("WARN", "updater", &detail);
+            return UpdateCheckDto {
+                current_version,
+                update_available: false,
+                latest_version: None,
+                endpoint_configured: false,
+                detail: detail.clone(),
+                status: Some("source_unavailable".to_string()),
+                candidate: None,
+                error_code: Some("UPDATER_CONFIG_UNAVAILABLE".to_string()),
+                error_message: Some(detail),
+                checked_at: Some(now_rfc3339),
+                pending_upgrade,
+            };
+        }
+    };
+
+    match tokio::time::timeout(std::time::Duration::from_secs(4), updater.check()).await {
+        Ok(Ok(Some(update))) => {
+            let candidate = extract_updater_candidate_meta(
+                &update.version,
+                &update.target,
+                update.body.as_deref(),
+                &update.raw_json,
+            );
+            let last_seen = read_last_seen_updater_revision(data_dir);
+            let check_lock = UpdaterInstallLock {
+                version: candidate.version.clone(),
+                build_number: candidate.build_number.clone(),
+                sha256: candidate.sha256.clone(),
+                revision_seq: None,
+                expires_at: candidate.expires_at.clone(),
+                last_seen_revision_seq: last_seen,
+            };
+
+            if let Err(lock_err) =
+                validate_updater_candidate_lock(&check_lock, &candidate, &now_rfc3339)
+            {
+                let status = match lock_err {
+                    UpdaterLockError::UpdateRevoked { .. } => "revoked",
+                    _ => "source_unavailable",
+                };
+                let detail = lock_err.detail().to_string();
+                state.shell_logger.log_line("WARN", "updater", &detail);
+                return UpdateCheckDto {
+                    current_version,
+                    update_available: false,
+                    latest_version: None,
+                    endpoint_configured: true,
+                    detail: detail.clone(),
+                    status: Some(status.to_string()),
+                    candidate: Some(candidate),
+                    error_code: Some(lock_err.code().to_string()),
+                    error_message: Some(detail),
+                    checked_at: Some(now_rfc3339),
+                    pending_upgrade,
+                };
+            }
+
+            if candidate.revision_seq > 0 {
+                let _ = record_last_seen_updater_revision(data_dir, candidate.revision_seq);
+            }
+
+            UpdateCheckDto {
+                current_version,
+                update_available: true,
+                latest_version: Some(candidate.version.clone()),
+                endpoint_configured: true,
+                detail: format!(
+                    "发现可用更新 v{}（通过 Minisign 签名通道）。",
+                    candidate.version
+                ),
+                status: Some("update_available".to_string()),
+                candidate: Some(candidate),
+                error_code: None,
+                error_message: None,
+                checked_at: Some(now_rfc3339),
+                pending_upgrade,
+            }
+        }
+        Ok(Ok(None)) => UpdateCheckDto {
+            current_version,
+            update_available: false,
+            latest_version: None,
+            endpoint_configured: true,
+            detail: "当前已是最新版本。".to_string(),
+            status: Some("up_to_date".to_string()),
+            candidate: None,
+            error_code: None,
+            error_message: None,
+            checked_at: Some(now_rfc3339),
+            pending_upgrade,
+        },
+        Ok(Err(err)) => {
+            let err_str = err.to_string();
+            let revoked_reason = if is_updater_error_revoked_410(&err_str) {
+                Some(format!(
+                    "渠道更新版本已被发布方撤回（HTTP 410 Gone），已安全保留当前版本：{err_str}"
+                ))
+            } else {
+                probe_configured_updater_endpoints_for_410(app).await
+            };
+            if let Some(rev_detail) = revoked_reason {
+                state.shell_logger.log_line("WARN", "updater", &rev_detail);
+                return UpdateCheckDto {
+                    current_version,
+                    update_available: false,
+                    latest_version: None,
+                    endpoint_configured: true,
+                    detail: rev_detail.clone(),
+                    status: Some("revoked".to_string()),
+                    candidate: None,
+                    error_code: Some("UPDATE_REVOKED".to_string()),
+                    error_message: Some(rev_detail),
+                    checked_at: Some(now_rfc3339),
+                    pending_upgrade,
+                };
+            }
+            let detail = format!("来源不可达（无法判断是否为最新），已安全保留当前版本：{err_str}");
+            state.shell_logger.log_line("ERROR", "updater", &detail);
+            UpdateCheckDto {
+                current_version,
+                update_available: false,
+                latest_version: None,
+                endpoint_configured: true,
+                detail: detail.clone(),
+                status: Some("source_unavailable".to_string()),
+                candidate: None,
+                error_code: Some("UPDATE_SOURCE_UNAVAILABLE".to_string()),
+                error_message: Some(detail),
+                checked_at: Some(now_rfc3339),
+                pending_upgrade,
+            }
+        }
+        Err(_) => {
+            let detail = "更新检查超时（4s），来源不可达（无法判断是否为最新），已安全保留当前版本。".to_string();
+            state.shell_logger.log_line("WARN", "updater", &detail);
+            UpdateCheckDto {
+                current_version,
+                update_available: false,
+                latest_version: None,
+                endpoint_configured: true,
+                detail: detail.clone(),
+                status: Some("source_unavailable".to_string()),
+                candidate: None,
+                error_code: Some("UPDATE_CHECK_TIMEOUT".to_string()),
+                error_message: Some(detail),
+                checked_at: Some(now_rfc3339),
+                pending_upgrade,
+            }
+        }
+    }
+}
+
+async fn desktop_updater_install_inner(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    expected_version: Option<String>,
+    expected_sha256: Option<String>,
+    expected_build_number: Option<String>,
+    expected_revision_seq: Option<u64>,
+    expected_expires_at: Option<String>,
+) -> UpdateInstallDto {
+    let current_version = app.package_info().version.to_string();
+    let now_rfc3339 = chrono::Utc::now().to_rfc3339();
+    let data_dir = &state.owner.profile_cfg.data_dir;
+
+    emit_updater_progress(
+        app,
+        "checking",
+        expected_version.clone(),
+        None,
+        None,
+        None,
+        "正在重新检查更新源并校验候选锁...",
+    );
+
+    let updater = match build_desktop_updater(app) {
+        Ok(u) => u,
+        Err(detail) => {
+            state.shell_logger.log_line("ERROR", "updater", &detail);
+            emit_updater_progress(app, "failed", expected_version.clone(), None, None, None, &detail);
+            return UpdateInstallDto {
+                installed: false,
+                version: None,
+                detail,
+                stage: Some("failed".to_string()),
+                error_code: Some("UPDATER_CONFIG_UNAVAILABLE".to_string()),
+                expected_version,
+                actual_version: None,
+                expected_sha256,
+                actual_sha256: None,
+                expected_build_number,
+                actual_build_number: None,
+                actual_candidate: None,
+                pending_restart: Some(false),
+                upgraded_ok: Some(false),
+                verification_file: None,
+            };
+        }
+    };
+
+    match updater.check().await {
+        Ok(Some(update)) => {
+            let fetched = extract_updater_candidate_meta(
+                &update.version,
+                &update.target,
+                update.body.as_deref(),
+                &update.raw_json,
+            );
+            let last_seen = read_last_seen_updater_revision(data_dir);
+            let lock = UpdaterInstallLock {
+                version: expected_version
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&fetched.version)
+                    .to_string(),
+                build_number: if expected_version.is_some()
+                    || expected_sha256.is_some()
+                    || expected_build_number.is_some()
+                {
+                    expected_build_number.clone()
+                } else {
+                    fetched.build_number.clone()
+                },
+                sha256: if expected_sha256.is_some() {
+                    expected_sha256.clone().unwrap_or_default()
+                } else if expected_version.is_some() {
+                    // Caller locked version without sha256; keep fetched sha256 to avoid false sha mismatch on legacy manifests.
+                    fetched.sha256.clone()
+                } else {
+                    fetched.sha256.clone()
+                },
+                revision_seq: expected_revision_seq,
+                expires_at: expected_expires_at.clone().or_else(|| fetched.expires_at.clone()),
+                last_seen_revision_seq: last_seen,
+            };
+
+            if let Err(lock_err) = validate_updater_candidate_lock(&lock, &fetched, &now_rfc3339) {
+                let detail = lock_err.detail().to_string();
+                let code = lock_err.code().to_string();
+                state.shell_logger.log_line("WARN", "updater", &detail);
+                emit_updater_progress(
+                    app,
+                    "failed",
+                    Some(fetched.version.clone()),
+                    None,
+                    None,
+                    None,
+                    &detail,
+                );
+                return match lock_err {
+                    UpdaterLockError::UpdateCandidateChanged {
+                        expected_version: exp_v,
+                        actual_version: act_v,
+                        expected_sha256: exp_s,
+                        actual_sha256: act_s,
+                        expected_build_number: exp_b,
+                        actual_build_number: act_b,
+                        detail,
+                    } => UpdateInstallDto {
+                        installed: false,
+                        version: Some(act_v.clone()),
+                        detail,
+                        stage: Some("failed".to_string()),
+                        error_code: Some(code),
+                        expected_version: Some(exp_v),
+                        actual_version: Some(act_v),
+                        expected_sha256: Some(exp_s),
+                        actual_sha256: Some(act_s),
+                        expected_build_number: exp_b,
+                        actual_build_number: act_b,
+                        actual_candidate: Some(fetched),
+                        pending_restart: Some(false),
+                        upgraded_ok: Some(false),
+                        verification_file: None,
+                    },
+                    _ => UpdateInstallDto {
+                        installed: false,
+                        version: Some(fetched.version.clone()),
+                        detail,
+                        stage: Some("failed".to_string()),
+                        error_code: Some(code),
+                        expected_version,
+                        actual_version: Some(fetched.version.clone()),
+                        expected_sha256,
+                        actual_sha256: Some(fetched.sha256.clone()),
+                        expected_build_number,
+                        actual_build_number: fetched.build_number.clone(),
+                        actual_candidate: Some(fetched),
+                        pending_restart: Some(false),
+                        upgraded_ok: Some(false),
+                        verification_file: None,
+                    },
+                };
+            }
+
+            let version = fetched.version.clone();
+            emit_updater_progress(
+                app,
+                "downloading",
+                Some(version.clone()),
+                Some(0.0),
+                None,
+                Some(0),
+                format!("正在下载更新包 v{version}..."),
+            );
+
+            let app_dl = app.clone();
+            let ver_dl = version.clone();
+            let mut downloaded_acc: u64 = 0;
+            let app_verify = app.clone();
+            let ver_verify = version.clone();
+            let downloaded_bytes = match update
+                .download(
+                    |chunk_len, content_len| {
+                        downloaded_acc = downloaded_acc.saturating_add(chunk_len as u64);
+                        let pct = content_len.and_then(|total| {
+                            downloaded_acc
+                                .saturating_mul(100)
+                                .checked_div(total)
+                                .map(|v| v.min(100) as u32)
+                        });
+                        emit_updater_progress(
+                            &app_dl,
+                            "downloading",
+                            Some(ver_dl.clone()),
+                            Some(downloaded_acc as f64),
+                            content_len.map(|t| t as f64),
+                            pct,
+                            format!("正在下载更新包 v{ver_dl}..."),
+                        );
+                    },
+                    || {
+                        emit_updater_progress(
+                            &app_verify,
+                            "verifying_signature",
+                            Some(ver_verify.clone()),
+                            None,
+                            None,
+                            Some(100),
+                            format!("正在校验 Minisign 数字签名与 SHA-256 摘要（v{ver_verify}）..."),
+                        );
+                    },
+                )
+                .await
+            {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    let detail = format!("更新下载或 Minisign 验签失败，已安全保留当前版本：{err}");
+                    state.shell_logger.log_line("ERROR", "updater", &detail);
+                    emit_updater_progress(app, "failed", Some(version.clone()), None, None, None, &detail);
+                    return UpdateInstallDto {
+                        installed: false,
+                        version: Some(version),
+                        detail,
+                        stage: Some("failed".to_string()),
+                        error_code: Some("UPDATE_SIGNATURE_OR_DOWNLOAD_FAILED".to_string()),
+                        expected_version,
+                        actual_version: Some(fetched.version.clone()),
+                        expected_sha256,
+                        actual_sha256: Some(fetched.sha256.clone()),
+                        expected_build_number,
+                        actual_build_number: fetched.build_number.clone(),
+                        actual_candidate: Some(fetched),
+                        pending_restart: Some(false),
+                        upgraded_ok: Some(false),
+                        verification_file: None,
+                    };
+                }
+            };
+
+            let actual_bytes_sha256 = sha256_lower_hex(&downloaded_bytes);
+            let pinned_sha = expected_sha256
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    let s = fetched.sha256.trim();
+                    if s.is_empty() { None } else { Some(s) }
+                });
+            if let Some(req_sha) = pinned_sha
+                && !constant_time_str_eq(&req_sha.to_ascii_lowercase(), &actual_bytes_sha256)
+            {
+                let detail = format!(
+                    "下载包 SHA-256 与已确认摘要不匹配（期望 {}，实际 {}），已中止安装。",
+                    req_sha.to_ascii_lowercase(),
+                    actual_bytes_sha256
+                );
+                state.shell_logger.log_line("ERROR", "updater", &detail);
+                emit_updater_progress(app, "failed", Some(version.clone()), None, None, None, &detail);
+                return UpdateInstallDto {
+                    installed: false,
+                    version: Some(version.clone()),
+                    detail,
+                    stage: Some("failed".to_string()),
+                    error_code: Some("UPDATE_CANDIDATE_CHANGED".to_string()),
+                    expected_version: expected_version.or_else(|| Some(version.clone())),
+                    actual_version: Some(version),
+                    expected_sha256: Some(req_sha.to_ascii_lowercase()),
+                    actual_sha256: Some(actual_bytes_sha256),
+                    expected_build_number,
+                    actual_build_number: fetched.build_number.clone(),
+                    actual_candidate: Some(fetched),
+                    pending_restart: Some(false),
+                    upgraded_ok: Some(false),
+                    verification_file: None,
+                };
+            }
+
+            // T4-14 (REQ-35 Rules 3 & 4):
+            // 1. Gracefully stop local Owner BEFORE calling `update.install()` so no active writer races replacement.
+            // 2. Persist `pending_upgrade_verification.json` BEFORE `update.install()` (critical on Windows NSIS,
+            //    which terminates the current process inside `install()`).
+            let owner_stopped_cleanly = state.owner.shutdown_for_upgrade().await;
+            let pre_install_rec = PendingUpgradeVerification {
+                target_version: version.clone(),
+                target_sha256: actual_bytes_sha256.clone(),
+                previous_version: current_version.clone(),
+                target_build_number: fetched.build_number.clone(),
+                target_revision_seq: fetched.revision_seq,
+                staged_at: chrono::Utc::now().to_rfc3339(),
+                stage: "staged_before_install".to_string(),
+                owner_stopped_before_install: owner_stopped_cleanly,
+                recovery_hint_dir: Some(data_dir.join("pre-migration").to_string_lossy().to_string()),
+            };
+            let pre_verification_file =
+                persist_pending_upgrade_verification(data_dir, &pre_install_rec)
+                    .map(|p| p.to_string_lossy().to_string())
+                    .ok();
+
+            emit_updater_progress(
+                app,
+                "installing",
+                Some(version.clone()),
+                Some(downloaded_bytes.len() as f64),
+                Some(downloaded_bytes.len() as f64),
+                Some(100),
+                format!("已停止本地 Owner 并落盘恢复记录，正在安装已验签更新 v{version}..."),
+            );
+
+            match update.install(&downloaded_bytes) {
+                Ok(()) => {
+                    let post_install_rec = PendingUpgradeVerification {
+                        stage: "installed_pending_restart".to_string(),
+                        ..pre_install_rec
+                    };
+                    let verification_file =
+                        persist_pending_upgrade_verification(data_dir, &post_install_rec)
+                            .map(|p| p.to_string_lossy().to_string())
+                            .ok()
+                            .or(pre_verification_file);
+                    if fetched.revision_seq > 0 {
+                        let _ = record_last_seen_updater_revision(data_dir, fetched.revision_seq);
+                    }
+                    let detail = format!(
+                        "已通过 Minisign 验签并写入 v{version}（待重启生效；将在下次启动核验运行版本与 Owner 健康检查后标记升级成功）。"
+                    );
+                    emit_updater_progress(
+                        app,
+                        "pending_restart",
+                        Some(version.clone()),
+                        Some(downloaded_bytes.len() as f64),
+                        Some(downloaded_bytes.len() as f64),
+                        Some(100),
+                        &detail,
+                    );
+                    UpdateInstallDto {
+                        installed: true,
+                        version: Some(version.clone()),
+                        detail,
+                        stage: Some("pending_restart".to_string()),
+                        error_code: None,
+                        expected_version: Some(lock.version),
+                        actual_version: Some(version),
+                        expected_sha256: pinned_sha.map(|s| s.to_ascii_lowercase()),
+                        actual_sha256: Some(actual_bytes_sha256),
+                        expected_build_number,
+                        actual_build_number: fetched.build_number.clone(),
+                        actual_candidate: Some(fetched),
+                        pending_restart: Some(true),
+                        upgraded_ok: Some(false),
+                        verification_file,
+                    }
+                }
+                Err(err) => {
+                    // Clean up staged pending record on install failure so previous version remains clean.
+                    let _ = std::fs::remove_file(data_dir.join(PENDING_UPGRADE_VERIFICATION_FILE));
+                    let detail = format!("更新安装阶段失败，已安全保留当前版本：{err}");
+                    state.shell_logger.log_line("ERROR", "updater", &detail);
+                    emit_updater_progress(app, "failed", Some(version.clone()), None, None, None, &detail);
+                    UpdateInstallDto {
+                        installed: false,
+                        version: Some(version),
+                        detail,
+                        stage: Some("failed".to_string()),
+                        error_code: Some("UPDATE_INSTALL_FAILED".to_string()),
+                        expected_version,
+                        actual_version: Some(fetched.version.clone()),
+                        expected_sha256,
+                        actual_sha256: Some(actual_bytes_sha256),
+                        expected_build_number,
+                        actual_build_number: fetched.build_number.clone(),
+                        actual_candidate: Some(fetched),
+                        pending_restart: Some(false),
+                        upgraded_ok: Some(false),
+                        verification_file: None,
+                    }
+                }
+            }
+        }
+        Ok(None) => {
+            let detail = "当前已是最新版本，无需下载安装更新。".to_string();
+            UpdateInstallDto {
+                installed: false,
+                version: None,
+                detail,
+                stage: Some("up_to_date".to_string()),
+                error_code: None,
+                expected_version,
+                actual_version: None,
+                expected_sha256,
+                actual_sha256: None,
+                expected_build_number,
+                actual_build_number: None,
+                actual_candidate: None,
+                pending_restart: Some(false),
+                upgraded_ok: Some(false),
+                verification_file: None,
+            }
+        }
+        Err(err) => {
+            let err_str = err.to_string();
+            let revoked_reason = if is_updater_error_revoked_410(&err_str) {
+                Some(format!(
+                    "渠道更新版本已被发布方撤回（HTTP 410 Gone），已中止安装：{err_str}"
+                ))
+            } else {
+                probe_configured_updater_endpoints_for_410(app).await
+            };
+            let (code, detail) = if let Some(rev_detail) = revoked_reason {
+                ("UPDATE_REVOKED", rev_detail)
+            } else {
+                (
+                    "UPDATE_SOURCE_UNAVAILABLE",
+                    format!("更新检查失败（来源不可达），已安全保留当前版本：{err_str}"),
+                )
+            };
+            state.shell_logger.log_line("ERROR", "updater", &detail);
+            emit_updater_progress(app, "failed", expected_version.clone(), None, None, None, &detail);
+            UpdateInstallDto {
+                installed: false,
+                version: None,
+                detail,
+                stage: Some("failed".to_string()),
+                error_code: Some(code.to_string()),
+                expected_version,
+                actual_version: None,
+                expected_sha256,
+                actual_sha256: None,
+                expected_build_number,
+                actual_build_number: None,
+                actual_candidate: None,
+                pending_restart: Some(false),
+                upgraded_ok: Some(false),
+                verification_file: None,
+            }
+        }
+    }
+}
+
+#[tauri::command]
+#[specta::specta]
+async fn check_desktop_update(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<UpdateCheckDto, String> {
+    Ok(desktop_updater_check_inner(&app, &state).await)
+}
+
+#[tauri::command]
+#[specta::specta]
+async fn install_desktop_update(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<UpdateInstallDto, String> {
+    Ok(desktop_updater_install_inner(&app, &state, None, None, None, None, None).await)
+}
+
+#[tauri::command]
+#[specta::specta]
+async fn desktop_updater_check(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<UpdateCheckDto, String> {
+    Ok(desktop_updater_check_inner(&app, &state).await)
+}
+
+#[tauri::command]
+#[specta::specta]
+async fn desktop_updater_install(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    expected_version: Option<String>,
+    expected_sha256: Option<String>,
+    expected_build_number: Option<String>,
+    expected_revision_seq: Option<u32>,
+    expected_expires_at: Option<String>,
+) -> Result<UpdateInstallDto, String> {
+    Ok(desktop_updater_install_inner(
+        &app,
+        &state,
+        expected_version,
+        expected_sha256,
+        expected_build_number,
+        expected_revision_seq.map(u64::from),
+        expected_expires_at,
+    )
+    .await)
+}
+
+/// Export TypeScript IPC client & types into `apps/desktop/src/bindings.ts`.
+pub fn export_bindings_to(path: &std::path::Path) -> Result<(), String> {
+    create_specta_builder()
+        .export(Typescript::default(), path)
+        .map_err(|e| format!("Failed to export TypeScript bindings: {e}"))
+}
+
+/// Forward broadcast `BusEvent`s without terminating on slow-consumer lag (`SA-03`).
+/// When the broadcast channel overflows, emits a synthetic `bus.resync_required`
+/// event with the skipped count and continues receiving subsequent events until closed.
+#[cfg(test)]
+async fn forward_bus_events<F>(
+    mut rx: tokio::sync::broadcast::Receiver<BusEvent>,
+    mut emit: F,
+) where
+    F: FnMut(BusEvent),
+{
+    loop {
+        match rx.recv().await {
+            Ok(evt) => emit(evt),
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                emit(BusEvent {
+                    event_id: format!("ev_{}", Uuid::new_v4().simple()),
+                    epoch: String::new(),
+                    seq: 0,
+                    event: "bus.resync_required".to_string(),
+                    project_id: None,
+                    env_id: None,
+                    execution_id: None,
+                    detail: serde_json::json!(format!("skipped={skipped}")),
+                    resync_required: true,
+                });
+                continue;
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+        }
+    }
+}
+
+#[cfg(any(test, debug_assertions, feature = "ui-bridge"))]
+mod ui_bridge_support {
+    use super::*;
+
+    pub(super) struct UiBridgeState {
+        pub(super) owner: OwnerManager,
+        pub(super) profile_info: Arc<StdRwLock<ProfileRuntimeInfo>>,
+        pub(super) shell_logger: DesktopShellLogger,
+        pub(super) daemon_addr: Option<String>,
+        pub(super) session_token: String,
+        pub(super) dist_dir: Option<PathBuf>,
+    }
+
+#[derive(Debug, serde::Deserialize)]
+struct UiDispatchBody {
+    #[serde(default)]
+    project_dir: Option<String>,
+    request: CommandRequest,
+    #[serde(default)]
+    idempotency_key: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct UiRestartOwnerBody {
+    #[serde(default)]
+    safe_mode: bool,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct UiProjectDirBody {
+    #[serde(default)]
+    project_dir: String,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct UiPreviewStartBody {
+    #[serde(default)]
+    service_id: Option<String>,
+    #[serde(default)]
+    project_dir: Option<String>,
+    upstream_url: String,
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+struct UiPreviewServiceBody {
+    #[serde(default)]
+    service_id: Option<String>,
+    #[serde(default)]
+    project_dir: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct UiApproveL3RequestBody {
+    request_id: String,
+    #[serde(default)]
+    ttl_secs: Option<u64>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct UiIssueL3TicketBody {
+    #[serde(default)]
+    project_dir: Option<String>,
+    request: CommandRequest,
+    #[serde(default)]
+    ttl_secs: Option<u64>,
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+struct UiEventsQuery {
+    #[serde(default)]
+    since_seq: Option<u64>,
+    #[serde(default)]
+    epoch: Option<String>,
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+struct UiOperationsQuery {
+    #[serde(default)]
+    project_dir: Option<String>,
+    #[serde(default)]
+    active_only: Option<bool>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct UiCancelOperationBody {
+    operation_id: String,
+}
+
+pub(super) fn is_loopback_listen_addr(listen_addr: &str) -> bool {
+    let trimmed = listen_addr.trim();
+    (trimmed.starts_with("127.0.0.1:") || trimmed.starts_with("localhost:"))
+        && trimmed
+            .rsplit_once(':')
+            .and_then(|(_, port)| port.parse::<u16>().ok())
+            .is_some()
+}
+
+pub(super) fn resolve_desktop_dist_dir() -> Option<PathBuf> {
+    let manifest_dist = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../dist");
+    if manifest_dist.join("index.html").is_file() {
+        return Some(manifest_dist);
+    }
+    let cwd_dist = PathBuf::from("apps/desktop/dist");
+    if cwd_dist.join("index.html").is_file() {
+        return Some(cwd_dist);
+    }
+    if manifest_dist.is_dir() {
+        return Some(manifest_dist);
+    }
+    if cwd_dist.is_dir() {
+        return Some(cwd_dist);
+    }
+    None
+}
+
+pub(super) fn render_bridge_index_html(dist_dir: Option<&Path>, token: &str) -> String {
+    let payload = serde_json::json!({ "token": token }).to_string();
+    let script_tag = format!("<script>window.__WPMMCC_UI_BRIDGE__={payload};</script>");
+    if let Some(dir) = dist_dir
+        && let Ok(raw) = std::fs::read_to_string(dir.join("index.html"))
+    {
+        if let Some(idx) = raw.find("</head>") {
+            let mut out = String::with_capacity(raw.len() + script_tag.len());
+            out.push_str(&raw[..idx]);
+            out.push_str(&script_tag);
+            out.push_str(&raw[idx..]);
+            return out;
+        }
+        if let Some(idx) = raw.to_ascii_lowercase().find("</head>") {
+            let mut out = String::with_capacity(raw.len() + script_tag.len());
+            out.push_str(&raw[..idx]);
+            out.push_str(&script_tag);
+            out.push_str(&raw[idx..]);
+            return out;
+        }
+        return format!("{script_tag}{raw}");
+    }
+
+    format!(
+        "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"UTF-8\" /><title>wpmmcc-dev UI Bridge</title>{script_tag}</head><body><div id=\"root\">wpmmcc-dev UI Bridge (dist/index.html not found)</div></body></html>"
+    )
+}
+
+pub(super) fn content_type_for_path(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("js" | "mjs") => "application/javascript",
+        Some("css") => "text/css",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("json" | "map") => "application/json",
+        Some("ico") => "image/x-icon",
+        Some("html" | "htm") => "text/html; charset=utf-8",
+        Some("woff2") => "font/woff2",
+        _ => "application/octet-stream",
+    }
+}
+
+pub(super) fn serve_dist_file(dist_dir: Option<&Path>, rel_path: &str) -> Response {
+    let Some(base_dir) = dist_dir else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if rel_path.is_empty()
+        || rel_path.starts_with('/')
+        || rel_path.contains('\\')
+        || rel_path.contains('\0')
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+
+    let mut safe_rel = PathBuf::new();
+    for comp in Path::new(rel_path).components() {
+        match comp {
+            Component::Normal(seg) => safe_rel.push(seg),
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return StatusCode::FORBIDDEN.into_response();
+            }
+            Component::CurDir => {}
+        }
+    }
+
+    let Ok(canon_base) = std::fs::canonicalize(base_dir) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let candidate = canon_base.join(&safe_rel);
+    let Ok(canon_target) = std::fs::canonicalize(&candidate) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if !canon_target.starts_with(&canon_base) || !canon_target.is_file() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let Ok(bytes) = std::fs::read(&canon_target) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+
+    let mime = content_type_for_path(&canon_target);
+    let mut resp = bytes.into_response();
+    resp.headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
+    resp
+}
+
+pub(super) fn verify_ui_token(headers: &HeaderMap, expected: &str) -> Result<(), StatusCode> {
+    if expected.is_empty() {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let Some(actual) = headers
+        .get("X-Wpmmcc-Ui-Token")
+        .and_then(|v| v.to_str().ok())
+    else {
+        return Err(StatusCode::UNAUTHORIZED);
+    };
+    if constant_time_str_eq(actual, expected) {
+        Ok(())
+    } else {
+        Err(StatusCode::UNAUTHORIZED)
+    }
+}
+
+async fn ui_bridge_auth_middleware(
+    State(state): State<Arc<UiBridgeState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if verify_ui_token(req.headers(), &state.session_token).is_err() {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    next.run(req).await
+}
+
+async fn ui_bridge_index(State(state): State<Arc<UiBridgeState>>) -> Response {
+    let html = render_bridge_index_html(state.dist_dir.as_deref(), &state.session_token);
+    let mut resp = Html(html).into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
+    resp
+}
+
+async fn ui_bridge_asset(
+    State(state): State<Arc<UiBridgeState>>,
+    AxumPath(rel_path): AxumPath<String>,
+) -> Response {
+    serve_dist_file(state.dist_dir.as_deref(), &format!("assets/{rel_path}"))
+}
+
+async fn ui_bridge_root_file(
+    State(state): State<Arc<UiBridgeState>>,
+    AxumPath(file): AxumPath<String>,
+) -> Response {
+    if file == "index.html" {
+        return ui_bridge_index(State(state)).await;
+    }
+    serve_dist_file(state.dist_dir.as_deref(), &file)
+}
+
+async fn ui_bridge_health(State(state): State<Arc<UiBridgeState>>) -> Json<serde_json::Value> {
+    let profile_name = state
+        .profile_info
+        .read()
+        .map(|p| p.profile_name.clone())
+        .unwrap_or_else(|_| state.owner.profile_cfg.profile_name.clone());
+    Json(serde_json::json!({
+        "ok": true,
+        "service": "wpmmcc-desktop-ui-bridge",
+        "profile": profile_name,
+        "daemon_addr": state.daemon_addr
+    }))
+}
+
+async fn ui_bridge_profile_info(
+    State(state): State<Arc<UiBridgeState>>,
+) -> Json<ProfileRuntimeInfo> {
+    Json(refresh_profile_info(
+        &state.owner.profile_cfg,
+        &state.profile_info,
+        None,
+    ))
+}
+
+async fn ui_bridge_owner_status(State(state): State<Arc<UiBridgeState>>) -> Json<OwnerStatusDto> {
+    Json(state.owner.get_status())
+}
+
+async fn ui_bridge_owner_restart(
+    State(state): State<Arc<UiBridgeState>>,
+    Json(body): Json<UiRestartOwnerBody>,
+) -> Response {
+    match state.owner.restart(body.safe_mode).await {
+        Ok(status) => (StatusCode::OK, Json(status)).into_response(),
+        Err(err) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": err
+            })),
+        )
+            .into_response(),
+    }
+}
+
+async fn ui_bridge_fallback_diagnostics(State(state): State<Arc<UiBridgeState>>) -> Response {
+    let profile_info = refresh_profile_info(&state.owner.profile_cfg, &state.profile_info, None);
+    let owner_status = state.owner.get_status();
+    let profile_cfg = state.owner.profile_cfg.clone();
+    let shell_logger = state.shell_logger.clone();
+    match tokio::task::spawn_blocking(move || {
+        export_fallback_diagnostics_inner(&profile_cfg, &profile_info, &owner_status, &shell_logger)
+    })
+    .await
+    {
+        Ok(Ok(path)) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "ok": true, "path": path })),
+        )
+            .into_response(),
+        Ok(Err(msg)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "ok": false, "error": msg })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "ok": false, "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn ui_bridge_handshake(State(state): State<Arc<UiBridgeState>>) -> Response {
+    match state.owner.handshake().await {
+        Ok(hs) => (StatusCode::OK, Json(hs)).into_response(),
+        Err(err) => {
+            let status = match err.code {
+                ErrorCode::UnsupportedProtocolVersion => StatusCode::BAD_REQUEST,
+                ErrorCode::OwnerUnavailable => StatusCode::SERVICE_UNAVAILABLE,
+                _ => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            (
+                status,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": err
+                })),
+            )
+                .into_response()
+        }
+    }
+}
+
+async fn ui_bridge_operations(
+    State(state): State<Arc<UiBridgeState>>,
+    Query(query): Query<UiOperationsQuery>,
+) -> Response {
+    match state
+        .owner
+        .list_operations(query.project_dir.as_deref(), query.active_only.unwrap_or(false))
+        .await
+    {
+        Ok(ops) => (StatusCode::OK, Json(ops)).into_response(),
+        Err(err) => {
+            let status = if err.code == ErrorCode::OwnerUnavailable {
+                StatusCode::SERVICE_UNAVAILABLE
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            (
+                status,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": err
+                })),
+            )
+                .into_response()
+        }
+    }
+}
+
+async fn ui_bridge_cancel_operation(
+    State(state): State<Arc<UiBridgeState>>,
+    Json(body): Json<UiCancelOperationBody>,
+) -> Response {
+    match state.owner.cancel_operation(&body.operation_id).await {
+        Ok(op) => (StatusCode::OK, Json(op)).into_response(),
+        Err(err) => {
+            let status = match err.code {
+                ErrorCode::ProjectNotFound => StatusCode::NOT_FOUND,
+                ErrorCode::OwnerUnavailable => StatusCode::SERVICE_UNAVAILABLE,
+                _ => StatusCode::BAD_REQUEST,
+            };
+            (
+                status,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": err
+                })),
+            )
+                .into_response()
+        }
+    }
+}
+
+async fn ui_bridge_hardware_doctor(
+    State(state): State<Arc<UiBridgeState>>,
+) -> Json<HardwareDoctorResponse> {
+    Json(run_hardware_doctor_inner(&state.owner).await)
+}
+
+pub(super) fn sanitize_ui_bridge_serde_error(raw_err: &str, cmd_name: &str) -> String {
+    if raw_err.contains("unknown variant") {
+        if !cmd_name.trim().is_empty() {
+            return format!("不支持或未知的控制面指令 `{}`", cmd_name.trim());
+        }
+        return "不支持或未知的控制面指令".to_string();
+    }
+    let trimmed = if let Some((before, _)) = raw_err.split_once(", expected one of ") {
+        before.trim()
+    } else if let Some((before, _)) = raw_err.split_once(" expected one of ") {
+        before.trim()
+    } else {
+        raw_err.trim()
+    };
+    trimmed.chars().take(240).collect()
+}
+
+async fn ui_bridge_dispatch(
+    State(state): State<Arc<UiBridgeState>>,
+    body: Bytes,
+) -> Response {
+    let raw_val: serde_json::Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(_) => {
+            let env = CommandEnvelope::<serde_json::Value>::failure(
+                "ui.dispatch",
+                None,
+                CommandError {
+                    code: ErrorCode::InvalidParams,
+                    message: "请求体不是合法的 JSON 对象".to_string(),
+                    hint: "请检查 /api/ui/dispatch 请求 JSON 语法。".to_string(),
+                    retryable: false,
+                    trace_id: None,
+                },
+                ResponseMeta::default(),
+            );
+            return (StatusCode::BAD_REQUEST, Json(env)).into_response();
+        }
+    };
+
+    let cmd_name = raw_val
+        .get("request")
+        .and_then(|r| r.get("command"))
+        .and_then(|c| c.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+
+    let parsed: UiDispatchBody = match serde_json::from_value(raw_val) {
+        Ok(b) => b,
+        Err(err) => {
+            let clean_msg = sanitize_ui_bridge_serde_error(&err.to_string(), &cmd_name);
+            let cid = if cmd_name.is_empty() {
+                "ui.dispatch".to_string()
+            } else {
+                cmd_name
+            };
+            let env = CommandEnvelope::<serde_json::Value>::failure(
+                cid,
+                None,
+                CommandError {
+                    code: ErrorCode::InvalidParams,
+                    message: clean_msg,
+                    hint: "请检查指令名称与 params 字段类型。".to_string(),
+                    retryable: false,
+                    trace_id: None,
+                },
+                ResponseMeta::default(),
+            );
+            return (StatusCode::BAD_REQUEST, Json(env)).into_response();
+        }
+    };
+
+    Json(
+        dispatch_command_inner(
+            &state.owner,
+            Some(&state.profile_info),
+            Some(&state.shell_logger),
+            parsed.project_dir,
+            parsed.request,
+            parsed.idempotency_key,
+        )
+        .await,
+    )
+    .into_response()
+}
+
+async fn ui_bridge_run_targets(
+    State(state): State<Arc<UiBridgeState>>,
+    Json(body): Json<UiProjectDirBody>,
+) -> Json<Vec<RunTargetDef>> {
+    Json(list_run_targets_inner(&state.owner, &body.project_dir).await)
+}
+
+async fn ui_bridge_workspace_services(
+    State(state): State<Arc<UiBridgeState>>,
+    Json(body): Json<UiProjectDirBody>,
+) -> Json<Vec<WorkspaceServiceBrief>> {
+    Json(list_workspace_services_inner(&state.owner, &body.project_dir).await)
+}
+
+async fn ui_bridge_preview_start(
+    State(state): State<Arc<UiBridgeState>>,
+    Json(body): Json<UiPreviewStartBody>,
+) -> Json<PreviewProxyInfo> {
+    let service_id = body.service_id.as_deref().unwrap_or("default");
+    Json(
+        start_service_preview_proxy_inner(
+            &state.owner,
+            service_id,
+            body.upstream_url,
+            body.project_dir.as_deref(),
+        )
+        .await,
+    )
+}
+
+async fn ui_bridge_preview_stop(
+    State(state): State<Arc<UiBridgeState>>,
+    body: Bytes,
+) -> Result<Json<PreviewProxyInfo>, StatusCode> {
+    let parsed = if body.is_empty() {
+        UiPreviewServiceBody::default()
+    } else {
+        serde_json::from_slice::<UiPreviewServiceBody>(&body).map_err(|_| StatusCode::BAD_REQUEST)?
+    };
+    let service_id = parsed.service_id.as_deref().unwrap_or("default");
+    Ok(Json(
+        stop_service_preview_proxy_inner(&state.owner, service_id, parsed.project_dir.as_deref())
+            .await,
+    ))
+}
+
+async fn ui_bridge_preview_telemetry(
+    State(state): State<Arc<UiBridgeState>>,
+    body: Bytes,
+) -> Result<Json<Vec<PreviewTelemetryEvent>>, StatusCode> {
+    let parsed = if body.is_empty() {
+        UiPreviewServiceBody::default()
+    } else {
+        serde_json::from_slice::<UiPreviewServiceBody>(&body).map_err(|_| StatusCode::BAD_REQUEST)?
+    };
+    let service_id = parsed.service_id.as_deref().unwrap_or("default");
+    Ok(Json(
+        get_service_preview_telemetry_inner(
+            &state.owner,
+            service_id,
+            parsed.project_dir.as_deref(),
+        )
+        .await,
+    ))
+}
+
+async fn ui_bridge_preview_lease(
+    State(state): State<Arc<UiBridgeState>>,
+    body: Bytes,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let parsed = if body.is_empty() {
+        UiPreviewServiceBody::default()
+    } else {
+        serde_json::from_slice::<UiPreviewServiceBody>(&body).map_err(|_| StatusCode::BAD_REQUEST)?
+    };
+    let service_id = parsed.service_id.as_deref().unwrap_or("default");
+    let renewed = state
+        .owner
+        .preview_touch_lease(service_id, parsed.project_dir.as_deref())
+        .await
+        .unwrap_or(false);
+    Ok(Json(serde_json::json!({ "ok": true, "renewed": renewed })))
+}
+
+async fn ui_bridge_events(
+    State(state): State<Arc<UiBridgeState>>,
+    Query(query): Query<UiEventsQuery>,
+) -> Response {
+    match state
+        .owner
+        .poll_events(query.since_seq, query.epoch.as_deref())
+        .await
+    {
+        Ok(poll) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "epoch": poll.epoch,
+                "current_seq": poll.current_seq,
+                "oldest_seq": poll.oldest_seq,
+                "resync_required": poll.resync_required,
+                "events": poll.events,
+                "total_count": poll.current_seq
+            })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": err
+            })),
+        )
+            .into_response(),
+    }
+}
+
+async fn ui_bridge_l3_pending(State(state): State<Arc<UiBridgeState>>) -> Response {
+    match state.owner.l3_pending().await {
+        Ok(items) => {
+            let requests: Vec<L3PendingRequestDto> =
+                items.into_iter().map(L3PendingRequestDto::from).collect();
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "ok": true,
+                    "requests": requests
+                })),
+            )
+                .into_response()
+        }
+        Err(err) => {
+            let status = if err.code == ErrorCode::OwnerUnavailable {
+                StatusCode::SERVICE_UNAVAILABLE
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            (
+                status,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": {
+                        "code": err.code,
+                        "message": err.message,
+                        "hint": err.hint
+                    }
+                })),
+            )
+                .into_response()
+        }
+    }
+}
+
+async fn ui_bridge_approve_l3_request(
+    State(state): State<Arc<UiBridgeState>>,
+    Json(body): Json<UiApproveL3RequestBody>,
+) -> Response {
+    let ttl_secs = body.ttl_secs.unwrap_or(60).clamp(1, 300);
+    match state.owner.l3_approve(&body.request_id, ttl_secs).await {
+        Ok(ticket) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "request_id": body.request_id.trim(),
+                "ticket": ticket,
+                "ttl_secs": ttl_secs
+            })),
+        )
+            .into_response(),
+        Err(err) => {
+            let status = match err.code {
+                ErrorCode::ProjectNotFound | ErrorCode::AuthHumanApprovalRequired => {
+                    StatusCode::NOT_FOUND
+                }
+                ErrorCode::OwnerUnavailable => StatusCode::SERVICE_UNAVAILABLE,
+                ErrorCode::InvalidParams | ErrorCode::ValidationFailed => StatusCode::BAD_REQUEST,
+                _ => StatusCode::BAD_REQUEST,
+            };
+            (
+                status,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": {
+                        "code": err.code,
+                        "message": err.message,
+                        "hint": err.hint
+                    }
+                })),
+            )
+                .into_response()
+        }
+    }
+}
+
+async fn ui_bridge_issue_l3_ticket(
+    State(state): State<Arc<UiBridgeState>>,
+    Json(body): Json<UiIssueL3TicketBody>,
+) -> Response {
+    let ttl_secs = body.ttl_secs.unwrap_or(60).clamp(1, 300);
+    let path_opt = body
+        .project_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(Path::new);
+    match state
+        .owner
+        .l3_issue_ticket(path_opt, &body.request, ttl_secs)
+        .await
+    {
+        Ok(ticket) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "ticket": ticket,
+                "ttl_secs": ttl_secs
+            })),
+        )
+            .into_response(),
+        Err(err) => {
+            let status = match err.code {
+                ErrorCode::AuthHumanApprovalRequired => StatusCode::FORBIDDEN,
+                ErrorCode::OwnerUnavailable => StatusCode::SERVICE_UNAVAILABLE,
+                _ => StatusCode::BAD_REQUEST,
+            };
+            (
+                status,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": {
+                        "code": err.code,
+                        "message": err.message,
+                        "hint": err.hint
+                    }
+                })),
+            )
+                .into_response()
+        }
+    }
+}
+
+pub(super) fn build_ui_bridge_router(state: Arc<UiBridgeState>) -> Router {
+    let authed_api = Router::new()
+        .route("/api/ui/profile-info", get(ui_bridge_profile_info))
+        .route("/api/ui/owner/status", get(ui_bridge_owner_status))
+        .route("/api/ui/owner/restart", post(ui_bridge_owner_restart))
+        .route(
+            "/api/ui/fallback-diagnostics",
+            post(ui_bridge_fallback_diagnostics),
+        )
+        .route("/api/ui/handshake", get(ui_bridge_handshake))
+        .route("/api/ui/operations", get(ui_bridge_operations))
+        .route(
+            "/api/ui/operations/cancel",
+            post(ui_bridge_cancel_operation),
+        )
+        .route("/api/ui/hardware-doctor", post(ui_bridge_hardware_doctor))
+        .route("/api/ui/dispatch", post(ui_bridge_dispatch))
+        .route("/api/ui/run-targets", post(ui_bridge_run_targets))
+        .route(
+            "/api/ui/workspace-services",
+            post(ui_bridge_workspace_services),
+        )
+        .route("/api/ui/preview/start", post(ui_bridge_preview_start))
+        .route("/api/ui/preview/stop", post(ui_bridge_preview_stop))
+        .route(
+            "/api/ui/preview/telemetry",
+            post(ui_bridge_preview_telemetry),
+        )
+        .route("/api/ui/preview/lease", post(ui_bridge_preview_lease))
+        .route("/api/ui/events", get(ui_bridge_events))
+        .route("/api/ui/l3-pending", get(ui_bridge_l3_pending))
+        .route(
+            "/api/ui/approve-l3-request",
+            post(ui_bridge_approve_l3_request),
+        )
+        .route("/api/ui/issue-l3-ticket", post(ui_bridge_issue_l3_ticket))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            ui_bridge_auth_middleware,
+        ));
+
+    Router::new()
+        .route("/", get(ui_bridge_index))
+        .route("/assets/{*path}", get(ui_bridge_asset))
+        .route("/api/ui/health", get(ui_bridge_health))
+        .merge(authed_api)
+        .route("/{file}", get(ui_bridge_root_file))
+        .with_state(state)
+}
+
+pub(super) async fn ui_bridge_shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
+}
+} // mod ui_bridge_support
+
+#[cfg(any(test, debug_assertions, feature = "ui-bridge"))]
+use ui_bridge_support::{
+    UiBridgeState, build_ui_bridge_router, is_loopback_listen_addr, resolve_desktop_dist_dir,
+    ui_bridge_shutdown_signal,
+};
+#[cfg(test)]
+use ui_bridge_support::{
+    content_type_for_path, render_bridge_index_html, serve_dist_file, verify_ui_token,
+};
+
+/// Headless loopback HTTP UI bridge mode (`--ui-bridge 127.0.0.1:<port>`).
+/// Serves built desktop UI assets with an injected session token and exposes
+/// authenticated loopback IPC endpoints backed by the real `CommandBus` & daemon.
+fn stage_bundled_binaries_with_diagnostics(
+    profile_cfg: &ProfileConfig,
+    shell_logger: Option<&DesktopShellLogger>,
+) -> Option<String> {
+    match profile_cfg.stage_bundled_binaries() {
+        Ok(_) => None,
+        Err(err) => {
+            let msg = err.to_string();
+            eprintln!(
+                "警告：sidecar 二进制落位失败 ({}): {msg}",
+                profile_cfg.bin_dir.display()
+            );
+            if let Some(logger) = shell_logger {
+                logger.log_line(
+                    "WARN",
+                    "staging",
+                    &format!("sidecar staging failed ({}): {msg}", profile_cfg.bin_dir.display()),
+                );
+            }
+            Some(msg)
+        }
+    }
+}
+
+#[cfg(any(test, debug_assertions, feature = "ui-bridge"))]
+pub fn run_ui_bridge(profile: Option<&str>, listen_addr: &str) -> i32 {
+    let trimmed_addr = listen_addr.trim();
+    if !is_loopback_listen_addr(trimmed_addr) {
+        eprintln!(
+            "错误：--ui-bridge 仅允许绑定本机回环地址（127.0.0.1:<port> 或 localhost:<port>），拒绝地址 `{listen_addr}`"
+        );
+        return 2;
+    }
+
+    let profile_cfg = ProfileConfig::resolve(profile);
+    let _ = profile_cfg.ensure_dirs();
+    let shell_logger = DesktopShellLogger::new(profile_cfg.logs_dir.clone());
+    shell_logger.install_panic_hook();
+    let _ = stage_bundled_binaries_with_diagnostics(&profile_cfg, Some(&shell_logger));
+    let profile_info = profile_cfg.to_runtime_info();
+    let ui_secret = generate_ui_secret();
+    let owner = OwnerManager::new(profile_cfg, ui_secret);
+
+    let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(8 * 1024 * 1024)
+        .build()
+    else {
+        shell_logger.log_line("ERROR", "ui-bridge", "failed to initialize Tokio runtime");
+        eprintln!("错误：无法初始化 Tokio 异步运行时");
+        return 1;
+    };
+
+    rt.block_on(async move {
+        let client = match owner.connect_initial().await {
+            Ok(c) => c,
+            Err(err) => {
+                let msg = format!(
+                    "连接或启动 runtime owner 失败 [{:?}]：{}",
+                    err.code, err.message
+                );
+                shell_logger.log_line("ERROR", "ui-bridge", &msg);
+                eprintln!("错误：{msg}");
+                return 1;
+            }
+        };
+        let daemon_addr = Some(client.daemon_info().listen_addr.clone());
+
+        let session_token = read_nonempty_env("WPMMCC_UI_BRIDGE_TOKEN")
+            .unwrap_or_else(|| Uuid::new_v4().simple().to_string());
+        let dist_dir = resolve_desktop_dist_dir();
+
+        let state = Arc::new(UiBridgeState {
+            owner: owner.clone(),
+            profile_info: Arc::new(StdRwLock::new(profile_info.clone())),
+            shell_logger: shell_logger.clone(),
+            daemon_addr: daemon_addr.clone(),
+            session_token,
+            dist_dir,
+        });
+
+        let router = build_ui_bridge_router(state);
+        let listener = match TcpListener::bind(trimmed_addr).await {
+            Ok(l) => l,
+            Err(err) => {
+                let msg = format!("无法监听回环地址 `{trimmed_addr}`：{err}");
+                shell_logger.log_line("ERROR", "ui-bridge", &msg);
+                eprintln!("错误：{msg}");
+                owner.shutdown_if_spawned_and_idle().await;
+                return 1;
+            }
+        };
+
+        let bound_addr = listener
+            .local_addr()
+            .map(|a| a.to_string())
+            .unwrap_or_else(|_| trimmed_addr.to_string());
+        println!(
+            "{}",
+            serde_json::json!({
+                "ok": true,
+                "service": "wpmmcc-desktop-ui-bridge",
+                "listen_addr": bound_addr,
+                "profile": profile_info.profile_name,
+                "daemon_addr": daemon_addr
+            })
+        );
+        let _ = std::io::stdout().flush();
+
+        let serve_res = axum::serve(listener, router)
+            .with_graceful_shutdown(ui_bridge_shutdown_signal())
+            .await;
+
+        owner.shutdown_if_spawned_and_idle().await;
+
+        match serve_res {
+            Ok(()) => 0,
+            Err(err) => {
+                eprintln!("错误：UI Bridge 服务异常退出：{err}");
+                1
+            }
+        }
+    })
+}
+
+#[cfg(not(any(test, debug_assertions, feature = "ui-bridge")))]
+pub fn run_ui_bridge(_profile: Option<&str>, _listen_addr: &str) -> i32 {
+    eprintln!(
+        "error: this wpmmcc-desktop build does not include the `ui-bridge` feature; \
+         rebuild with `--features ui-bridge` (or use a debug build) to run --ui-bridge"
+    );
+    2
+}
+
+/// Non-GUI smoke verification used by CI installer lifecycle pipelines (`--smoke-test`).
+pub fn run_smoke_test(profile: Option<&str>) -> i32 {
+    let profile_cfg = ProfileConfig::resolve(profile);
+    let _ = profile_cfg.ensure_dirs();
+    let shell_logger = DesktopShellLogger::new(profile_cfg.logs_dir.clone());
+    shell_logger.install_panic_hook();
+    let staging_error = stage_bundled_binaries_with_diagnostics(&profile_cfg, Some(&shell_logger));
+    let ui_secret = generate_ui_secret();
+    let owner = OwnerManager::new(profile_cfg.clone(), ui_secret);
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(8 * 1024 * 1024)
+        .build()
+        .expect("tokio runtime");
+
+    rt.block_on(async move {
+        if let Err(err) = owner.connect_initial().await {
+            let env = CommandEnvelope::<serde_json::Value>::failure(
+                "hw.doctor",
+                None,
+                err,
+                ResponseMeta::default(),
+            );
+            println!(
+                "{}",
+                serde_json::json!({
+                    "ok": false,
+                    "profile": profile_cfg.profile_name,
+                    "instance_id": profile_cfg.instance_id,
+                    "command_id": env.command_id,
+                    "data": env.data,
+                    "error": env.error,
+                    "staging_error": staging_error.as_deref()
+                })
+            );
+            return 1;
+        }
+
+        let env = match owner.dispatch_human_ui(None, CommandRequest::HwDoctor).await {
+            Ok(e) => e,
+            Err(err) => CommandEnvelope::<serde_json::Value>::failure(
+                "hw.doctor",
+                None,
+                err,
+                ResponseMeta::default(),
+            ),
+        };
+        println!(
+            "{}",
+            serde_json::json!({
+                "ok": env.ok,
+                "profile": profile_cfg.profile_name,
+                "instance_id": profile_cfg.instance_id,
+                "command_id": env.command_id,
+                "data": env.data,
+                "error": env.error,
+                "staging_error": staging_error.as_deref()
+            })
+        );
+        owner.shutdown_if_spawned_and_idle().await;
+        i32::from(!env.ok)
+    })
+}
+
+#[cfg(any(test, debug_assertions, feature = "ui-e2e"))]
+const DEFAULT_NATIVE_UI_E2E_JS: &str = include_str!("../../../../scripts/native_ui_e2e_driver.js");
+
+#[cfg(any(test, debug_assertions, feature = "ui-e2e"))]
+fn load_native_ui_e2e_js_from_override(script_path: Option<&str>) -> Result<String, String> {
+    if let Some(raw_path) = script_path.map(str::trim).filter(|s| !s.is_empty()) {
+        return std::fs::read_to_string(raw_path)
+            .map_err(|err| format!("failed to read WPMMCC_UI_E2E_SCRIPT_PATH `{raw_path}`: {err}"));
+    }
+    Ok(DEFAULT_NATIVE_UI_E2E_JS.to_string())
+}
+
+#[cfg(any(test, debug_assertions, feature = "ui-e2e"))]
+fn load_native_ui_e2e_js() -> String {
+    let override_path = std::env::var("WPMMCC_UI_E2E_SCRIPT_PATH").ok();
+    load_native_ui_e2e_js_from_override(override_path.as_deref())
+        .unwrap_or_else(|err| panic!("{err}"))
+}
+
+#[cfg(any(test, debug_assertions, feature = "ui-e2e"))]
+fn build_native_ui_e2e_script_with_config(
+    helper_url: Option<&str>,
+    registry_pubkey: Option<&str>,
+) -> String {
+    let cfg_json = serde_json::json!({
+        "helper_url": helper_url,
+        "registry_pubkey": registry_pubkey,
+    })
+    .to_string();
+    let driver_js = load_native_ui_e2e_js();
+    format!("window.__WPMMCC_E2E_CONFIG__ = {cfg_json};\n{driver_js}")
+}
+
+#[cfg(any(test, debug_assertions, feature = "ui-e2e"))]
+fn build_native_ui_e2e_script() -> String {
+    let helper_url = read_nonempty_env("WPMMCC_E2E_HELPER_URL");
+    let registry_pubkey = read_nonempty_env("WPMMCC_E2E_REGISTRY_PUBKEY");
+    build_native_ui_e2e_script_with_config(helper_url.as_deref(), registry_pubkey.as_deref())
+}
+
+#[cfg(any(test, debug_assertions, feature = "ui-e2e"))]
+fn capture_native_window_meta(window: &tauri::WebviewWindow) -> serde_json::Value {
+    let title = window.title().unwrap_or_default();
+    let is_visible = window.is_visible().unwrap_or(false);
+    let scale_factor = window.scale_factor().unwrap_or(1.0);
+    let (inner_width, inner_height) = window
+        .inner_size()
+        .map(|s| (s.width, s.height))
+        .unwrap_or((0, 0));
+    serde_json::json!({
+        "label": window.label(),
+        "title": title,
+        "is_visible": is_visible,
+        "inner_width": inner_width,
+        "inner_height": inner_height,
+        "scale_factor": scale_factor,
+    })
+}
+
+async fn poll_owner_events_loop(
+    owner: OwnerManager,
+    profile_info: Arc<StdRwLock<ProfileRuntimeInfo>>,
+    shell_logger: DesktopShellLogger,
+    app_handle: tauri::AppHandle,
+) {
+    let mut last_seq: Option<u64> = None;
+    let mut last_epoch: Option<String> = None;
+    let mut resync_rx = owner.subscribe_resync_events();
+    let mut status_rx = owner.subscribe_status_events();
+
+    let _ = app_handle.emit("wpmmcc://owner-status", owner.get_status());
+
+    loop {
+        while let Ok(status_dto) = status_rx.try_recv() {
+            let _ = app_handle.emit("wpmmcc://owner-status", status_dto);
+        }
+        while let Ok(resync_evt) = resync_rx.try_recv() {
+            last_epoch = Some(resync_evt.epoch.clone());
+            last_seq = Some(resync_evt.seq);
+            let _ = app_handle.emit("wpmmcc://bus-event", resync_evt);
+        }
+
+        // A5: When supervisor is in Error or Stopped state, STOP hammering connect_or_spawn
+        // and wait passively until human triggers `restart_owner`.
+        let current_phase = owner
+            .supervisor
+            .lock()
+            .map(|s| s.phase)
+            .unwrap_or(OwnerSupervisorPhase::Error);
+        if matches!(
+            current_phase,
+            OwnerSupervisorPhase::Error | OwnerSupervisorPhase::Stopped
+        ) {
+            tokio::select! {
+                Ok(status_dto) = status_rx.recv() => {
+                    let _ = app_handle.emit("wpmmcc://owner-status", status_dto);
+                }
+                _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+            }
+            continue;
+        }
+
+        match owner
+            .poll_events_once_supervised(last_seq, last_epoch.as_deref())
+            .await
+        {
+            Ok(poll) => {
+                let transitioned_ready = owner
+                    .supervisor
+                    .lock()
+                    .map(|mut sup| {
+                        let was_ready = sup.phase == OwnerSupervisorPhase::Ready;
+                        if !was_ready {
+                            sup.mark_ready();
+                        }
+                        !was_ready
+                    })
+                    .unwrap_or(false);
+                if transitioned_ready {
+                    let _ = app_handle.emit("wpmmcc://owner-status", owner.get_status());
+                }
+
+                if last_seq.is_none() {
+                    last_epoch = Some(poll.epoch);
+                    last_seq = Some(poll.current_seq);
+                } else if poll.resync_required {
+                    let resync_evt = BusEvent {
+                        event_id: format!("ev_{}", Uuid::new_v4().simple()),
+                        epoch: poll.epoch.clone(),
+                        seq: poll.current_seq,
+                        event: "bus.resync_required".to_string(),
+                        project_id: None,
+                        env_id: None,
+                        execution_id: None,
+                        detail: serde_json::json!({
+                            "reason": "cursor_gap_or_epoch_change",
+                            "oldest_seq": poll.oldest_seq,
+                            "current_seq": poll.current_seq
+                        }),
+                        resync_required: true,
+                    };
+                    let _ = app_handle.emit("wpmmcc://bus-event", resync_evt);
+                    last_epoch = Some(poll.epoch);
+                    last_seq = Some(poll.current_seq);
+                } else {
+                    last_epoch = Some(poll.epoch);
+                    for evt in poll.events {
+                        if evt.seq > last_seq.unwrap_or(0) {
+                            last_seq = Some(evt.seq);
+                        }
+                        if evt.event == "hw.storage_migrated" {
+                            let _ = refresh_profile_info(
+                                &owner.profile_cfg,
+                                &profile_info,
+                                evt.detail.as_str(),
+                            );
+                        }
+                        let _ = app_handle.emit("wpmmcc://bus-event", evt);
+                    }
+                    if poll.current_seq > last_seq.unwrap_or(0) {
+                        last_seq = Some(poll.current_seq);
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+            Err(err) => {
+                let backoff_plan = owner
+                    .supervisor
+                    .lock()
+                    .ok()
+                    .and_then(|mut sup| {
+                        sup.record_failure_and_plan_restart(Instant::now(), err.message.clone())
+                    });
+                let status_now = owner.get_status();
+                let _ = app_handle.emit("wpmmcc://owner-status", status_now.clone());
+
+                match backoff_plan {
+                    Some(backoff) => {
+                        shell_logger.log_line(
+                            "WARN",
+                            "supervisor",
+                            &format!(
+                                "owner poll failed ({}); scheduling auto-restart {}/{} after {}ms",
+                                err.message,
+                                status_now.recent_restarts,
+                                status_now.max_restarts_per_window,
+                                backoff.as_millis()
+                            ),
+                        );
+                        tokio::select! {
+                            Ok(status_dto) = status_rx.recv() => {
+                                let _ = app_handle.emit("wpmmcc://owner-status", status_dto);
+                                continue;
+                            }
+                            _ = tokio::time::sleep(backoff) => {}
+                        }
+                        let still_recovering = owner
+                            .supervisor
+                            .lock()
+                            .map(|s| (s.phase == OwnerSupervisorPhase::Recovering, s.safe_mode))
+                            .unwrap_or((false, false));
+                        if still_recovering.0 {
+                            let _ = owner.connect_with_options(still_recovering.1).await;
+                        }
+                    }
+                    None => {
+                        shell_logger.log_line(
+                            "ERROR",
+                            "supervisor",
+                            &format!(
+                                "owner restart budget exhausted ({}/{} within 60s); entering error state: {}",
+                                status_now.recent_restarts,
+                                status_now.max_restarts_per_window,
+                                err.message
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run(profile: Option<&str>) {
+    run_with_options(profile, None);
+}
+
+pub fn run_with_options(profile: Option<&str>, ui_e2e_report: Option<&str>) {
+    let profile_cfg = ProfileConfig::resolve(profile);
+    let _ = profile_cfg.ensure_dirs();
+    let shell_logger = DesktopShellLogger::new(profile_cfg.logs_dir.clone());
+    shell_logger.install_panic_hook();
+    let staging_error = stage_bundled_binaries_with_diagnostics(&profile_cfg, Some(&shell_logger));
+    let profile_info = profile_cfg.to_runtime_info();
+    let ui_secret = generate_ui_secret();
+    let owner = OwnerManager::new(profile_cfg, ui_secret);
+
+    if let Err(err) = tauri::async_runtime::block_on(owner.connect_initial()) {
+        let msg = format!(
+            "Desktop 无法连接或启动 runtime owner [{:?}]：{}",
+            err.code, err.message
+        );
+        shell_logger.log_line("ERROR", "startup", &msg);
+        eprintln!("错误：{msg}");
+    }
+
+    #[cfg(not(any(test, debug_assertions, feature = "ui-e2e")))]
+    let _ = ui_e2e_report;
+
+    #[cfg(any(test, debug_assertions, feature = "ui-e2e"))]
+    let ui_e2e_path = ui_e2e_report
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    #[cfg(any(test, debug_assertions, feature = "ui-e2e"))]
+    if let Some(ref report_path) = ui_e2e_path {
+        let _ = std::fs::remove_file(report_path);
+    }
+
+    let builder = create_specta_builder();
+
+    #[cfg(debug_assertions)]
+    if ui_e2e_path.is_none() {
+        let out_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../src/bindings.ts");
+        let _ = builder.export(Typescript::default(), out_path);
+    }
+
+    let mut tauri_builder = tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_updater::Builder::new().build());
+
+    #[cfg(any(test, debug_assertions, feature = "ui-e2e"))]
+    let enable_single_instance = ui_e2e_path.is_none();
+    #[cfg(not(any(test, debug_assertions, feature = "ui-e2e")))]
+    let enable_single_instance = true;
+
+    if enable_single_instance {
+        tauri_builder = tauri_builder.plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            for arg in args {
+                if let Some(oauth_payload) = parse_deeplink_oauth_callback_url(&arg) {
+                    let _ = app.emit("wpmmcc-oauth-callback", oauth_payload);
+                } else if let Some(payload) = parse_deeplink_auth_url(&arg) {
+                    let _ = app.emit("wpmmcc://deeplink-auth", payload);
+                }
+            }
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+        }));
+    }
+
+    #[cfg(any(test, debug_assertions, feature = "ui-e2e"))]
+    let ui_e2e_path_for_setup = ui_e2e_path.clone();
+
+    let app = tauri_builder
+        .manage(AppState {
+            owner,
+            profile_info: Arc::new(StdRwLock::new(profile_info)),
+            shell_logger,
+            event_pump_task: StdMutex::new(None),
+            auth_callback_cancel: StdMutex::new(None),
+            #[cfg(any(test, debug_assertions, feature = "ui-e2e"))]
+            ui_e2e_report_path: ui_e2e_path,
+            #[cfg(any(test, debug_assertions, feature = "ui-e2e"))]
+            native_window_meta: StdMutex::new(None),
+        })
+        .invoke_handler(builder.invoke_handler())
+        .setup(move |app| {
+            builder.mount_events(app);
+            let app_handle = app.handle().clone();
+            let owner_for_task = app_handle.state::<AppState>().owner.clone();
+            let profile_info_for_task = app_handle.state::<AppState>().profile_info.clone();
+            let logger_for_task = app_handle.state::<AppState>().shell_logger.clone();
+            {
+                let running_ver = app_handle.package_info().version.to_string();
+                let owner_for_verify = owner_for_task.clone();
+                let logger_for_verify = logger_for_task.clone();
+                tauri::async_runtime::spawn(async move {
+                    let now_str = chrono::Utc::now().to_rfc3339();
+                    let pending_path = owner_for_verify
+                        .profile_cfg
+                        .data_dir
+                        .join(PENDING_UPGRADE_VERIFICATION_FILE);
+                    if !pending_path.is_file() {
+                        return;
+                    }
+                    let owner_healthy = owner_for_verify.handshake().await.is_ok();
+                    if let Ok(outcome) = verify_pending_upgrade_on_launch_with_health(
+                        &owner_for_verify.profile_cfg.data_dir,
+                        &running_ver,
+                        owner_healthy,
+                        true,
+                        &now_str,
+                    ) && outcome.state != "none"
+                    {
+                        logger_for_verify.log_line(
+                            if outcome.readonly_recovery_required {
+                                "ERROR"
+                            } else {
+                                "INFO"
+                            },
+                            "updater",
+                            &format!(
+                                "launch upgrade verification state={} readonly_recovery={}: {}",
+                                outcome.state, outcome.readonly_recovery_required, outcome.detail
+                            ),
+                        );
+                    }
+                });
+            }
+            if let Some(err_msg) = staging_error {
+                let _ = app_handle.emit(
+                    "wpmmcc://bus-event",
+                    BusEvent {
+                        event_id: format!("ev_{}", Uuid::new_v4().simple()),
+                        epoch: owner_for_task.current_epoch(),
+                        seq: 0,
+                        event: "sidecar.staging_failed".to_string(),
+                        project_id: None,
+                        env_id: None,
+                        execution_id: None,
+                        detail: serde_json::Value::String(err_msg),
+                        resync_required: false,
+                    },
+                );
+            }
+            let handle_for_events = app_handle.clone();
+            // Local timer trigger for fail-closed runtime binding expiry/release (D19). Policy sync
+            // also sweeps online; this covers pure local expiry / offline lease / license expiry.
+            let owner_for_sweep = owner_for_task.clone();
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(15)).await;
+                    let _ = owner_for_sweep
+                        .dispatch_human_ui(
+                            None,
+                            CommandRequest::FadeChannelRuntimeBindingsSweep {
+                                local_workspace_id: "personal".into(),
+                            },
+                        )
+                        .await;
+                }
+            });
+            let pump_task = tauri::async_runtime::spawn(async move {
+                poll_owner_events_loop(
+                    owner_for_task,
+                    profile_info_for_task,
+                    logger_for_task,
+                    handle_for_events,
+                )
+                .await;
+            });
+            if let Ok(mut guard) = app_handle.state::<AppState>().event_pump_task.lock() {
+                *guard = Some(pump_task);
+            }
+
+            #[cfg(any(test, debug_assertions, feature = "ui-e2e"))]
+            if let Some(report_path) = ui_e2e_path_for_setup {
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.show();
+                    let meta = capture_native_window_meta(&window);
+                    if let Ok(mut guard) = app.state::<AppState>().native_window_meta.lock() {
+                        *guard = Some(meta);
+                    }
+                }
+
+                // Leave time for a slow WebView boot and the real template transaction.
+                let watchdog_path = report_path.clone();
+                let watchdog_app = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(160)).await;
+                    if !watchdog_path.exists() {
+                        let meta = watchdog_app
+                            .state::<AppState>()
+                            .native_window_meta
+                            .lock()
+                            .ok()
+                            .and_then(|g| g.clone());
+                        let timeout_payload = serde_json::json!({
+                            "ok": false,
+                            "error": "native WebView E2E timeout (160s)"
+                        });
+                        let _ = write_ui_e2e_report(&watchdog_path, timeout_payload, meta.as_ref());
+                        exit_ui_e2e_with_fallback(&watchdog_app, 1);
+                    }
+                });
+
+                // Native WebView E2E driver task
+                let driver_app = app.handle().clone();
+                let driver_path = report_path;
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                    if let Some(window) = driver_app.get_webview_window("main") {
+                        let _ = window.show();
+                        let meta = capture_native_window_meta(&window);
+                        if let Ok(mut guard) =
+                            driver_app.state::<AppState>().native_window_meta.lock()
+                        {
+                            *guard = Some(meta);
+                        }
+                    }
+
+                    if let Some(window) = driver_app.get_webview_window("main") {
+                        let eval_script = build_native_ui_e2e_script();
+                        if let Err(err) = window.eval(&eval_script) {
+                            let meta = driver_app
+                                .state::<AppState>()
+                                .native_window_meta
+                                .lock()
+                                .ok()
+                                .and_then(|g| g.clone());
+                            let _ = write_ui_e2e_report(
+                                &driver_path,
+                                serde_json::json!({
+                                    "ok": false,
+                                    "error": format!("window.eval failed: {err}")
+                                }),
+                                meta.as_ref(),
+                            );
+                            exit_ui_e2e_with_fallback(&driver_app, 1);
+                        }
+                    } else {
+                        let _ = write_ui_e2e_report(
+                            &driver_path,
+                            serde_json::json!({
+                                "ok": false,
+                                "error": "main WebviewWindow not found"
+                            }),
+                            None,
+                        );
+                        exit_ui_e2e_with_fallback(&driver_app, 1);
+                    }
+                });
+            }
+
+            Ok(())
+        })
+        .build(tauri::generate_context!())
+        .expect("error while building wpmmcc-dev desktop application");
+
+    app.run(|app_handle, event| {
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        if let RunEvent::Opened { urls } = &event {
+            for url in urls {
+                if let Some(oauth_payload) = parse_deeplink_oauth_callback_url(url.as_str()) {
+                    let _ = app_handle.emit("wpmmcc-oauth-callback", oauth_payload);
+                } else if let Some(payload) = parse_deeplink_auth_url(url.as_str()) {
+                    let _ = app_handle.emit("wpmmcc://deeplink-auth", payload);
+                }
+            }
+        }
+        if let RunEvent::Exit = event {
+            if let Ok(mut guard) = app_handle.state::<AppState>().auth_callback_cancel.lock()
+                && let Some(cancel) = guard.take()
+            {
+                let _ = cancel.send(());
+            }
+            if let Ok(mut guard) = app_handle.state::<AppState>().event_pump_task.lock()
+                && let Some(task) = guard.take()
+            {
+                task.abort();
+            }
+            let owner = app_handle.state::<AppState>().owner.clone();
+            tauri::async_runtime::block_on(owner.shutdown_if_spawned_and_idle());
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn export_ts_bindings() {
+        let out_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../src/bindings.ts");
+        export_bindings_to(&out_path).expect("export bindings.ts");
+        assert!(out_path.is_file());
+    }
+
+    #[test]
+    fn export_bindings() {
+        export_ts_bindings();
+    }
+
+    #[test]
+    fn parses_valid_deeplink_auth_urls_and_rejects_malformed() {
+        let valid = "wpmmcc://auth/callback?api_url=http%3A%2F%2F127.0.0.1%3A8787&email=dev%2B1%40example.com&token=wpt_abc123";
+        let parsed = parse_deeplink_auth_url(valid).unwrap();
+        assert_eq!(parsed.api_url, "http://127.0.0.1:8787");
+        assert_eq!(parsed.email, "dev+1@example.com");
+        assert_eq!(parsed.token, "wpt_abc123");
+        assert_eq!(parsed.code, None);
+
+        // K30 critical fix: missing api_url MUST default to official HTTPS, NEVER plaintext http://127.0.0.1:8787!
+        let dev_scheme = "wpmmcc-dev://auth/callback?email=dev%40example.com&token=wpt_xyz";
+        let parsed2 = parse_deeplink_auth_url(dev_scheme).unwrap();
+        assert_eq!(parsed2.api_url, OFFICIAL_CLOUD_API_BASE_URL);
+        assert_eq!(parsed2.email, "dev@example.com");
+        assert_eq!(parsed2.token, "wpt_xyz");
+        assert_eq!(parsed2.code, None);
+
+        // K30 / B5: 60s single-use exchange `code` param supported without legacy token
+        let code_link = "wpmmcc://auth/callback?code=wpc_onetime_999&email=alice%40example.com";
+        let parsed_code = parse_deeplink_auth_url(code_link).unwrap();
+        assert_eq!(parsed_code.api_url, OFFICIAL_CLOUD_API_BASE_URL);
+        assert_eq!(parsed_code.email, "alice@example.com");
+        assert_eq!(parsed_code.token, "");
+        assert_eq!(parsed_code.code.as_deref(), Some("wpc_onetime_999"));
+
+        assert!(parse_deeplink_auth_url("https://example.com/auth").is_none());
+        assert!(parse_deeplink_auth_url("wpmmcc://auth/callback?email=a@b.com").is_none());
+
+        // Wave 2: MCP connector OAuth2 PKCE callbacks (`wpmmcc://oauth/callback` & `wpmmcc-dev://oauth/callback`)
+        let oauth_link = "wpmmcc://oauth/callback?code=oauth_code_abc&state=pkce_state_123&platform_id=feishu";
+        let oauth_parsed = parse_deeplink_oauth_callback_url(oauth_link).unwrap();
+        assert_eq!(oauth_parsed.code.as_deref(), Some("oauth_code_abc"));
+        assert_eq!(oauth_parsed.state.as_deref(), Some("pkce_state_123"));
+        assert_eq!(oauth_parsed.platform_id.as_deref(), Some("feishu"));
+        assert_eq!(oauth_parsed.error, None);
+
+        let oauth_dev_link = "wpmmcc-dev://oauth/callback?code=dev_code_789&state=pkce_dev_456";
+        let oauth_dev_parsed = parse_deeplink_oauth_callback_url(oauth_dev_link).unwrap();
+        assert_eq!(oauth_dev_parsed.code.as_deref(), Some("dev_code_789"));
+        assert_eq!(oauth_dev_parsed.state.as_deref(), Some("pkce_dev_456"));
+
+        let auth_also_accepts_oauth = parse_deeplink_auth_url(oauth_link).unwrap();
+        assert_eq!(auth_also_accepts_oauth.code.as_deref(), Some("oauth_code_abc"));
+
+        let oauth_err_link = "wpmmcc://oauth/callback?error=access_denied&state=pkce_state_123";
+        let oauth_err = parse_deeplink_oauth_callback_url(oauth_err_link).unwrap();
+        assert_eq!(oauth_err.error.as_deref(), Some("access_denied"));
+        assert_eq!(oauth_err.code, None);
+
+        // Portal auth callback is NOT misclassified as MCP OAuth callback
+        assert!(parse_deeplink_oauth_callback_url(code_link).is_none());
+        assert!(parse_deeplink_oauth_callback_url("wpmmcc://oauth/callback?state=only_state").is_none());
+    }
+
+    #[test]
+    fn updater_config_has_https_endpoint_and_no_dummy_test_pubkey() {
+        let cfg_raw = include_str!("../tauri.conf.json");
+        let cfg: serde_json::Value = serde_json::from_str(cfg_raw).unwrap();
+        let pubkey = cfg["plugins"]["updater"]["pubkey"].as_str().unwrap().trim();
+        assert_ne!(
+            pubkey, DUMMY_SEQUENTIAL_UPDATER_PUBKEY,
+            "tauri.conf.json must NEVER contain the dummy sequential test key"
+        );
+        if !pubkey.is_empty() {
+            validate_minisign_updater_pubkey(pubkey)
+                .expect("non-empty pubkey in tauri.conf.json must be valid non-dummy Minisign key");
+        }
+        let endpoints = cfg["plugins"]["updater"]["endpoints"].as_array().unwrap();
+        assert!(!endpoints.is_empty());
+        assert!(endpoints[0].as_str().unwrap().starts_with("https://"));
+        assert_eq!(cfg["bundle"]["createUpdaterArtifacts"], true);
+
+        let rel_raw = include_str!("../tauri.release.conf.json");
+        assert!(
+            !rel_raw.contains(DUMMY_SEQUENTIAL_UPDATER_PUBKEY),
+            "tauri.release.conf.json must NEVER contain dummy pubkey"
+        );
+    }
+
+    #[test]
+    fn ui_bridge_rejects_non_loopback_addresses() {
+        assert!(is_loopback_listen_addr("127.0.0.1:18790"));
+        assert!(is_loopback_listen_addr("localhost:18790"));
+        assert!(is_loopback_listen_addr("127.0.0.1:0"));
+        assert!(!is_loopback_listen_addr("0.0.0.0:18790"));
+        assert!(!is_loopback_listen_addr("192.168.1.5:18790"));
+        assert!(!is_loopback_listen_addr("example.com:80"));
+        assert!(!is_loopback_listen_addr("localhost:notaport"));
+
+        assert_eq!(run_ui_bridge(Some("test-reject"), "0.0.0.0:18790"), 2);
+        assert_eq!(run_ui_bridge(Some("test-reject"), "192.168.1.5:18790"), 2);
+    }
+
+    #[test]
+    fn ui_bridge_html_injection_mime_types_and_traversal_guard() {
+        let tmp = std::env::temp_dir().join(format!(
+            "wpmmcc-ui-bridge-dist-{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(tmp.join("assets")).unwrap();
+        std::fs::write(
+            tmp.join("index.html"),
+            "<!doctype html><html><head><title>App</title></head><body><div id=\"root\"></div></body></html>",
+        )
+        .unwrap();
+        std::fs::write(tmp.join("assets/app.js"), "console.log('ok');").unwrap();
+        std::fs::write(tmp.join("vite.svg"), "<svg></svg>").unwrap();
+
+        let injected = render_bridge_index_html(Some(&tmp), "tok123");
+        assert!(injected.contains(
+            "<script>window.__WPMMCC_UI_BRIDGE__={\"token\":\"tok123\"};</script></head>"
+        ));
+
+        let fallback = render_bridge_index_html(None, "tok456");
+        assert!(fallback.contains("window.__WPMMCC_UI_BRIDGE__={\"token\":\"tok456\"}"));
+
+        assert_eq!(
+            content_type_for_path(Path::new("a.js")),
+            "application/javascript"
+        );
+        assert_eq!(content_type_for_path(Path::new("a.css")), "text/css");
+        assert_eq!(content_type_for_path(Path::new("a.svg")), "image/svg+xml");
+        assert_eq!(content_type_for_path(Path::new("a.png")), "image/png");
+        assert_eq!(
+            content_type_for_path(Path::new("a.json")),
+            "application/json"
+        );
+        assert_eq!(
+            content_type_for_path(Path::new("a.bin")),
+            "application/octet-stream"
+        );
+
+        let ok_js = serve_dist_file(Some(&tmp), "assets/app.js");
+        assert_eq!(ok_js.status(), StatusCode::OK);
+        assert_eq!(
+            ok_js.headers().get(header::CONTENT_TYPE).unwrap(),
+            "application/javascript"
+        );
+
+        let ok_svg = serve_dist_file(Some(&tmp), "vite.svg");
+        assert_eq!(ok_svg.status(), StatusCode::OK);
+        assert_eq!(
+            ok_svg.headers().get(header::CONTENT_TYPE).unwrap(),
+            "image/svg+xml"
+        );
+
+        let traversal = serve_dist_file(Some(&tmp), "assets/../../Cargo.toml");
+        assert_eq!(traversal.status(), StatusCode::FORBIDDEN);
+
+        let missing = serve_dist_file(Some(&tmp), "assets/missing.js");
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    async fn raw_http_request(
+        addr: std::net::SocketAddr,
+        method: &str,
+        path: &str,
+        token: Option<&str>,
+        body: Option<&str>,
+    ) -> (u16, String, String) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let body_bytes = body.unwrap_or("").as_bytes();
+        let mut req = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n");
+        if let Some(tok) = token {
+            req.push_str(&format!("X-Wpmmcc-Ui-Token: {tok}\r\n"));
+        }
+        if body.is_some() {
+            req.push_str("Content-Type: application/json\r\n");
+            req.push_str(&format!("Content-Length: {}\r\n", body_bytes.len()));
+        }
+        req.push_str("\r\n");
+        let mut payload = req.into_bytes();
+        payload.extend_from_slice(body_bytes);
+        if let Err(err) = stream.write_all(&payload).await
+            && !matches!(
+                err.kind(),
+                std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+            )
+        {
+            panic!("raw_http_request write failed: {err}");
+        }
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            match stream.read(&mut chunk).await {
+                Ok(0) => break,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                // RFC 9112 §9.6: early HTTP rejections (e.g., 401 before draining a POST body)
+                // cause BSD/macOS sockets to send a trailing TCP RST after the response bytes.
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+                    ) && !buf.is_empty() =>
+                {
+                    break;
+                }
+                Err(err) => panic!("raw_http_request read failed: {err}"),
+            }
+        }
+        let text = String::from_utf8_lossy(&buf).into_owned();
+        let (head, resp_body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+        let status = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0);
+        (status, head.to_string(), resp_body.to_string())
+    }
+
+    #[tokio::test]
+    async fn ui_bridge_router_serves_health_auth_dispatch_and_events() {
+        use wpmmcc_core_bus::owner::OwnerServer;
+
+        let tmp_home = std::env::temp_dir().join(format!(
+            "wpmmcc-ui-bridge-home-{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp_home).unwrap();
+        let profile_name = format!("ut-ui-bridge-{}", Uuid::new_v4().simple());
+        let profile_cfg = ProfileConfig::resolve_with_home(&tmp_home, Some(&profile_name));
+        let _ = profile_cfg.ensure_dirs();
+        let profile_info = profile_cfg.to_runtime_info();
+        let ui_secret = generate_ui_secret();
+        let mut owner_handle =
+            OwnerServer::start(profile_cfg.clone(), Some(ui_secret.clone())).expect("start owner");
+        let daemon_addr = owner_handle.info().listen_addr.clone();
+        let client = OwnerClient::connect_existing(&profile_cfg, Some(&ui_secret))
+            .await
+            .expect("connect owner");
+        let owner = OwnerManager::from_existing_client(profile_cfg.clone(), ui_secret, client);
+
+        let tmp_dist = std::env::temp_dir().join(format!(
+            "wpmmcc-ui-bridge-e2e-dist-{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(tmp_dist.join("assets")).unwrap();
+        std::fs::write(
+            tmp_dist.join("index.html"),
+            "<!doctype html><html><head><title>BridgeTest</title></head><body>ok</body></html>",
+        )
+        .unwrap();
+        std::fs::write(tmp_dist.join("assets/main.css"), "body{margin:0}").unwrap();
+
+        let token = Uuid::new_v4().simple().to_string();
+        let state = Arc::new(UiBridgeState {
+            owner: owner.clone(),
+            profile_info: Arc::new(StdRwLock::new(profile_info.clone())),
+            shell_logger: DesktopShellLogger::new(profile_cfg.logs_dir.clone()),
+            daemon_addr: Some(daemon_addr.clone()),
+            session_token: token.clone(),
+            dist_dir: Some(tmp_dist.clone()),
+        });
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, build_ui_bridge_router(state)).await;
+        });
+
+        // 1. Health check (no auth required)
+        let (st, _, body) = raw_http_request(addr, "GET", "/api/ui/health", None, None).await;
+        assert_eq!(st, 200);
+        let health: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(health["ok"], true);
+        assert_eq!(health["service"], "wpmmcc-desktop-ui-bridge");
+        assert_eq!(health["profile"], profile_info.profile_name);
+        assert_eq!(health["daemon_addr"], daemon_addr);
+
+        // 2. Root HTML injects token and static asset returns CSS
+        let (st, head, body) = raw_http_request(addr, "GET", "/", None, None).await;
+        assert_eq!(st, 200);
+        assert!(head.to_ascii_lowercase().contains("text/html; charset=utf-8"));
+        assert!(body.contains(&format!("window.__WPMMCC_UI_BRIDGE__={{\"token\":\"{token}\"}}")));
+
+        let (st, head, body) = raw_http_request(addr, "GET", "/assets/main.css", None, None).await;
+        assert_eq!(st, 200);
+        assert!(head.to_ascii_lowercase().contains("text/css"));
+        assert_eq!(body, "body{margin:0}");
+
+        // 3. Auth guard rejects missing or wrong token
+        let (st, _, _) = raw_http_request(addr, "GET", "/api/ui/profile-info", None, None).await;
+        assert_eq!(st, 401);
+        let (st, _, _) =
+            raw_http_request(addr, "GET", "/api/ui/profile-info", Some("wrong"), None).await;
+        assert_eq!(st, 401);
+
+        // 4. Authenticated handshake, operations, profile-info, hardware-doctor, dispatch, run-targets, workspace-services
+        let (st, _, body) =
+            raw_http_request(addr, "GET", "/api/ui/handshake", Some(&token), None).await;
+        assert_eq!(st, 200);
+        let hs: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(hs["protocol_version"], wpmmcc_protocol::PROTOCOL_VERSION);
+        assert_eq!(hs["profile"], profile_info.profile_name);
+
+        let (st, _, body) =
+            raw_http_request(addr, "GET", "/api/ui/operations?active_only=true", Some(&token), None)
+                .await;
+        assert_eq!(st, 200);
+        assert!(serde_json::from_str::<serde_json::Value>(&body).unwrap().is_array());
+
+        let (st, _, body) =
+            raw_http_request(addr, "GET", "/api/ui/profile-info", Some(&token), None).await;
+        assert_eq!(st, 200);
+        let pinfo: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(pinfo["profile_name"], profile_info.profile_name);
+
+        let (st, _, body) =
+            raw_http_request(addr, "POST", "/api/ui/hardware-doctor", Some(&token), Some("{}")).await;
+        assert_eq!(st, 200);
+        let hw: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(hw["ok"], true);
+        assert!(hw["data"].is_object());
+
+        let (st, _, body) = raw_http_request(
+            addr,
+            "POST",
+            "/api/ui/dispatch",
+            Some(&token),
+            Some(r#"{"project_dir":null,"request":{"command":"project_list"}}"#),
+        )
+        .await;
+        assert_eq!(st, 200);
+        let disp: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(disp["ok"], true);
+
+        let (st, _, body) = raw_http_request(
+            addr,
+            "POST",
+            "/api/ui/run-targets",
+            Some(&token),
+            Some(r#"{"project_dir":""}"#),
+        )
+        .await;
+        assert_eq!(st, 200);
+        assert_eq!(body.trim(), "[]");
+
+        let (st, _, body) = raw_http_request(
+            addr,
+            "POST",
+            "/api/ui/workspace-services",
+            Some(&token),
+            Some(r#"{"project_dir":""}"#),
+        )
+        .await;
+        assert_eq!(st, 200);
+        assert_eq!(body.trim(), "[]");
+
+        let (st, _, body) = raw_http_request(
+            addr,
+            "POST",
+            "/api/ui/preview/stop",
+            Some(&token),
+            Some("{}"),
+        )
+        .await;
+        assert_eq!(st, 200);
+        let stop_info: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(stop_info["running"], false);
+
+        let (st, _, body) = raw_http_request(
+            addr,
+            "POST",
+            "/api/ui/preview/telemetry",
+            Some(&token),
+            Some("{}"),
+        )
+        .await;
+        assert_eq!(st, 200);
+        assert_eq!(body.trim(), "[]");
+
+        // 5. Daemon notify -> owner event ring -> GET /api/ui/events (queryless & cursor/epoch)
+        let sample_env = CommandEnvelope::success(
+            "board.upsert",
+            Some("proj_bridge".to_string()),
+            serde_json::json!({}),
+            vec![],
+            ResponseMeta::default(),
+        );
+        owner_handle.bus().notify_daemon_for_envelope(&sample_env).await;
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+        let (st, _, body) =
+            raw_http_request(addr, "GET", "/api/ui/events", Some(&token), None).await;
+        assert_eq!(st, 200);
+        let evts: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(evts["ok"], true);
+        assert_eq!(evts["resync_required"], false);
+        let arr = evts["events"].as_array().unwrap();
+        assert!(arr.iter().any(|e| e["event"] == "board.upsert.completed"));
+
+        let epoch = evts["epoch"].as_str().unwrap();
+        let cur_seq = evts["current_seq"].as_u64().unwrap();
+        let (st, _, body) = raw_http_request(
+            addr,
+            "GET",
+            &format!("/api/ui/events?since_seq={cur_seq}&epoch={epoch}"),
+            Some(&token),
+            None,
+        )
+        .await;
+        assert_eq!(st, 200);
+        let tail: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(tail["resync_required"], false);
+        assert!(tail["events"].as_array().unwrap().is_empty());
+
+        let (st, _, body) = raw_http_request(
+            addr,
+            "GET",
+            "/api/ui/events?since_seq=0&epoch=stale-epoch",
+            Some(&token),
+            None,
+        )
+        .await;
+        assert_eq!(st, 200);
+        let stale: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(stale["resync_required"], true);
+
+        server_task.abort();
+        owner_handle.shutdown().await;
+        let _ = std::fs::remove_dir_all(&tmp_dist);
+        let _ = std::fs::remove_dir_all(&tmp_home);
+    }
+
+    #[tokio::test]
+    async fn ui_bridge_l3_pending_approve_and_issue_ticket_end_to_end() {
+        use wpmmcc_core_bus::owner::OwnerServer;
+
+        let tmp_home = std::env::temp_dir().join(format!(
+            "wpmmcc-ui-bridge-l3-home-{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp_home).unwrap();
+        let profile_name = format!("ut-ui-bridge-l3-{}", Uuid::new_v4().simple());
+        let profile_cfg = ProfileConfig::resolve_with_home(&tmp_home, Some(&profile_name));
+        let _ = profile_cfg.ensure_dirs();
+        let profile_info = profile_cfg.to_runtime_info();
+        let ui_secret = generate_ui_secret();
+        let mut owner_handle =
+            OwnerServer::start(profile_cfg.clone(), Some(ui_secret.clone())).expect("start owner");
+        let client = OwnerClient::connect_existing(&profile_cfg, Some(&ui_secret))
+            .await
+            .expect("connect owner");
+        let owner = OwnerManager::from_existing_client(profile_cfg.clone(), ui_secret, client.clone());
+
+        let proj_dir = std::env::temp_dir().join(format!(
+            "wpmmcc-ui-bridge-l3-proj-{}",
+            Uuid::new_v4().simple()
+        ));
+        let init_env = owner
+            .dispatch_human_ui(
+                None,
+                CommandRequest::ProjectInit {
+                    dir: proj_dir.to_string_lossy().to_string(),
+                    name: "L3 Bridge Test".to_string(),
+                    profile: wpmmcc_protocol::ProjectProfile::Web,
+                    overwrite: false,
+                },
+            )
+            .await
+            .expect("dispatch project init");
+        assert!(init_env.ok, "project init failed: {:?}", init_env.error);
+
+        let vault_init = owner
+            .dispatch_human_ui(
+                None,
+                CommandRequest::VaultSetMasterPassword {
+                    current_passphrase: None,
+                    new_passphrase: "ui-bridge-test-vault-pass".to_string(),
+                    idle_lock_secs: Some(3600),
+                },
+            )
+            .await
+            .expect("dispatch vault set master password");
+        assert!(vault_init.ok, "vault init failed: {:?}", vault_init.error);
+
+        let token = Uuid::new_v4().simple().to_string();
+        let state = Arc::new(UiBridgeState {
+            owner: owner.clone(),
+            profile_info: Arc::new(StdRwLock::new(profile_info)),
+            shell_logger: DesktopShellLogger::new(profile_cfg.logs_dir.clone()),
+            daemon_addr: Some(owner_handle.info().listen_addr.clone()),
+            session_token: token.clone(),
+            dist_dir: None,
+        });
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, build_ui_bridge_router(state)).await;
+        });
+
+        // 1. All 3 L3 endpoints MUST reject missing or invalid X-Wpmmcc-Ui-Token with 401.
+        let (st, _, _) = raw_http_request(addr, "GET", "/api/ui/l3-pending", None, None).await;
+        assert_eq!(st, 401);
+        let (st, _, _) = raw_http_request(
+            addr,
+            "POST",
+            "/api/ui/approve-l3-request",
+            Some("wrong-token"),
+            Some(r#"{"request_id":"l3req_fake"}"#),
+        )
+        .await;
+        assert_eq!(st, 401);
+        let (st, _, _) = raw_http_request(
+            addr,
+            "POST",
+            "/api/ui/issue-l3-ticket",
+            None,
+            Some(r#"{"project_dir":null,"request":{"command":"cloud_logout"}}"#),
+        )
+        .await;
+        assert_eq!(st, 401);
+
+        // 2. Trigger a LocalCli L3 command without a ticket -> denied & queued as pending.
+        let cli_req = CommandRequest::SecretSet {
+            key: "UI_BRIDGE_SECRET_KEY".to_string(),
+            value: "top-secret-bridge-val".to_string(),
+            env_profile: "dev".to_string(),
+        };
+        let denied = client
+            .dispatch(
+                &CallerContext::LocalCli {
+                    interactive_tty: true,
+                    ui_nonce: None,
+                },
+                Some(&proj_dir),
+                cli_req.clone(),
+            )
+            .await
+            .expect("dispatch denied");
+        assert!(!denied.ok);
+        assert_eq!(
+            denied.error.as_ref().unwrap().code,
+            wpmmcc_protocol::ErrorCode::AuthHumanApprovalRequired
+        );
+
+        // 3. GET /api/ui/l3-pending returns the queued request (with redacted secret value).
+        let (st, _, body) =
+            raw_http_request(addr, "GET", "/api/ui/l3-pending", Some(&token), None).await;
+        assert_eq!(st, 200);
+        let pending_json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(pending_json["ok"], true);
+        let reqs = pending_json["requests"].as_array().unwrap();
+        assert_eq!(reqs.len(), 1);
+        let request_id = reqs[0]["request_id"].as_str().unwrap().to_string();
+        assert!(request_id.starts_with("l3req_"));
+        assert_eq!(reqs[0]["command_id"], "secret.set");
+        assert!(
+            !reqs[0]["request_json"]
+                .as_str()
+                .unwrap()
+                .contains("top-secret-bridge-val")
+        );
+
+        // 4. POST /api/ui/approve-l3-request mints a single-use ticket and consumes queue entry.
+        let approve_body = serde_json::json!({
+            "request_id": request_id,
+            "ttl_secs": 60
+        })
+        .to_string();
+        let (st, _, body) = raw_http_request(
+            addr,
+            "POST",
+            "/api/ui/approve-l3-request",
+            Some(&token),
+            Some(&approve_body),
+        )
+        .await;
+        assert_eq!(st, 200, "approve failed: {body}");
+        let approve_json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(approve_json["ok"], true);
+        assert_eq!(approve_json["request_id"], request_id);
+        assert_eq!(approve_json["ttl_secs"], 60);
+        let approved_ticket = approve_json["ticket"].as_str().unwrap().to_string();
+        assert!(approved_ticket.contains('.'));
+
+        // Re-approving the already-consumed request_id must fail (404).
+        let (st, _, body) = raw_http_request(
+            addr,
+            "POST",
+            "/api/ui/approve-l3-request",
+            Some(&token),
+            Some(&approve_body),
+        )
+        .await;
+        assert_eq!(st, 404);
+        let err_json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(err_json["ok"], false);
+        assert!(err_json["error"]["code"].is_string());
+
+        // Pending queue is now empty.
+        let (st, _, body) =
+            raw_http_request(addr, "GET", "/api/ui/l3-pending", Some(&token), None).await;
+        assert_eq!(st, 200);
+        let empty_json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(empty_json["requests"].as_array().unwrap().is_empty());
+
+        // 5. Redeem minted ticket via LocalCli: executes secret.set ONCE, then fails replay!
+        let redeemed = client
+            .dispatch(
+                &CallerContext::LocalCli {
+                    interactive_tty: false,
+                    ui_nonce: Some(approved_ticket.clone()),
+                },
+                Some(&proj_dir),
+                cli_req.clone(),
+            )
+            .await
+            .expect("dispatch redeemed");
+        assert!(
+            redeemed.ok,
+            "approved ticket must execute once: {:?}",
+            redeemed.error
+        );
+
+        let replayed = client
+            .dispatch(
+                &CallerContext::LocalCli {
+                    interactive_tty: false,
+                    ui_nonce: Some(approved_ticket),
+                },
+                Some(&proj_dir),
+                cli_req,
+            )
+            .await
+            .expect("dispatch replayed");
+        assert!(!replayed.ok);
+        assert_eq!(
+            replayed.error.as_ref().unwrap().code,
+            wpmmcc_protocol::ErrorCode::AuthHumanApprovalRequired
+        );
+
+        // 6. POST /api/ui/issue-l3-ticket mints a direct HumanUi ticket for a specific command.
+        let direct_req = CommandRequest::SecretSet {
+            key: "UI_BRIDGE_DIRECT_KEY".to_string(),
+            value: "direct-secret-val".to_string(),
+            env_profile: "staging".to_string(),
+        };
+        let issue_body = serde_json::json!({
+            "project_dir": proj_dir.to_string_lossy().to_string(),
+            "request": direct_req,
+            "ttl_secs": 45
+        })
+        .to_string();
+        let (st, _, body) = raw_http_request(
+            addr,
+            "POST",
+            "/api/ui/issue-l3-ticket",
+            Some(&token),
+            Some(&issue_body),
+        )
+        .await;
+        assert_eq!(st, 200, "issue ticket failed: {body}");
+        let issue_json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(issue_json["ok"], true);
+        assert_eq!(issue_json["ttl_secs"], 45);
+        let direct_ticket = issue_json["ticket"].as_str().unwrap().to_string();
+
+        let direct_once = client
+            .dispatch(
+                &CallerContext::LocalCli {
+                    interactive_tty: false,
+                    ui_nonce: Some(direct_ticket.clone()),
+                },
+                Some(&proj_dir),
+                direct_req.clone(),
+            )
+            .await
+            .expect("dispatch direct once");
+        assert!(
+            direct_once.ok,
+            "direct issued ticket must execute once: {:?}",
+            direct_once.error
+        );
+
+        let direct_replay = client
+            .dispatch(
+                &CallerContext::LocalCli {
+                    interactive_tty: false,
+                    ui_nonce: Some(direct_ticket),
+                },
+                Some(&proj_dir),
+                direct_req,
+            )
+            .await
+            .expect("dispatch direct replay");
+        assert!(!direct_replay.ok);
+        assert_eq!(
+            direct_replay.error.as_ref().unwrap().code,
+            wpmmcc_protocol::ErrorCode::AuthHumanApprovalRequired
+        );
+
+        server_task.abort();
+        owner_handle.shutdown().await;
+        let _ = std::fs::remove_dir_all(&proj_dir);
+        let _ = std::fs::remove_dir_all(&tmp_home);
+    }
+
+    #[test]
+    fn write_ui_e2e_report_merges_native_window_and_creates_parents() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "wpmmcc-ui-e2e-report-test-{}",
+            Uuid::new_v4().simple()
+        ));
+        let report_path = tmp_dir.join("nested").join("report.json");
+        let meta = serde_json::json!({
+            "label": "main",
+            "title": "wpmmcc-dev",
+            "is_visible": true,
+            "inner_width": 1280,
+            "inner_height": 840,
+            "scale_factor": 2.0
+        });
+        let ok = write_ui_e2e_report(
+            &report_path,
+            serde_json::json!({ "ok": true, "tabs_verified": 7 }),
+            Some(&meta),
+        )
+        .expect("write report");
+        assert!(ok);
+        let parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&report_path).unwrap()).unwrap();
+        assert_eq!(parsed["ok"], true);
+        assert_eq!(parsed["tabs_verified"], 7);
+        assert_eq!(parsed["native_window"]["label"], "main");
+        assert_eq!(parsed["native_window"]["is_visible"], true);
+
+        let fail_ok = write_ui_e2e_report(
+            &report_path,
+            serde_json::json!({ "ok": false, "error": "boom" }),
+            None,
+        )
+        .expect("write fail report");
+        assert!(!fail_ok);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn loopback_updater_url_detection_works() {
+        let local_ip: tauri::Url = "http://127.0.0.1:18999/update.json".parse().unwrap();
+        let localhost: tauri::Url = "http://localhost:8080/update.json".parse().unwrap();
+        let ipv6: tauri::Url = "http://[::1]:8080/update.json".parse().unwrap();
+        let remote: tauri::Url = "https://releases.wpmmcc.dev/desktop/darwin/aarch64/0.1.0"
+            .parse()
+            .unwrap();
+        assert!(is_loopback_updater_url(&local_ip));
+        assert!(is_loopback_updater_url(&localhost));
+        assert!(is_loopback_updater_url(&ipv6));
+        assert!(!is_loopback_updater_url(&remote));
+    }
+
+    #[test]
+    fn native_ui_e2e_script_covers_ipc_and_project_views() {
+        let driver_js = load_native_ui_e2e_js();
+        for needle in [
+            "get_profile_info",
+            "run_hardware_doctor",
+            "check_desktop_update",
+            "finish_ui_e2e",
+            "e2e_emit_bus_ping",
+            "e2e_loopback_get",
+            "e2e_seed_preview_telemetry",
+            "概览与规范",
+            "项目环境",
+            "任务看板",
+            "测试与预览",
+            "问题与 Agent",
+            "安全与密钥",
+            "项目协同",
+            "交付导出",
+            "board_audit_rendered",
+            "issue_created_from_preview",
+            "l3_cancel_worked",
+            "l3_cancel_kept_file",
+            "checkpoint_restored",
+            "checkpoint_file_restored",
+            "export_l3_cancel_worked",
+            "export_cancel_no_archive",
+            "cloud_logged_out_verified",
+            "manual_board_card_created",
+            "manual_issue_retest_ran",
+            "manual_issue_closed_without_agent",
+            "cli_view_verified",
+            "global_views",
+            "completed_operations",
+            "ade_stale_review_rejected",
+            "ade_review_merged",
+            "ade_board_pending_acceptance",
+            "ade_issue_pending_retest",
+            "ade_issue_verified_explicitly",
+            "ade_review_l3_cleared",
+            "tarball_exported",
+            "registry_refreshed",
+            "project_reindexed",
+            "project_deleted_safe",
+        ] {
+            assert!(
+                driver_js.contains(needle),
+                "native_ui_e2e_driver.js missing expected needle: {needle}"
+            );
+        }
+
+        let injected = build_native_ui_e2e_script_with_config(
+            Some("http://127.0.0.1:19999"),
+            Some("BASE64_PUBKEY"),
+        );
+        assert!(injected.starts_with("window.__WPMMCC_E2E_CONFIG__ = "));
+        assert!(injected.contains("http://127.0.0.1:19999"));
+        assert!(injected.contains("BASE64_PUBKEY"));
+        assert!(injected.contains("finish_ui_e2e"));
+    }
+
+    #[test]
+    fn load_native_ui_e2e_js_supports_default_and_override_path() {
+        let loaded_default = load_native_ui_e2e_js();
+        assert!(!loaded_default.is_empty());
+        assert!(loaded_default.contains("finish_ui_e2e"));
+        if read_nonempty_env("WPMMCC_UI_E2E_SCRIPT_PATH").is_none() {
+            assert_eq!(loaded_default, DEFAULT_NATIVE_UI_E2E_JS);
+        }
+        assert_eq!(
+            load_native_ui_e2e_js_from_override(None).unwrap(),
+            DEFAULT_NATIVE_UI_E2E_JS
+        );
+        assert_eq!(
+            load_native_ui_e2e_js_from_override(Some("   ")).unwrap(),
+            DEFAULT_NATIVE_UI_E2E_JS
+        );
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "wpmmcc-ui-e2e-driver-override-{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let override_file = tmp_dir.join("custom_driver.js");
+        let custom_src = "(() => { window.__CUSTOM_E2E__ = true; })();";
+        std::fs::write(&override_file, custom_src).unwrap();
+
+        let loaded = load_native_ui_e2e_js_from_override(override_file.to_str())
+            .expect("override script should load");
+        assert_eq!(loaded, custom_src);
+
+        let missing = tmp_dir.join("does_not_exist.js");
+        let err = load_native_ui_e2e_js_from_override(missing.to_str())
+            .expect_err("missing override script must fail clearly");
+        assert!(
+            err.contains("WPMMCC_UI_E2E_SCRIPT_PATH"),
+            "unexpected error: {err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn project_dir_validator_blocks_non_project_dirs_and_allows_valid_workspaces() {
+        use wpmmcc_core_bus::owner::OwnerServer;
+
+        let base = std::env::temp_dir().join(format!(
+            "wpmmcc-desktop-sandbox-val-{}",
+            Uuid::new_v4().simple()
+        ));
+        let home = base.join("home");
+        let non_project = base.join("arbitrary-dir");
+        let valid_project = base.join("valid-proj");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&non_project).unwrap();
+        std::fs::create_dir_all(&valid_project).unwrap();
+
+        let profile_cfg = ProfileConfig::resolve_with_home(&home, Some("ut-sandbox"));
+        let ui_secret = generate_ui_secret();
+        let mut owner_handle =
+            OwnerServer::start(profile_cfg.clone(), Some(ui_secret.clone())).expect("start owner");
+        let client = OwnerClient::connect_existing(&profile_cfg, Some(&ui_secret))
+            .await
+            .expect("connect owner");
+        let owner = OwnerManager::from_existing_client(profile_cfg, ui_secret, client);
+
+        // Populate valid run.json and workspace.toml in a directory WITHOUT wpmmcc.json
+        let sample_run_json = r#"{"targets":[{"id":"t1","label":"Test","command":"echo hi","inputs":[]}]}"#;
+        let sample_workspace_toml = "schema_version = \"1.0\"\nprofile = \"web\"\n\n[[services]]\nid = \"api\"\nlabel = \"API\"\nprovider = \"native\"\nport = 8080\n";
+        std::fs::write(non_project.join("run.json"), sample_run_json).unwrap();
+        std::fs::write(non_project.join("workspace.toml"), sample_workspace_toml).unwrap();
+
+        assert!(validate_registered_or_valid_project_dir("").is_none());
+        assert!(validate_registered_or_valid_project_dir("   ").is_none());
+        assert!(
+            validate_registered_or_valid_project_dir(
+                &base.join("does-not-exist").to_string_lossy()
+            )
+            .is_none()
+        );
+        assert!(
+            validate_registered_or_valid_project_dir(&non_project.to_string_lossy()).is_none()
+        );
+        assert!(list_run_targets_inner(&owner, &non_project.to_string_lossy()).await.is_empty());
+        assert!(list_workspace_services_inner(&owner, &non_project.to_string_lossy()).await.is_empty());
+
+        // Valid project with wpmmcc.json + workspace.toml + run.json is accepted
+        std::fs::write(valid_project.join("wpmmcc.json"), r#"{"name":"ok"}"#).unwrap();
+        std::fs::write(valid_project.join("run.json"), sample_run_json).unwrap();
+        std::fs::write(valid_project.join("workspace.toml"), sample_workspace_toml).unwrap();
+
+        let validated =
+            validate_registered_or_valid_project_dir(&valid_project.to_string_lossy()).unwrap();
+        assert_eq!(validated, std::fs::canonicalize(&valid_project).unwrap());
+        let services = list_workspace_services_inner(&owner, &valid_project.to_string_lossy()).await;
+        assert_eq!(services.len(), 1);
+        assert_eq!(services[0].id, "api");
+        let targets = list_run_targets_inner(&owner, &valid_project.to_string_lossy()).await;
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].id, "t1");
+
+        owner_handle.shutdown().await;
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn preview_proxy_keys_are_scoped_per_project_dir_and_preserve_legacy_default() {
+        assert_eq!(normalize_preview_key(None, ""), "default");
+        assert_eq!(normalize_preview_key(None, "  web "), "web");
+        assert_eq!(normalize_preview_key(Some("   "), "default"), "default");
+
+        let base = std::env::temp_dir().join(format!(
+            "wpmmcc-preview-scope-{}",
+            Uuid::new_v4().simple()
+        ));
+        let proj_a = base.join("proj-a");
+        let proj_b = base.join("proj-b");
+        std::fs::create_dir_all(&proj_a).unwrap();
+        std::fs::create_dir_all(&proj_b).unwrap();
+
+        let key_a = normalize_preview_key(Some(&proj_a.to_string_lossy()), "default");
+        let key_b = normalize_preview_key(Some(&proj_b.to_string_lossy()), "default");
+        assert_ne!(key_a, key_b);
+        assert!(key_a.ends_with("::default"));
+        assert!(key_b.ends_with("::default"));
+
+        // Equivalent path with trailing slash normalizes to identical canonical key
+        let key_a_trailing = normalize_preview_key(
+            Some(&format!("{}/", proj_a.to_string_lossy())),
+            "default",
+        );
+        assert_eq!(key_a, key_a_trailing);
+
+        // Non-existent path falls back to trimmed path without panicking
+        let fallback_key = normalize_preview_key(Some("  /nonexistent/proj-x  "), "api");
+        assert_eq!(fallback_key, "/nonexistent/proj-x::api");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn bus_event_loop_recovers_from_broadcast_lag_and_emits_resync_required() {
+        let (tx, rx) = tokio::sync::broadcast::channel::<BusEvent>(256);
+
+        // Overflow the 256-slot broadcast buffer before the consumer polls (>256 events).
+        for i in 0..300u32 {
+            let _ = tx.send(BusEvent {
+                event_id: format!("ev_{i}"),
+                epoch: "ep_test".to_string(),
+                seq: u64::from(i) + 1,
+                event: "fs.changed".to_string(),
+                project_id: Some("proj_lag".to_string()),
+                env_id: None,
+                execution_id: None,
+                detail: serde_json::json!(format!("file-{i}.txt")),
+                resync_required: false,
+            });
+        }
+
+        let collected = Arc::new(StdMutex::new(Vec::<BusEvent>::new()));
+        let collected_task = collected.clone();
+        let forward_task = tokio::spawn(async move {
+            forward_bus_events(rx, move |evt| {
+                collected_task.lock().unwrap().push(evt);
+            })
+            .await;
+        });
+
+        // Allow the forwarding loop to drain lagged + buffered events, then send a fresh event.
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        let _ = tx.send(BusEvent {
+            event_id: "ev_post".to_string(),
+            epoch: "ep_test".to_string(),
+            seq: 301,
+            event: "board.upsert.completed".to_string(),
+            project_id: Some("proj_lag".to_string()),
+            env_id: None,
+            execution_id: None,
+            detail: serde_json::json!("post-lag-ok"),
+            resync_required: false,
+        });
+        drop(tx);
+
+        forward_task.await.expect("forward task finishes cleanly on Closed");
+
+        let events = collected.lock().unwrap();
+        let resync = events
+            .iter()
+            .find(|e| e.event == "bus.resync_required")
+            .expect("must emit bus.resync_required after >256 overflow");
+        assert_eq!(resync.project_id, None);
+        assert!(resync.resync_required);
+        assert_eq!(resync.detail, serde_json::json!("skipped=44"));
+        assert!(
+            events
+                .iter()
+                .any(|e| e.event == "board.upsert.completed" && e.detail == serde_json::json!("post-lag-ok")),
+            "event loop must keep receiving subsequent events after RecvError::Lagged"
+        );
+    }
+
+    #[tokio::test]
+    async fn a01_desktop_fails_closed_when_owner_lock_held_and_dead_health() {
+        use wpmmcc_core_bus::daemon::{DaemonInfo, write_daemon_info_atomic};
+        use wpmmcc_core_bus::owner::OwnerLockGuard;
+
+        let base = std::env::temp_dir().join(format!(
+            "wpmmcc-desktop-a01-locked-{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let profile_cfg = ProfileConfig::resolve_with_home(&base, Some("desktop-locked"));
+        profile_cfg.ensure_dirs().unwrap();
+
+        let guard = OwnerLockGuard::try_acquire(&profile_cfg.owner_lock_file).unwrap();
+        let dead_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_addr = dead_listener.local_addr().unwrap();
+        drop(dead_listener);
+        write_daemon_info_atomic(
+            &profile_cfg.daemon_file,
+            &DaemonInfo {
+                pid: 999_999,
+                profile: profile_cfg.profile_name.clone(),
+                instance_id: "own_dead".into(),
+                protocol_version: wpmmcc_protocol::PROTOCOL_VERSION.into(),
+                min_supported_version: wpmmcc_protocol::MIN_SUPPORTED_PROTOCOL_VERSION.into(),
+                listen_addr: dead_addr.to_string(),
+                token: "dead-tok".into(),
+                epoch: "ep-dead".into(),
+                started_at: "2026-12-01T00:00:00Z".into(),
+            },
+        )
+        .unwrap();
+
+        let ui_secret = generate_ui_secret();
+        let err = connect_or_spawn_desktop_owner(&profile_cfg, &ui_secret, None)
+            .await
+            .err()
+            .expect("must fail closed when owner.lock held & /health dead");
+        assert_eq!(err.code, ErrorCode::OwnerUnavailable);
+
+        drop(guard);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn a01_desktop_attaches_without_killing_active_operations() {
+        use wpmmcc_core_bus::owner::OwnerServer;
+
+        let base = std::env::temp_dir().join(format!(
+            "wpmmcc-desktop-a01-active-{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let profile_cfg = ProfileConfig::resolve_with_home(&base, Some("desktop-active"));
+        profile_cfg.ensure_dirs().unwrap();
+
+        // Start a headless owner (ui_secret: None) with an active Running operation.
+        let mut owner_handle = OwnerServer::start(profile_cfg.clone(), None).unwrap();
+        let headless_instance_id = owner_handle.info().instance_id.clone();
+        owner_handle
+            .bus()
+            .index()
+            .insert_operation(&OperationRecord {
+                operation_id: "op_active_1".into(),
+                idempotency_key: None,
+                owner_instance_id: headless_instance_id.clone(),
+                caller_kind: "local_cli".into(),
+                caller_id: "cli".into(),
+                command_id: "env.control".into(),
+                project_id: None,
+                env_project_id: None,
+                resource_scope: "env".into(),
+                state: OperationState::Running,
+                result_json: None,
+                error: None,
+                created_at_ms: 1000,
+                updated_at_ms: 1000,
+                project_scope: None,
+                request_fingerprint: None,
+            })
+            .unwrap();
+
+        let ui_secret = generate_ui_secret();
+        let attached = connect_or_spawn_desktop_owner(&profile_cfg, &ui_secret, None)
+            .await
+            .expect("must attach to existing owner while active ops exist");
+        assert_eq!(attached.daemon_info().instance_id, headless_instance_id);
+        assert!(!attached.spawned_by_this_client());
+
+        let active_ops = attached.list_operations(None, true).await.unwrap();
+        assert_eq!(active_ops.len(), 1);
+        assert_eq!(active_ops[0].operation_id, "op_active_1");
+
+        owner_handle.shutdown().await;
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn m05_tauri_diagnostic_helper_handles_absent_vs_failed_staging() {
+        let base = std::env::temp_dir().join(format!(
+            "wpmmcc-tauri-m05-{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+
+        let ok_cfg = ProfileConfig::resolve_with_home(&base.join("home-ok"), Some("m05ok"));
+        assert!(stage_bundled_binaries_with_diagnostics(&ok_cfg, None).is_none());
+
+        let bad_cfg = ProfileConfig::resolve_with_home(&base.join("home-bad"), Some("m05bad"));
+        std::fs::create_dir_all(&bad_cfg.data_dir).unwrap();
+        // Block bin_dir creation with a regular file
+        std::fs::write(&bad_cfg.bin_dir, b"not-a-directory").unwrap();
+        let shell_logger = DesktopShellLogger::new(bad_cfg.logs_dir.clone());
+        let diag = stage_bundled_binaries_with_diagnostics(&bad_cfg, Some(&shell_logger))
+            .expect("blocked bin_dir must return diagnostic error");
+        assert!(
+            diag.contains("create_bin_dir") && diag.contains(&bad_cfg.bin_dir.to_string_lossy().to_string()),
+            "diag={diag}"
+        );
+        let shell_log_text = std::fs::read_to_string(shell_logger.active_log_path()).unwrap();
+        assert!(shell_log_text.contains("[staging]"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn shell_logger_rotates_three_files_and_redacts_secrets() {
+        let base = std::env::temp_dir().join(format!(
+            "wpmmcc-shell-log-{}",
+            Uuid::new_v4().simple()
+        ));
+        let logger = DesktopShellLogger::with_limits(base.clone(), 1024, 3);
+        for i in 0..40 {
+            logger.log_line(
+                "ERROR",
+                "ipc",
+                &format!(
+                    "entry-{i:02} failed with Authorization: Bearer secret_tok_{i} and sk-live-abcdef0123456789abcdef payload padding 0123456789abcdef0123456789"
+                ),
+            );
+        }
+
+        let f0 = base.join("desktop-shell.log");
+        let f1 = base.join("desktop-shell.log.1");
+        let f2 = base.join("desktop-shell.log.2");
+        let f3 = base.join("desktop-shell.log.3");
+        assert!(f0.is_file());
+        assert!(f1.is_file());
+        assert!(f2.is_file());
+        assert!(!f3.exists(), "max_files=3 must never create .3");
+
+        for p in [&f0, &f1, &f2] {
+            let txt = std::fs::read_to_string(p).unwrap();
+            assert!(!txt.contains("secret_tok_"), "secret leaked in {p:?}: {txt}");
+            assert!(!txt.contains("sk-live-abcdef"), "API key leaked in {p:?}: {txt}");
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn updater_loopback_minisign_verifies_valid_and_rejects_tampered_wrong_key_and_dummy_keys() {
+        use ring::rand::SystemRandom;
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        fn format_ephemeral_minisign_pubkey(kp: &Ed25519KeyPair, key_id: [u8; 8]) -> String {
+            let mut raw = Vec::with_capacity(42);
+            raw.extend_from_slice(b"Ed");
+            raw.extend_from_slice(&key_id);
+            raw.extend_from_slice(kp.public_key().as_ref());
+            let inner = format!("untrusted comment: ephemeral test key\n{}\n", B64.encode(&raw));
+            B64.encode(inner.as_bytes())
+        }
+
+        fn sign_ephemeral_minisign(
+            kp: &Ed25519KeyPair,
+            key_id: [u8; 8],
+            artifact: &[u8],
+            version: &str,
+        ) -> String {
+            let sig_data = kp.sign(artifact);
+            let mut raw_sig = Vec::with_capacity(74);
+            raw_sig.extend_from_slice(b"Ed");
+            raw_sig.extend_from_slice(&key_id);
+            raw_sig.extend_from_slice(sig_data.as_ref());
+
+            let trusted_comment = format!("timestamp:1700000000\tfile:app.tar.gz\tversion:{version}");
+            let mut global_msg = Vec::with_capacity(64 + trusted_comment.len());
+            global_msg.extend_from_slice(sig_data.as_ref());
+            global_msg.extend_from_slice(trusted_comment.as_bytes());
+            let sig_global = kp.sign(&global_msg);
+
+            let sig_text = format!(
+                "untrusted comment: ephemeral sig\n{}\ntrusted comment: {trusted_comment}\n{}\n",
+                B64.encode(&raw_sig),
+                B64.encode(sig_global.as_ref())
+            );
+            B64.encode(sig_text.as_bytes())
+        }
+
+        let rng = SystemRandom::new();
+        let pkcs8_a = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let kp_a = Ed25519KeyPair::from_pkcs8(pkcs8_a.as_ref()).unwrap();
+        let key_id_a: [u8; 8] = [0xA1, 0xB2, 0xC3, 0xD4, 0xE5, 0xF6, 0x17, 0x28];
+        let pub_a = format_ephemeral_minisign_pubkey(&kp_a, key_id_a);
+
+        let pkcs8_b = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let kp_b = Ed25519KeyPair::from_pkcs8(pkcs8_b.as_ref()).unwrap();
+        let key_id_b: [u8; 8] = [0x99, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22];
+        let pub_b = format_ephemeral_minisign_pubkey(&kp_b, key_id_b);
+
+        let valid_artifact = b"wpmmcc-valid-release-tarball-payload-v9.9.9".to_vec();
+        let tampered_artifact = b"wpmmcc-TAMPERED-release-tarball-payload-v9".to_vec();
+        let sig_a = sign_ephemeral_minisign(&kp_a, key_id_a, &valid_artifact, "9.9.9");
+
+        let tamper_flag = Arc::new(AtomicBool::new(false));
+        let tamper_for_srv = tamper_flag.clone();
+        let valid_for_srv = valid_artifact.clone();
+        let tampered_for_srv = tampered_artifact.clone();
+        let sig_for_srv = sig_a.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let dl_url = format!("{base_url}/app.tar.gz");
+
+        let router = Router::new()
+            .route(
+                "/update.json",
+                get(move || {
+                    let dl_url = dl_url.clone();
+                    let sig_for_srv = sig_for_srv.clone();
+                    async move {
+                        Json(serde_json::json!({
+                            "version": "9.9.9",
+                            "notes": "Ephemeral Minisign loopback test",
+                            "pub_date": "2026-12-01T00:00:00Z",
+                            "url": dl_url,
+                            "signature": sig_for_srv
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/app.tar.gz",
+                get(move || {
+                    let tamper = tamper_for_srv.load(Ordering::SeqCst);
+                    let bytes = if tamper {
+                        tampered_for_srv.clone()
+                    } else {
+                        valid_for_srv.clone()
+                    };
+                    async move { bytes }
+                }),
+            );
+
+        let srv_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let mut ctx = tauri::test::mock_context(tauri::test::noop_assets());
+        ctx.config_mut().plugins.0.insert(
+            "updater".to_string(),
+            serde_json::json!({
+                "pubkey": "",
+                "endpoints": ["https://releases.wpmmcc.dev/desktop/latest.json"],
+                // Loopback HTTP mocks for this unit test only; production default endpoints stay HTTPS.
+                "dangerousInsecureTransportProtocol": true
+            }),
+        );
+        let app = tauri::test::mock_builder()
+            .plugin(tauri_plugin_updater::Builder::new().build())
+            .build(ctx)
+            .expect("mock tauri app");
+        let endpoint = format!("{base_url}/update.json");
+
+        // 1. Dummy sequential key and empty key MUST fail closed before making any HTTP call
+        assert!(
+            build_desktop_updater_with_overrides(
+                app.handle(),
+                Some(endpoint.clone()),
+                Some(DUMMY_SEQUENTIAL_UPDATER_PUBKEY.to_string()),
+            )
+            .is_err()
+        );
+        assert!(
+            build_desktop_updater_with_overrides(
+                app.handle(),
+                Some(endpoint.clone()),
+                Some(String::new()),
+            )
+            .is_err()
+        );
+
+        // 2. Valid key A + valid artifact passes Minisign verification and returns exact bytes
+        let updater_ok = build_desktop_updater_with_overrides(
+            app.handle(),
+            Some(endpoint.clone()),
+            Some(pub_a.clone()),
+        )
+        .unwrap();
+        let update_ok = updater_ok.check().await.unwrap().expect("update available");
+        assert_eq!(update_ok.version, "9.9.9");
+        let downloaded = update_ok.download(|_, _| {}, || {}).await.unwrap();
+        assert_eq!(downloaded, valid_artifact);
+
+        // 3. Tampered artifact bytes MUST fail Minisign signature verification
+        tamper_flag.store(true, Ordering::SeqCst);
+        let updater_tamper = build_desktop_updater_with_overrides(
+            app.handle(),
+            Some(endpoint.clone()),
+            Some(pub_a),
+        )
+        .unwrap();
+        let update_tamper = updater_tamper.check().await.unwrap().expect("update available");
+        assert!(
+            update_tamper.download(|_, _| {}, || {}).await.is_err(),
+            "tampered artifact must be rejected by Minisign verification"
+        );
+
+        // 4. Wrong key B MUST fail Minisign signature verification
+        tamper_flag.store(false, Ordering::SeqCst);
+        let updater_wrong = build_desktop_updater_with_overrides(
+            app.handle(),
+            Some(endpoint),
+            Some(pub_b),
+        )
+        .unwrap();
+        let update_wrong = updater_wrong.check().await.unwrap().expect("update available");
+        assert!(
+            update_wrong.download(|_, _| {}, || {}).await.is_err(),
+            "wrong public key must be rejected by Minisign verification"
+        );
+
+        srv_task.abort();
+    }
+
+    #[test]
+    fn updater_candidate_lock_rejects_version_sha_build_change_expired_revoked_replay_and_passes_match() {
+        let now = "2026-12-19T20:00:00Z";
+        let sha_12 = "a".repeat(64);
+        let sha_13 = "b".repeat(64);
+
+        let expected = UpdaterInstallLock {
+            version: "1.2.0".to_string(),
+            build_number: Some("20261219.1".to_string()),
+            sha256: sha_12.clone(),
+            revision_seq: Some(12),
+            expires_at: Some("2026-12-20T00:00:00Z".to_string()),
+            last_seen_revision_seq: Some(12),
+        };
+
+        let matching = UpdaterCandidateMeta {
+            component: "desktop_client".to_string(),
+            channel: "stable".to_string(),
+            target: "darwin-aarch64".to_string(),
+            version: "1.2.0".to_string(),
+            build_number: Some("20261219.1".to_string()),
+            sha256: sha_12.clone(),
+            revision_seq: 12,
+            expires_at: Some("2026-12-20T00:00:00Z".to_string()),
+            revoked: false,
+            notes: Some("Verified candidate".to_string()),
+        };
+
+        // 1. Exact matching candidate passes
+        assert!(validate_updater_candidate_lock(&expected, &matching, now).is_ok());
+
+        // 2. Candidate changed from 1.2.0 -> 1.3.0 aborts with UPDATE_CANDIDATE_CHANGED
+        let mut drifted_ver = matching.clone();
+        drifted_ver.version = "1.3.0".to_string();
+        drifted_ver.sha256 = sha_13.clone();
+        drifted_ver.revision_seq = 13;
+        let err_ver = validate_updater_candidate_lock(&expected, &drifted_ver, now).unwrap_err();
+        assert_eq!(err_ver.code(), "UPDATE_CANDIDATE_CHANGED");
+        match err_ver {
+            UpdaterLockError::UpdateCandidateChanged {
+                expected_version,
+                actual_version,
+                expected_sha256,
+                actual_sha256,
+                ..
+            } => {
+                assert_eq!(expected_version, "1.2.0");
+                assert_eq!(actual_version, "1.3.0");
+                assert_eq!(expected_sha256, sha_12);
+                assert_eq!(actual_sha256, sha_13);
+            }
+            other => panic!("expected UpdateCandidateChanged, got {other:?}"),
+        }
+
+        // 2b. Same version but different SHA-256 or build_number also aborts with UPDATE_CANDIDATE_CHANGED
+        let mut drifted_sha = matching.clone();
+        drifted_sha.sha256 = sha_13.clone();
+        assert_eq!(
+            validate_updater_candidate_lock(&expected, &drifted_sha, now)
+                .unwrap_err()
+                .code(),
+            "UPDATE_CANDIDATE_CHANGED"
+        );
+        let mut drifted_build = matching.clone();
+        drifted_build.build_number = Some("20261219.2".to_string());
+        assert_eq!(
+            validate_updater_candidate_lock(&expected, &drifted_build, now)
+                .unwrap_err()
+                .code(),
+            "UPDATE_CANDIDATE_CHANGED"
+        );
+
+        // 3. Expired manifest aborts with UPDATE_MANIFEST_EXPIRED
+        let mut expired = matching.clone();
+        expired.expires_at = Some("2026-12-19T19:59:59Z".to_string());
+        assert_eq!(
+            validate_updater_candidate_lock(&expected, &expired, now)
+                .unwrap_err()
+                .code(),
+            "UPDATE_MANIFEST_EXPIRED"
+        );
+
+        // 4. Revoked manifest aborts with UPDATE_REVOKED
+        let mut revoked = matching.clone();
+        revoked.revoked = true;
+        assert_eq!(
+            validate_updater_candidate_lock(&expected, &revoked, now)
+                .unwrap_err()
+                .code(),
+            "UPDATE_REVOKED"
+        );
+
+        // 5. Downgrade / replay revision_seq aborts with UPDATE_REPLAY_REJECTED
+        let mut replay = matching.clone();
+        replay.revision_seq = 11;
+        assert_eq!(
+            validate_updater_candidate_lock(&expected, &replay, now)
+                .unwrap_err()
+                .code(),
+            "UPDATE_REPLAY_REJECTED"
+        );
+    }
+
+    #[test]
+    fn updater_pending_upgrade_verification_never_counts_pending_restart_as_upgraded_ok() {
+        let dir = std::env::temp_dir().join(format!(
+            "wpmmcc-updater-verify-{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let rec = PendingUpgradeVerification {
+            target_version: "1.2.0".to_string(),
+            target_sha256: "c".repeat(64),
+            previous_version: "1.1.0".to_string(),
+            target_build_number: Some("b42".to_string()),
+            target_revision_seq: 12,
+            staged_at: "2026-12-19T20:00:00Z".to_string(),
+            stage: "staged_before_install".to_string(),
+            owner_stopped_before_install: true,
+            recovery_hint_dir: Some(dir.join("pre-migration").to_string_lossy().to_string()),
+        };
+        let saved = persist_pending_upgrade_verification(&dir, &rec).unwrap();
+        assert!(saved.is_file());
+
+        // Still running previous_version -> MUST stay pending_restart, NEVER upgraded_ok!
+        let before_restart =
+            verify_pending_upgrade_on_launch(&dir, "1.1.0", "2026-12-19T20:01:00Z").unwrap();
+        assert_eq!(before_restart.state, "pending_restart");
+        assert!(saved.is_file(), "pending file must stay until relaunch confirms target version");
+
+        // Next launch running target_version -> verified upgraded_ok and pending file cleared
+        let after_restart =
+            verify_pending_upgrade_on_launch(&dir, "1.2.0", "2026-12-19T20:02:00Z").unwrap();
+        assert_eq!(after_restart.state, "upgraded_ok");
+        assert!(!saved.is_file(), "pending file must be cleaned once upgrade is verified");
+
+        // Monotonic revision_seq tracker never regresses
+        record_last_seen_updater_revision(&dir, 15).unwrap();
+        record_last_seen_updater_revision(&dir, 10).unwrap();
+        assert_eq!(read_last_seen_updater_revision(&dir), Some(15));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t4_14_production_rejects_env_overrides_and_non_https_endpoints() {
+        // Production rejects any WPMMCC_UPDATER_* env override (fail-closed)
+        assert!(
+            resolve_updater_overrides(
+                true,
+                Some("https://evil.example/update.json".to_string()),
+                None
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_updater_overrides(true, None, Some("fake-pubkey".to_string())).is_err()
+        );
+        assert!(resolve_updater_overrides(true, None, None).is_ok());
+
+        // Debug/test permits overrides
+        let (ep, pk) = resolve_updater_overrides(
+            false,
+            Some("http://127.0.0.1:9999/update.json".to_string()),
+            Some("pubkey_val".to_string()),
+        )
+        .unwrap();
+        assert_eq!(ep.as_deref(), Some("http://127.0.0.1:9999/update.json"));
+        assert_eq!(pk.as_deref(), Some("pubkey_val"));
+
+        // Production strictly rejects even loopback http://
+        assert!(validate_updater_endpoint_url("https://releases.wpmmcc.dev/update.json", true).is_ok());
+        assert!(validate_updater_endpoint_url("http://127.0.0.1:8787/update.json", true).is_err());
+        assert!(validate_updater_endpoint_url("http://releases.wpmmcc.dev/update.json", true).is_err());
+        assert!(validate_updater_endpoint_url("file:///tmp/update.json", false).is_err());
+        // Debug/test allows loopback http:// but still rejects remote http://
+        assert!(validate_updater_endpoint_url("http://127.0.0.1:8787/update.json", false).is_ok());
+        assert!(validate_updater_endpoint_url("http://releases.wpmmcc.dev/update.json", false).is_err());
+    }
+
+    #[test]
+    fn t4_14_ed25519_manifest_signature_verifies_and_rejects_minisign_reuse_or_tamper() {
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        let seed = [0x42u8; 32];
+        let kp = Ed25519KeyPair::from_seed_unchecked(&seed).unwrap();
+        let pk_b64 = B64.encode(kp.public_key().as_ref());
+        let manifest = br#"{"version":"1.2.0","artifacts":[]}"#;
+        let sig = kp.sign(manifest);
+        let sig_b64 = B64.encode(sig.as_ref());
+
+        // Valid independent Ed25519 signature passes
+        assert!(verify_updater_manifest_ed25519_signature(manifest, &sig_b64, &pk_b64).is_ok());
+        // Tampered manifest fails
+        assert!(
+            verify_updater_manifest_ed25519_signature(b"{\"version\":\"1.2.1\"}", &sig_b64, &pk_b64)
+                .is_err()
+        );
+        // Minisign key/comment blob is explicitly rejected (no cross-domain signature reuse)
+        let minisign_like = "untrusted comment: minisign public key\nRWQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==";
+        assert!(
+            verify_updater_manifest_ed25519_signature(manifest, &sig_b64, minisign_like).is_err()
+        );
+        assert!(
+            verify_updater_manifest_ed25519_signature(manifest, minisign_like, &pk_b64).is_err()
+        );
+    }
+
+    #[test]
+    fn t4_14_pending_upgrade_health_check_and_readonly_recovery_on_failure() {
+        let dir = std::env::temp_dir().join(format!(
+            "wpmmcc-t4-14-health-{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rec = PendingUpgradeVerification {
+            target_version: "2.0.0".to_string(),
+            target_sha256: "e".repeat(64),
+            previous_version: "1.9.0".to_string(),
+            target_build_number: Some("200".to_string()),
+            target_revision_seq: 20,
+            staged_at: "2026-12-30T00:00:00Z".to_string(),
+            stage: "staged_before_install".to_string(),
+            owner_stopped_before_install: true,
+            recovery_hint_dir: Some(dir.join("pre-migration").to_string_lossy().to_string()),
+        };
+        let saved = persist_pending_upgrade_verification(&dir, &rec).unwrap();
+        assert!(saved.is_file());
+
+        // 1. New version runs, but Owner health check FAILS and schema IS compatible -> rollback_eligible + readonly_recovery
+        let fail_compat = verify_pending_upgrade_on_launch_with_health(
+            &dir,
+            "2.0.0",
+            false,
+            true,
+            "2026-12-30T00:01:00Z",
+        )
+        .unwrap();
+        assert_eq!(fail_compat.state, "health_check_failed_rollback_eligible");
+        assert!(fail_compat.readonly_recovery_required);
+        assert_eq!(fail_compat.rollback_compatible, Some(true));
+        assert!(saved.is_file(), "pending record must stay on health failure");
+
+        // 2. New version runs, Owner health check FAILS and schema NOT compatible -> readonly_recovery (NO auto-downgrade)
+        let fail_incompat = verify_pending_upgrade_on_launch_with_health(
+            &dir,
+            "2.0.0",
+            false,
+            false,
+            "2026-12-30T00:02:00Z",
+        )
+        .unwrap();
+        assert_eq!(fail_incompat.state, "health_check_failed_readonly_recovery");
+        assert!(fail_incompat.readonly_recovery_required);
+        assert_eq!(fail_incompat.rollback_compatible, Some(false));
+        assert!(saved.is_file());
+
+        // 3. Once Owner health passes on target version -> upgraded_ok and pending record cleared
+        let ok = verify_pending_upgrade_on_launch_with_health(
+            &dir,
+            "2.0.0",
+            true,
+            true,
+            "2026-12-30T00:03:00Z",
+        )
+        .unwrap();
+        assert_eq!(ok.state, "upgraded_ok");
+        assert!(!ok.readonly_recovery_required);
+        assert!(!saved.is_file());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn updater_specta_bindings_export_to_temp_file_succeeds() {
+        let out = std::env::temp_dir().join(format!(
+            "wpmmcc-updater-bindings-check-{}.ts",
+            Uuid::new_v4().simple()
+        ));
+        export_bindings_to(&out).expect("export_bindings_to with D03 updater commands must succeed");
+        let generated = std::fs::read_to_string(&out).unwrap();
+        assert!(generated.contains("desktopUpdaterCheck"));
+        assert!(generated.contains("desktopUpdaterInstall"));
+        assert!(generated.contains("checkDesktopUpdate"));
+        assert!(generated.contains("installDesktopUpdate"));
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[tokio::test]
+    async fn r12_owner_manager_invalidates_reconnects_retries_l0_only_reconciles_idem_and_emits_resync() {
+        use wpmmcc_core_bus::owner::OwnerServer;
+
+        let base = std::env::temp_dir().join(format!(
+            "wpmmcc-desktop-r12-recovery-{}",
+            Uuid::new_v4().simple()
+        ));
+        let proj = base.join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let profile_cfg = ProfileConfig::resolve_with_home(&base, Some("desktop-r12"));
+        profile_cfg.ensure_dirs().unwrap();
+
+        let ui_secret = generate_ui_secret();
+
+        // 1. Start Owner #1 and attach OwnerManager
+        let mut owner1 = OwnerServer::start(profile_cfg.clone(), Some(ui_secret.clone())).unwrap();
+        let inst1 = owner1.info().instance_id.clone();
+        let epoch1 = owner1.info().epoch.clone();
+        let manager = OwnerManager::new(profile_cfg.clone(), ui_secret.clone());
+        let mut resync_rx = manager.subscribe_resync_events();
+        let c1 = manager.connect_initial().await.unwrap();
+        assert_eq!(c1.daemon_info().instance_id, inst1);
+
+        let init = manager
+            .dispatch_human_ui(
+                None,
+                CommandRequest::ProjectInit {
+                    dir: proj.to_string_lossy().to_string(),
+                    name: "R12 Demo".into(),
+                    profile: wpmmcc_protocol::ProjectProfile::Script,
+                    overwrite: false,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(init.ok, "init failed: {:?}", init.error);
+
+        // 2. Owner #1 crashes / shuts down and replacement Owner #2 starts with new instance_id + epoch
+        owner1.shutdown().await;
+        let mut owner2 = OwnerServer::start(profile_cfg.clone(), Some(ui_secret.clone())).unwrap();
+        let inst2 = owner2.info().instance_id.clone();
+        let epoch2 = owner2.info().epoch.clone();
+        assert_ne!(inst1, inst2);
+        assert_ne!(epoch1, epoch2);
+
+        // L0 PureRead (`BoardList`) on stale cached Owner #1 MUST invalidate, reconnect to Owner #2,
+        // automatically retry ONCE, succeed, and emit `bus.resync_required`!
+        let read_recovered = manager
+            .dispatch_human_ui(Some(&proj), CommandRequest::BoardList)
+            .await
+            .expect("L0 PureRead must automatically recover and succeed on Owner #2");
+        assert!(read_recovered.ok, "err={:?}", read_recovered.error);
+        assert_eq!(manager.current_instance_id(), inst2);
+        assert_eq!(manager.current_epoch(), epoch2);
+
+        let resync1 = resync_rx
+            .try_recv()
+            .expect("must emit bus.resync_required on Owner #1 -> #2 transition");
+        assert_eq!(resync1.event, "bus.resync_required");
+        assert!(resync1.resync_required);
+        assert_eq!(resync1.epoch, epoch2);
+
+        // 3. Owner #2 crashes and Owner #3 starts -> mutating L1 `BoardUpsert` (no idempotency key)
+        // MUST invalidate & reconnect to Owner #3, emit resync, and MUST NOT blindly replay!
+        owner2.shutdown().await;
+        let mut owner3 = OwnerServer::start(profile_cfg.clone(), Some(ui_secret.clone())).unwrap();
+        let inst3 = owner3.info().instance_id.clone();
+        let epoch3 = owner3.info().epoch.clone();
+
+        let write_err = manager
+            .dispatch_human_ui(
+                Some(&proj),
+                CommandRequest::BoardUpsert {
+                    card_id: Some("TASK-NO-REPLAY".into()),
+                    title: "Must Not Auto-Replay".into(),
+                    column: wpmmcc_protocol::BoardColumn::Doing,
+                    note: None,
+                    expected_revision: None,
+                    claimed_by: None,
+                },
+            )
+            .await
+            .expect_err("mutating command MUST NOT be blindly replayed after owner crash");
+        assert_eq!(write_err.code, ErrorCode::OwnerUnavailable);
+        assert!(write_err.retryable);
+        assert_eq!(manager.current_instance_id(), inst3);
+
+        let resync2 = resync_rx
+            .try_recv()
+            .expect("must emit bus.resync_required on Owner #2 -> #3 transition");
+        assert_eq!(resync2.event, "bus.resync_required");
+        assert_eq!(resync2.epoch, epoch3);
+
+        // Verify TASK-NO-REPLAY was NOT created on Owner #3!
+        let board_after = manager
+            .dispatch_human_ui(Some(&proj), CommandRequest::BoardList)
+            .await
+            .unwrap();
+        assert!(board_after.ok);
+        let cards = board_after.data.unwrap()["cards"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            !cards
+                .iter()
+                .any(|c| c["card_id"].as_str() == Some("TASK-NO-REPLAY")),
+            "mutating BoardUpsert must not have been blindly replayed: {cards:?}"
+        );
+
+        // 4. Reconcile mutating command via explicit `idempotency_key` across Owner #3 -> #4 replacement!
+        let idem_req = CommandRequest::BoardUpsert {
+            card_id: Some("TASK-IDEM-OK".into()),
+            title: "Reconciled Card".into(),
+            column: wpmmcc_protocol::BoardColumn::Doing,
+            note: None,
+            expected_revision: None,
+            claimed_by: None,
+        };
+        let committed = manager
+            .dispatch_human_ui_with_idempotency(
+                Some(&proj),
+                idem_req.clone(),
+                Some("r12-idem-1"),
+            )
+            .await
+            .unwrap();
+        assert!(committed.ok, "err={:?}", committed.error);
+
+        owner3.shutdown().await;
+        let mut owner4 = OwnerServer::start(profile_cfg.clone(), Some(ui_secret.clone())).unwrap();
+        let inst4 = owner4.info().instance_id.clone();
+        let epoch4 = owner4.info().epoch.clone();
+
+        // Dispatch with same idempotency_key against stale Owner #3 -> reconnects to Owner #4 and
+        // safely reconciles against the persisted Succeeded operation in control.sqlite!
+        let reconciled = manager
+            .dispatch_human_ui_with_idempotency(Some(&proj), idem_req, Some("r12-idem-1"))
+            .await
+            .expect("persisted Succeeded idempotency_key should reconcile cleanly on Owner #4");
+        assert!(reconciled.ok, "err={:?}", reconciled.error);
+        assert_eq!(manager.current_instance_id(), inst4);
+        let resync3 = resync_rx
+            .try_recv()
+            .expect("must emit bus.resync_required on Owner #3 -> #4 transition");
+        assert_eq!(resync3.epoch, epoch4);
+
+        // 5. `poll_events` and `handshake` also recover seamlessly from Owner #4 -> #5!
+        owner4.shutdown().await;
+        let mut owner5 = OwnerServer::start(profile_cfg.clone(), Some(ui_secret.clone())).unwrap();
+        let inst5 = owner5.info().instance_id.clone();
+        let epoch5 = owner5.info().epoch.clone();
+
+        let poll = manager
+            .poll_events(Some(0), Some(&epoch4))
+            .await
+            .expect("poll_events must invalidate stale client and reconnect to Owner #5");
+        assert_eq!(poll.epoch, epoch5);
+        assert!(poll.resync_required, "stale epoch4 on Owner #5 must set resync_required=true");
+        assert_eq!(manager.current_instance_id(), inst5);
+
+        let hs = manager.handshake().await.unwrap();
+        assert_eq!(hs.owner_instance_id, inst5);
+
+        owner5.shutdown().await;
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a10_verify_ui_token_uses_constant_time_compare_and_rejects_mismatches() {
+        let mut ok_headers = HeaderMap::new();
+        ok_headers.insert("X-Wpmmcc-Ui-Token", HeaderValue::from_static("tok_secret_123456"));
+        assert!(verify_ui_token(&ok_headers, "tok_secret_123456").is_ok());
+
+        // Same length mismatch
+        assert_eq!(
+            verify_ui_token(&ok_headers, "tok_secret_123457"),
+            Err(StatusCode::UNAUTHORIZED)
+        );
+        // Different length mismatch
+        assert_eq!(
+            verify_ui_token(&ok_headers, "tok_secret_12345"),
+            Err(StatusCode::UNAUTHORIZED)
+        );
+        // Empty expected rejected fail-closed
+        let mut empty_headers = HeaderMap::new();
+        empty_headers.insert("X-Wpmmcc-Ui-Token", HeaderValue::from_static(""));
+        assert_eq!(verify_ui_token(&empty_headers, ""), Err(StatusCode::UNAUTHORIZED));
+        // Missing header rejected
+        assert_eq!(
+            verify_ui_token(&HeaderMap::new(), "tok_secret_123456"),
+            Err(StatusCode::UNAUTHORIZED)
+        );
+    }
+
+    #[test]
+    fn a5_owner_supervisor_enforces_two_restarts_per_60s_cap_backoff_and_manual_reset() {
+        let mut sup = OwnerSupervisorState::new();
+        assert_eq!(sup.phase, OwnerSupervisorPhase::Starting);
+        assert!(!sup.safe_mode);
+
+        let t0 = Instant::now();
+        // 1st automatic restart -> 500ms backoff
+        let b1 = sup.record_failure_and_plan_restart(t0, "crash 1".into());
+        assert_eq!(b1, Some(Duration::from_millis(500)));
+        assert_eq!(sup.phase, OwnerSupervisorPhase::Recovering);
+        assert_eq!(sup.recent_restart_timestamps.len(), 1);
+
+        // 2nd automatic restart within 60s -> 2000ms backoff
+        let b2 = sup.record_failure_and_plan_restart(t0 + Duration::from_secs(10), "crash 2".into());
+        assert_eq!(b2, Some(Duration::from_millis(2000)));
+        assert_eq!(sup.phase, OwnerSupervisorPhase::Recovering);
+        assert_eq!(sup.recent_restart_timestamps.len(), 2);
+
+        // 3rd failure within 60s -> budget exhausted -> Error state, returns None (stop hammering!)
+        let b3 = sup.record_failure_and_plan_restart(t0 + Duration::from_secs(20), "crash 3".into());
+        assert_eq!(b3, None);
+        assert_eq!(sup.phase, OwnerSupervisorPhase::Error);
+        assert_eq!(sup.last_error.as_deref(), Some("crash 3"));
+
+        // Sliding window expires after >60s -> allows fresh restart again
+        let b_after = sup.record_failure_and_plan_restart(
+            t0 + Duration::from_secs(75),
+            "later crash".into(),
+        );
+        assert_eq!(b_after, Some(Duration::from_millis(500)));
+        assert_eq!(sup.recent_restart_timestamps.len(), 1);
+
+        // Manual restart with safe_mode resets budget cleanly
+        sup.reset_for_manual_restart(true);
+        assert_eq!(sup.phase, OwnerSupervisorPhase::Starting);
+        assert!(sup.safe_mode);
+        assert!(sup.recent_restart_timestamps.is_empty());
+        assert_eq!(sup.last_error, None);
+    }
+
+    #[test]
+    fn a10_fallback_diagnostics_writes_redacted_bundle_even_when_owner_is_dead() {
+        let base = std::env::temp_dir().join(format!(
+            "wpmmcc-fallback-diag-{}",
+            Uuid::new_v4().simple()
+        ));
+        let cfg = ProfileConfig::resolve_with_home(&base, Some("diag-dead"));
+        cfg.ensure_dirs().unwrap();
+        let logger = DesktopShellLogger::new(cfg.logs_dir.clone());
+        logger.log_line("ERROR", "supervisor", "failed with Authorization: Bearer super_secret_999");
+
+        let info = cfg.to_runtime_info();
+        let status = OwnerStatusDto {
+            state: OwnerSupervisorPhase::Error,
+            safe_mode: false,
+            recent_restarts: 2,
+            max_restarts_per_window: 2,
+            last_error: Some("owner crash token=sk-live-abcdef0123456789abcdef".to_string()),
+            instance_id: None,
+            epoch: None,
+        };
+
+        let out_path = export_fallback_diagnostics_inner(&cfg, &info, &status, &logger)
+            .expect("fallback diagnostics must succeed while owner is dead");
+        assert!(Path::new(&out_path).is_file());
+        let text = std::fs::read_to_string(&out_path).unwrap();
+        assert!(!text.contains("super_secret_999"), "shell log secret leaked: {text}");
+        assert!(!text.contains("sk-live-abcdef"), "last_error secret leaked: {text}");
+        let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(parsed["mode"], "fallback_shell_diagnostics");
+        assert_eq!(parsed["owner_status"]["state"], "error");
+        assert_eq!(parsed["profile_info"]["profile_name"], "diag-dead");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn k26_refresh_profile_info_reads_storage_override_live() {
+        let base = std::env::temp_dir().join(format!(
+            "wpmmcc-k26-profile-{}",
+            Uuid::new_v4().simple()
+        ));
+        let cfg = ProfileConfig::resolve_with_home(&base, Some("k26-live"));
+        cfg.ensure_dirs().unwrap();
+        let store = StdRwLock::new(cfg.to_runtime_info());
+        let migrated_dir = base.join("custom-runtimes-disk");
+        std::fs::write(
+            cfg.data_dir.join("storage-override.json"),
+            serde_json::json!({
+                "runtimes_dir": migrated_dir.to_string_lossy(),
+                "models_cache_dir": migrated_dir.join("models").to_string_lossy(),
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let refreshed = refresh_profile_info(&cfg, &store, None);
+        assert_eq!(refreshed.runtimes_dir, migrated_dir.to_string_lossy());
+        assert_eq!(store.read().unwrap().runtimes_dir, migrated_dir.to_string_lossy());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn k30_b5_loopback_pkce_callback_server_validates_state_nonce_and_is_single_use() {
+        // API URL policy checks
+        assert_eq!(
+            validate_desktop_cloud_api_url("https://api.wpmmcc.dev/", false, false).unwrap(),
+            OFFICIAL_CLOUD_API_BASE_URL
+        );
+        assert!(validate_desktop_cloud_api_url("https://custom.example.com", false, false).is_err());
+        assert_eq!(
+            validate_desktop_cloud_api_url("https://custom.example.com/", true, false).unwrap(),
+            "https://custom.example.com"
+        );
+        assert!(validate_desktop_cloud_api_url("http://evil.example.com", true, false).is_err());
+        assert!(validate_desktop_cloud_api_url("http://127.0.0.1:8787", false, false).is_err());
+        assert_eq!(
+            validate_desktop_cloud_api_url("http://127.0.0.1:8787", false, true).unwrap(),
+            "http://127.0.0.1:8787"
+        );
+
+        let captured = Arc::new(StdMutex::new(Vec::<CloudAuthCallbackPayload>::new()));
+        let captured_cb = captured.clone();
+
+        let (dto, _cancel) = spawn_loopback_pkce_callback_server(
+            OFFICIAL_CLOUD_API_BASE_URL.to_string(),
+            false,
+            None,
+            true,
+            Duration::from_secs(30),
+            move |payload| {
+                captured_cb.lock().unwrap().push(payload);
+            },
+        )
+        .await
+        .expect("spawn loopback callback server");
+
+        assert_eq!(dto.api_base_url, OFFICIAL_CLOUD_API_BASE_URL);
+        assert_eq!(dto.code_challenge.len(), 43);
+        assert_eq!(dto.expires_in_secs, 30);
+        assert!(dto.callback_url.starts_with("http://127.0.0.1:"));
+        assert!(dto.authorize_url.contains("code_challenge_method=S256"));
+        assert!(dto.authorize_url.contains("desktop_callback="));
+
+        let parsed_cb = tauri::Url::parse(&dto.callback_url).unwrap();
+        let addr: std::net::SocketAddr = format!(
+            "127.0.0.1:{}",
+            parsed_cb.port().expect("ephemeral port")
+        )
+        .parse()
+        .unwrap();
+        let nonce_path = parsed_cb.path().to_string();
+
+        // 1. Wrong nonce -> 404, nothing emitted
+        let (st, _, _) = raw_http_request(
+            addr,
+            "GET",
+            &format!("/auth/callback/wrongnonce00000000000000?code=c1&state={}", dto.state),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st, 404);
+        assert!(captured.lock().unwrap().is_empty());
+
+        // 2. Wrong state -> 400, nothing emitted
+        let (st, _, _) = raw_http_request(
+            addr,
+            "GET",
+            &format!("{nonce_path}?code=c1&state=bad_state"),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st, 400);
+        assert!(captured.lock().unwrap().is_empty());
+
+        // 3. Disallowed custom api_url in callback query -> 400, nothing emitted
+        let (st, _, _) = raw_http_request(
+            addr,
+            "GET",
+            &format!(
+                "{nonce_path}?code=c1&state={}&api_url=https%3A%2F%2Fevil.example.com",
+                dto.state
+            ),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st, 400);
+        assert!(captured.lock().unwrap().is_empty());
+
+        // 4. Valid nonce + state + code -> 200 HTML confirmation page + emits payload with matching PKCE verifier!
+        let (st, _, body) = raw_http_request(
+            addr,
+            "GET",
+            &format!(
+                "{nonce_path}?code=wpc_valid_code_42&state={}&api_url=https%3A%2F%2Fapi.wpmmcc.dev",
+                dto.state
+            ),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st, 200);
+        assert!(body.contains("请返回 wpmmcc-dev 桌面端确认登录"));
+
+        let events = captured.lock().unwrap().clone();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].code, "wpc_valid_code_42");
+        assert_eq!(events[0].api_url, OFFICIAL_CLOUD_API_BASE_URL);
+        assert_eq!(events[0].source, "loopback");
+        assert_eq!(events[0].code_verifier.len(), 64);
+        assert_eq!(
+            compute_pkce_s256_challenge(&events[0].code_verifier),
+            dto.code_challenge,
+            "PKCE S256 challenge must match emitted code_verifier"
+        );
+
+        // 5. Wait past shutdown grace window: listener MUST be closed (single-use!)
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(
+            tokio::net::TcpStream::connect(addr).await.is_err(),
+            "ephemeral loopback listener must shut down after single callback"
+        );
+    }
+
+    #[tokio::test]
+    async fn f06_reconnect_reconciliation_handles_failed_and_succeeded_via_direct_key_lookup() {
+        use wpmmcc_core_bus::owner::OwnerServer;
+
+        let base = std::env::temp_dir().join(format!(
+            "wpmmcc-f06-reconcile-{}",
+            Uuid::new_v4().simple()
+        ));
+        let proj = base.join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let profile_cfg = ProfileConfig::resolve_with_home(&base, Some("f06-rec"));
+        profile_cfg.ensure_dirs().unwrap();
+        let ui_secret = generate_ui_secret();
+
+        let mut owner1 = OwnerServer::start(profile_cfg.clone(), Some(ui_secret.clone())).unwrap();
+        let manager = OwnerManager::new(profile_cfg.clone(), ui_secret.clone());
+        manager.connect_initial().await.unwrap();
+
+        let init = manager
+            .dispatch_human_ui(
+                None,
+                CommandRequest::ProjectInit {
+                    dir: proj.to_string_lossy().to_string(),
+                    name: "F06 Reconcile".into(),
+                    profile: wpmmcc_protocol::ProjectProfile::Script,
+                    overwrite: false,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(init.ok);
+
+        // Persist a terminal Failed operation with a known idempotency_key in control.sqlite
+        owner1
+            .bus()
+            .index()
+            .insert_operation(&OperationRecord {
+                operation_id: "op_f06_failed_1".into(),
+                idempotency_key: Some("f06-key-failed".into()),
+                owner_instance_id: owner1.info().instance_id.clone(),
+                caller_kind: "human_ui".into(),
+                caller_id: "desktop".into(),
+                command_id: "board.upsert".into(),
+                project_id: None,
+                env_project_id: None,
+                resource_scope: "board".into(),
+                state: OperationState::Failed,
+                result_json: None,
+                error: Some(CommandError {
+                    code: ErrorCode::VersionConflict,
+                    message: "persisted terminal failure".into(),
+                    hint: "refresh".into(),
+                    retryable: false,
+                    trace_id: None,
+                }),
+                created_at_ms: 1000,
+                updated_at_ms: 1001,
+                project_scope: None,
+                request_fingerprint: None,
+            })
+            .unwrap();
+
+        // Owner #1 stops and Owner #2 starts -> stale client triggers reconnect + direct key reconciliation
+        owner1.shutdown().await;
+        let mut owner2 = OwnerServer::start(profile_cfg.clone(), Some(ui_secret.clone())).unwrap();
+
+        let failed_reconciled = manager
+            .dispatch_human_ui_with_idempotency(
+                Some(&proj),
+                CommandRequest::BoardUpsert {
+                    card_id: Some("C-F06".into()),
+                    title: "Should reconcile failed".into(),
+                    column: wpmmcc_protocol::BoardColumn::Todo,
+                    note: None,
+                    expected_revision: None,
+                    claimed_by: None,
+                },
+                Some("f06-key-failed"),
+            )
+            .await
+            .expect("terminal Failed operation must reconcile instead of returning OwnerUnavailable");
+        assert!(!failed_reconciled.ok);
+        assert_eq!(
+            failed_reconciled.error.as_ref().unwrap().code,
+            ErrorCode::VersionConflict
+        );
+        assert_eq!(
+            failed_reconciled.error.as_ref().unwrap().message,
+            "persisted terminal failure"
+        );
+
+        owner2.shutdown().await;
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn updater_hardening_release_conf_disables_insecure_transport_and_classifies_410_revoked() {
+        let release_conf_raw = include_str!("../tauri.release.conf.json");
+        let release_conf: serde_json::Value = serde_json::from_str(release_conf_raw).unwrap();
+        assert_eq!(
+            release_conf["plugins"]["updater"]["dangerousInsecureTransportProtocol"],
+            serde_json::json!(false),
+            "tauri.release.conf.json MUST set dangerousInsecureTransportProtocol=false"
+        );
+
+        assert!(is_updater_error_revoked_410(
+            "HTTP status client error (410 Gone) for url (https://releases.wpmmcc.dev/desktop/darwin/aarch64/0.1.0)"
+        ));
+        assert!(is_updater_error_revoked_410("Failed with status code 410"));
+        assert!(!is_updater_error_revoked_410("HTTP status server error (503 Service Unavailable)"));
+
+        // Spin up a real loopback HTTP server returning 410 Gone and 503 Service Unavailable
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                if let Ok((mut stream, _)) = listener.accept().await {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut buf = [0u8; 1024];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let resp = if req.contains("/revoked") {
+                        let body = r#"{"code":"UPDATE_REVOKED","detail":"Release v0.2.0 revoked due to hotfix"}"#;
+                        format!(
+                            "HTTP/1.1 410 Gone\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    } else {
+                        "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                    };
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+
+        let rev = probe_updater_url_is_410_gone(&format!("http://{addr}/revoked")).await;
+        assert_eq!(
+            rev.as_deref(),
+            Some("Release v0.2.0 revoked due to hotfix")
+        );
+        let unavail = probe_updater_url_is_410_gone(&format!("http://{addr}/down")).await;
+        assert!(unavail.is_none());
+    }
+
+    #[test]
+    fn stage8_sanitize_ui_bridge_serde_error_never_leaks_internal_enum_variants() {
+        let raw_enum_dump = "request: unknown variant `bogus_cmd`, expected one of `hw_doctor`, `mirror_race`, `project_init`, `secret_set`";
+        let clean = ui_bridge_support::sanitize_ui_bridge_serde_error(raw_enum_dump, "bogus_cmd");
+        assert!(!clean.contains("expected one of"), "{clean}");
+        assert!(!clean.contains("secret_set"), "{clean}");
+        assert!(clean.contains("bogus_cmd"), "{clean}");
+    }
+
+    #[tokio::test]
+    async fn t5_10_dispatch_uninstall_execute_shuts_down_running_owner_only_on_matching_plan_sha() {
+        let base = std::env::temp_dir().join(format!(
+            "wpmmcc-t5-10-uninstall-dispatch-{}",
+            Uuid::new_v4().simple()
+        ));
+        let profile_cfg = ProfileConfig::resolve_with_home(&base, Some("t5-10-uninst"));
+        profile_cfg.ensure_dirs().unwrap();
+        let ui_secret = generate_ui_secret();
+
+        let mut owner =
+            wpmmcc_core_bus::owner::OwnerServer::start(profile_cfg.clone(), Some(ui_secret.clone()))
+                .unwrap();
+        let wait_task = tokio::spawn(async move {
+            owner.wait_for_shutdown().await;
+        });
+
+        let manager = OwnerManager::new(profile_cfg.clone(), ui_secret.clone());
+        manager.connect_initial().await.unwrap();
+
+        let preview = dispatch_command_inner(
+            &manager,
+            None,
+            None,
+            None,
+            CommandRequest::UninstallPreview {
+                include_profile_data: true,
+                include_keychain_entries: false,
+                include_agent_mcp_cleanup: false,
+                include_webview_cache: false,
+            },
+            None,
+        )
+        .await;
+        assert!(preview.ok, "uninstall.preview should succeed: {:?}", preview.error);
+        let plan_sha = preview
+            .data
+            .as_ref()
+            .and_then(|d| d.0.get("plan_sha256"))
+            .and_then(|v| v.as_str())
+            .expect("plan_sha256 present")
+            .to_string();
+        assert!(!plan_sha.is_empty());
+
+        // 1. Wrong plan_sha256 must fail AND must NOT shut down the running Owner daemon.
+        let bad_sha = dispatch_command_inner(
+            &manager,
+            None,
+            None,
+            None,
+            CommandRequest::UninstallExecute {
+                plan_sha256: "0".repeat(64),
+                include_profile_data: true,
+                include_keychain_entries: false,
+                include_agent_mcp_cleanup: false,
+                include_webview_cache: false,
+                confirm_stop_owner: true,
+                resume_state_path: None,
+            },
+            None,
+        )
+        .await;
+        assert!(!bad_sha.ok, "wrong plan_sha256 must be rejected");
+        assert!(
+            is_owner_lock_held(&profile_cfg.owner_lock_file),
+            "wrong plan_sha256 must not stop running Owner"
+        );
+
+        // 2. confirm_stop_owner=false must fail AND must NOT shut down the running Owner daemon.
+        let no_confirm = dispatch_command_inner(
+            &manager,
+            None,
+            None,
+            None,
+            CommandRequest::UninstallExecute {
+                plan_sha256: plan_sha.clone(),
+                include_profile_data: true,
+                include_keychain_entries: false,
+                include_agent_mcp_cleanup: false,
+                include_webview_cache: false,
+                confirm_stop_owner: false,
+                resume_state_path: None,
+            },
+            None,
+        )
+        .await;
+        assert!(!no_confirm.ok, "confirm_stop_owner=false must be rejected");
+        assert!(
+            is_owner_lock_held(&profile_cfg.owner_lock_file),
+            "confirm_stop_owner=false must not stop running Owner"
+        );
+
+        // 3. Valid plan_sha256 + confirm_stop_owner=true must gracefully stop Owner before
+        // executing uninstall in-process instead of self-deadlocking with ResourceBusy.
+        let executed = dispatch_command_inner(
+            &manager,
+            None,
+            None,
+            None,
+            CommandRequest::UninstallExecute {
+                plan_sha256: plan_sha,
+                include_profile_data: true,
+                include_keychain_entries: false,
+                include_agent_mcp_cleanup: false,
+                include_webview_cache: false,
+                confirm_stop_owner: true,
+                resume_state_path: None,
+            },
+            None,
+        )
+        .await;
+        assert!(
+            executed.ok,
+            "uninstall.execute must succeed without Owner self-deadlock: {:?}",
+            executed.error
+        );
+        let _ = tokio::time::timeout(Duration::from_secs(2), wait_task)
+            .await
+            .expect("Owner wait_for_shutdown must finish cleanly");
+        assert!(
+            !is_owner_lock_held(&profile_cfg.owner_lock_file),
+            "owner.lock must be released after uninstall.execute"
+        );
+        assert!(
+            !profile_cfg.data_dir.exists(),
+            "profile data_dir should be removed by uninstall.execute"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}

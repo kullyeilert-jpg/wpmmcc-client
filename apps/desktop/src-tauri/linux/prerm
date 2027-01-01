@@ -1,0 +1,14 @@
+#!/bin/sh
+# T5-10 (REQ-36): Debian prerm hook for wpmmcc-dev.
+# Gracefully stops Owner before package removal/upgrade.
+# NEVER deletes user projects, containers, volumes, backups, or OS keychain entries.
+set -eu
+
+case "${1:-}" in
+  remove|upgrade|deconfigure)
+    if command -v wpmmcc-dev >/dev/null 2>&1; then
+      wpmmcc-dev owner stop >/dev/null 2>&1 || true
+    fi
+    ;;
+esac
+exit 0
