@@ -882,14 +882,16 @@ class McpFullE2eRunner:
                     kw not in tname,
                     f"MCP tool `{tname}` contains forbidden L3 keyword `{kw}`",
                 )
-        # B2: Exercise Tool #11 `manage_operation` (unknown op -> PROJECT_NOT_FOUND, invalid action -> INVALID_PARAMS)
+        # B2: Exercise Tool #11 `manage_operation` (unknown op -> INVALID_PARAMS "不存在", invalid action -> INVALID_PARAMS)
         op_miss = self.mcp.call_tool(
             "manage_operation",
             {"action": "get", "operation_id": "op_nonexistent_mcp_e2e_probe"},
         )
         self.assert_true(
-            op_miss.get("ok") is False and (op_miss.get("error") or {}).get("code") == "PROJECT_NOT_FOUND",
-            f"Expected PROJECT_NOT_FOUND from manage_operation(get unknown), got: {op_miss}",
+            op_miss.get("ok") is False
+            and (op_miss.get("error") or {}).get("code") == "INVALID_PARAMS"
+            and "不存在" in ((op_miss.get("error") or {}).get("message") or ""),
+            f"Expected INVALID_PARAMS from manage_operation(get unknown), got: {op_miss}",
         )
         self.pass_check(f"MCP `--self-check` & `tools/list` returned strictly {len(EXPECTED_MCP_TOOLS)} L0-L2 tools (contract v2.2, 0 L3) + `manage_operation` verified")
 
