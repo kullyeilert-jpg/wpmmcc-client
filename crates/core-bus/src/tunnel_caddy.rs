@@ -333,28 +333,47 @@ impl CommandBus {
                 }
                 status = "active".to_string();
             } else {
-                let sim = self.load_simulation_mode().unwrap_or_default();
                 let integrations_file = store_dir.join("integrations-vault.json");
                 let int_store = self.load_integrations_store_pub(&integrations_file)?;
-                #[cfg(any(test, feature = "mock-suite"))]
+                #[cfg(any(test, debug_assertions, feature = "mock-suite"))]
                 {
+                    let sim = self.load_simulation_mode().unwrap_or_default();
                     if sim.enabled
                         && let Some(mock_url) = sim.mock_service_url.as_deref().filter(|s| !s.trim().is_empty())
                     {
                         let client = build_org_http_client()?;
+                        let acct = if int_store.view.cf_tunnel.account_id.is_empty() {
+                            "sim-acct"
+                        } else {
+                            int_store.view.cf_tunnel.account_id.as_str()
+                        };
+                        let tid = {
+                            let t = int_store.view.cf_tunnel.tunnel_id.trim();
+                            if !t.is_empty() {
+                                t
+                            } else if !int_store.view.cf_tunnel.tunnel_name.trim().is_empty() {
+                                int_store.view.cf_tunnel.tunnel_name.trim()
+                            } else {
+                                "sim-tunnel"
+                            }
+                        };
                         let resp = client
                             .put(format!(
-                                "{}/mock-cf/client/v4/accounts/{}/cfd_tunnel/routes",
-                                mock_url.trim_end_matches('/'),
-                                if int_store.view.cf_tunnel.account_id.is_empty() {
-                                    "sim-acct"
-                                } else {
-                                    int_store.view.cf_tunnel.account_id.as_str()
-                                }
+                                "{}/mock-cf/client/v4/accounts/{acct}/cfd_tunnel/{tid}/configurations",
+                                mock_url.trim_end_matches('/')
                             ))
                             .json(&json!({
-                                "hostname": clean_domain,
-                                "service": local_target,
+                                "config": {
+                                    "ingress": [
+                                        {
+                                            "hostname": clean_domain,
+                                            "service": local_target,
+                                        },
+                                        {
+                                            "service": "http_status:404",
+                                        }
+                                    ]
+                                }
                             }))
                             .send()
                             .await;
@@ -385,18 +404,20 @@ impl CommandBus {
                             return Err(CommandError {
                                 code: ErrorCode::EnvUnavailable,
                                 message: "Cloudflare Tunnel API 同步失败（已 Fail-Closed 拒绝假激活）".into(),
-                                hint: "请核对 CF Account ID、API Token 与网络连通性，或在模拟模式下配置回环模拟服务地址。".into(),
+                                hint: "请核对 CF Account ID、Tunnel ID、API Token 与网络连通性，或在模拟模式下配置回环模拟服务地址。".into(),
                                 retryable: true,
                                 trace_id: None,
                             });
                         };
                         let _cf_bin = cloudflared_available();
                         status = synced_status;
+                    } else if sim.enabled {
+                        status = "active_simulated".to_string();
                     } else {
                         status = "configured_awaiting_cf_token".to_string();
                     }
                 }
-                #[cfg(not(any(test, feature = "mock-suite")))]
+                #[cfg(not(any(test, debug_assertions, feature = "mock-suite")))]
                 {
                     if int_store.view.cf_tunnel.token_configured {
                         if int_store.view.cf_tunnel.account_id.trim().is_empty() {
@@ -420,15 +441,13 @@ impl CommandBus {
                             return Err(CommandError {
                                 code: ErrorCode::EnvUnavailable,
                                 message: "Cloudflare Tunnel API 同步失败（已 Fail-Closed 拒绝假激活）".into(),
-                                hint: "请核对 CF Account ID、API Token 与网络连通性，或在模拟模式下配置回环模拟服务地址。".into(),
+                                hint: "请核对 CF Account ID、Tunnel ID、API Token 与网络连通性。".into(),
                                 retryable: true,
                                 trace_id: None,
                             });
                         };
                         let _cf_bin = cloudflared_available();
                         status = synced_status;
-                    } else if sim.enabled {
-                        status = "active_simulated".to_string();
                     } else {
                         status = "configured_awaiting_cf_token".to_string();
                     }

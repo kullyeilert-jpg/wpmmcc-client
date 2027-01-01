@@ -37,6 +37,7 @@ import {
 interface SimulationModeState {
   enabled: boolean;
   mock_service_url?: string | null;
+  simulation_mode_supported?: boolean;
 }
 import VaultUnlockModal, {
   type VaultModalMode,
@@ -383,6 +384,7 @@ export default function SettingsView({
 
   // Simulation Mode & Standalone Mock Container state (Phase 2B-M4)
   const [simEnabled, setSimEnabled] = useState(false);
+  const [simSupported, setSimSupported] = useState(true);
   const [simMockUrl, setSimMockUrl] = useState("http://127.0.0.1:18977");
   const [mockStatus, setMockStatus] = useState<MockSuiteStatusDto | null>(null);
   const [probes, setProbes] = useState<IntegrationProbeItemDto[]>([]);
@@ -680,6 +682,9 @@ export default function SettingsView({
     if (sRes?.ok && sRes.data && typeof sRes.data === "object") {
       const sim = sRes.data as SimulationModeState;
       setSimEnabled(Boolean(sim.enabled));
+      if (typeof sim.simulation_mode_supported === "boolean") {
+        setSimSupported(sim.simulation_mode_supported);
+      }
       if (sim.mock_service_url && sim.mock_service_url.trim()) {
         setSimMockUrl(sim.mock_service_url.trim());
       }
@@ -1491,7 +1496,9 @@ export default function SettingsView({
     }
   };
 
-  const renderMockSuiteBar = () => (
+  const renderMockSuiteBar = () => {
+    if (!simSupported) return null;
+    return (
     <Panel data-testid="settings-simulation-mode-panel">
       <PanelHeader
         title={t("simModeSettingsTitle")}
@@ -1603,7 +1610,8 @@ export default function SettingsView({
         </div>
       )}
     </Panel>
-  );
+    );
+  };
 
   const handleResetTips = () => {
     try {
@@ -2838,7 +2846,7 @@ export default function SettingsView({
             </div>
           )}
 
-          {effectiveBackupSub === "storage" && (
+          {effectiveBackupSub === "storage" && simSupported && (
             <details
               data-testid="settings-sim-mode-legacy-bridge"
               className="rounded-xl border border-ink-200 bg-ink-50/60 px-3 py-2 text-xs text-ink-600"

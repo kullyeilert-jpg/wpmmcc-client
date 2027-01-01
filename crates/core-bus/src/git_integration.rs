@@ -939,18 +939,19 @@ impl CommandBus {
                 }))
             }
             "repo_list" => {
-                let sim = self.load_simulation_mode().unwrap_or_default();
+                #[cfg(any(test, debug_assertions, feature = "mock-suite"))]
+                let sim_mock_url = self
+                    .load_simulation_mode()
+                    .ok()
+                    .filter(|sim| sim.enabled)
+                    .and_then(|sim| sim.mock_service_url);
+                #[cfg(not(any(test, debug_assertions, feature = "mock-suite")))]
+                let sim_mock_url: Option<String> = None;
                 let raw_api_base = git_entry
                     .map(|g| g.base_url.trim())
                     .filter(|s| !s.is_empty())
                     .map(str::to_string)
-                    .or_else(|| {
-                        if sim.enabled {
-                            sim.mock_service_url.clone()
-                        } else {
-                            None
-                        }
-                    })
+                    .or(sim_mock_url)
                     .unwrap_or_default();
                 let tok = token.ok_or_else(|| {
                     git_err(
@@ -990,18 +991,19 @@ impl CommandBus {
                 }))
             }
             "pr_list" | "pr_create" | "pr_merge" => {
-                let sim = self.load_simulation_mode().unwrap_or_default();
+                #[cfg(any(test, debug_assertions, feature = "mock-suite"))]
+                let sim_mock_url = self
+                    .load_simulation_mode()
+                    .ok()
+                    .filter(|sim| sim.enabled)
+                    .and_then(|sim| sim.mock_service_url);
+                #[cfg(not(any(test, debug_assertions, feature = "mock-suite")))]
+                let sim_mock_url: Option<String> = None;
                 let raw_api_base = git_entry
                     .map(|g| g.base_url.trim())
                     .filter(|s| !s.is_empty())
                     .map(str::to_string)
-                    .or_else(|| {
-                        if sim.enabled {
-                            sim.mock_service_url.clone()
-                        } else {
-                            None
-                        }
-                    })
+                    .or(sim_mock_url)
                     .unwrap_or_default();
                 let tok = token.ok_or_else(|| {
                     git_err(
@@ -1936,6 +1938,7 @@ role_id: (FadeOrgRole::Admin).as_str().to_string(),
                 r2_secret_key: None,
                 cf_tunnel_enabled: None,
                 cf_tunnel_account_id: None,
+                cf_tunnel_tunnel_id: None,
                 cf_tunnel_zone_domain: None,
                 cf_tunnel_name: None,
                 cf_tunnel_token: None,

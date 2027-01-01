@@ -579,6 +579,8 @@ pub struct CloudflareTunnelConfig {
     #[serde(default)]
     pub account_id: String,
     #[serde(default)]
+    pub tunnel_id: String,
+    #[serde(default)]
     pub zone_domain: String,
     #[serde(default)]
     pub tunnel_name: String,
@@ -661,6 +663,8 @@ pub struct GlobalIntegrationsSaveInput {
     pub cf_tunnel_enabled: Option<bool>,
     #[serde(default)]
     pub cf_tunnel_account_id: Option<String>,
+    #[serde(default)]
+    pub cf_tunnel_tunnel_id: Option<String>,
     #[serde(default)]
     pub cf_tunnel_zone_domain: Option<String>,
     #[serde(default)]
@@ -1251,6 +1255,9 @@ pub struct SimulationModeState {
     pub enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mock_service_url: Option<String>,
+    /// True in debug/test/mock-suite builds where simulation mode is compiled in; false in production release builds.
+    #[serde(default)]
+    pub simulation_mode_supported: bool,
 }
 
 /// Organization-managed MCP platform connection record stored in `org-server.sqlite` v3 (`org_mcp_connections`).
@@ -2587,6 +2594,7 @@ mod tests {
         let sim = SimulationModeState {
             enabled: true,
             mock_service_url: Some("http://127.0.0.1:9910".into()),
+            simulation_mode_supported: true,
         };
         let sim_round: SimulationModeState =
             serde_json::from_str(&serde_json::to_string(&sim).unwrap()).unwrap();

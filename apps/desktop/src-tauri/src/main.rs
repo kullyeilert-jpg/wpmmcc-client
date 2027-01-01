@@ -127,15 +127,15 @@ fn should_reexec_with_dmabuf_disabled() -> bool {
 
 #[cfg(target_os = "linux")]
 fn reexec_without_dmabuf() {
+    use std::os::unix::process::CommandExt;
+
     if let Ok(exe) = std::env::current_exe() {
         let args: Vec<String> = std::env::args().skip(1).collect();
-        if let Ok(status) = std::process::Command::new(exe)
+        // True in-place execve replacement (same PID, zero orphaned wrapper child on SIGKILL).
+        let _ = std::process::Command::new(exe)
             .args(args)
             .env("WEBKIT_DISABLE_DMABUF_RENDERER", "1")
             .env("WPMMCC_WEBKIT_GUARD", "1")
-            .status()
-        {
-            process::exit(status.code().unwrap_or(0));
-        }
+            .exec();
     }
 }

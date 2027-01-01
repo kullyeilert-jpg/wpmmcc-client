@@ -7659,6 +7659,9 @@ impl CommandBus {
         if let Some(v) = &input.cf_tunnel_account_id {
             store.view.cf_tunnel.account_id = v.trim().to_string();
         }
+        if let Some(v) = &input.cf_tunnel_tunnel_id {
+            store.view.cf_tunnel.tunnel_id = v.trim().to_string();
+        }
         if let Some(v) = &input.cf_tunnel_zone_domain {
             store.view.cf_tunnel.zone_domain = v.trim().to_string();
         }
@@ -8540,6 +8543,7 @@ mod tests {
                         r2_secret_key: None,
                         cf_tunnel_enabled: Some(true),
                         cf_tunnel_account_id: Some("".into()),
+                        cf_tunnel_tunnel_id: None,
                         cf_tunnel_zone_domain: Some("example.invalid".into()),
                         cf_tunnel_name: Some("fade".into()),
                         cf_tunnel_token: Some("cf-tok-secret".into()),
@@ -9069,6 +9073,7 @@ exit 1
                         r2_secret_key: None,
                         cf_tunnel_enabled: None,
                         cf_tunnel_account_id: None,
+                        cf_tunnel_tunnel_id: None,
                         cf_tunnel_zone_domain: None,
                         cf_tunnel_name: None,
                         cf_tunnel_token: None,
@@ -9111,6 +9116,7 @@ exit 1
                         r2_secret_key: None,
                         cf_tunnel_enabled: None,
                         cf_tunnel_account_id: None,
+                        cf_tunnel_tunnel_id: None,
                         cf_tunnel_zone_domain: None,
                         cf_tunnel_name: None,
                         cf_tunnel_token: None,
@@ -9582,6 +9588,7 @@ role_id: (wpmmcc_protocol::FadeOrgRole::Admin).as_str().to_string(),
                 r2_secret_key: None,
                 cf_tunnel_enabled: None,
                 cf_tunnel_account_id: None,
+                cf_tunnel_tunnel_id: None,
                 cf_tunnel_zone_domain: None,
                 cf_tunnel_name: None,
                 cf_tunnel_token: None,
@@ -9617,6 +9624,7 @@ role_id: (wpmmcc_protocol::FadeOrgRole::Admin).as_str().to_string(),
                 r2_secret_key: None,
                 cf_tunnel_enabled: None,
                 cf_tunnel_account_id: None,
+                cf_tunnel_tunnel_id: None,
                 cf_tunnel_zone_domain: None,
                 cf_tunnel_name: None,
                 cf_tunnel_token: None,

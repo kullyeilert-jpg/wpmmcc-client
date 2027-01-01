@@ -461,12 +461,14 @@ impl OwnerManager {
 
     /// Invalidate the cached `OwnerClient` if it still matches `stale` (CAS-safe against concurrent reconnects).
     pub async fn invalidate_cached_client(&self, stale: &OwnerClient) {
+        stale.release_parent_stdin();
         let mut guard = self.client.write().await;
         if guard.as_ref().is_some_and(|c| {
             c.daemon_info().instance_id == stale.daemon_info().instance_id
                 && c.daemon_info().listen_addr == stale.daemon_info().listen_addr
-        }) {
-            *guard = None;
+        }) && let Some(prev) = guard.take()
+        {
+            prev.release_parent_stdin();
         }
     }
 
@@ -546,6 +548,7 @@ impl OwnerManager {
             {
                 return Err(err);
             }
+            prev.release_parent_stdin();
             self.invalidate_cached_client(prev).await;
         }
 
@@ -1074,7 +1077,7 @@ impl OwnerManager {
         if let Some(root) = watched {
             let _ = client.unwatch_project(&root).await;
         }
-        let shutdown_ok = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::time::timeout(Duration::from_secs(3), async {
             if client.shutdown_if_idle().await.is_ok() {
                 for _ in 0..60 {
                     if !is_owner_lock_held(&self.profile_cfg.owner_lock_file) {
@@ -1086,8 +1089,7 @@ impl OwnerManager {
             !is_owner_lock_held(&self.profile_cfg.owner_lock_file)
         })
         .await
-        .unwrap_or(false);
-        shutdown_ok
+        .unwrap_or(false)
     }
 }
 
@@ -1128,23 +1130,31 @@ pub async fn connect_or_spawn_desktop_owner_with_options(
         .await;
     if let Err(err) = probe
         && err.code == ErrorCode::AuthHumanApprovalRequired
-        && let Ok(active_ops) = client.list_operations(None, true).await
-        && active_ops.is_empty()
-        && client.shutdown_if_idle().await.is_ok()
     {
+        let shutdown_ok = client
+            .list_operations(None, true)
+            .await
+            .is_ok_and(|ops| ops.is_empty())
+            && client.shutdown_if_idle().await.is_ok();
+        // Even if shutdown_if_idle returned 403 (different ui_secret), a crashed parent Desktop's
+        // owner exits cleanly on stdin EOF (`DEFECT-R3-02`): wait briefly for owner.lock release.
+        let mut lock_released = false;
         for _ in 0..40 {
             if !is_owner_lock_held(&profile_cfg.owner_lock_file) {
+                lock_released = true;
                 break;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        return OwnerClient::connect_or_spawn_with_options(
-            profile_cfg,
-            Some(ui_secret),
-            cli_bin_override,
-            safe_mode,
-        )
-        .await;
+        if shutdown_ok || lock_released {
+            return OwnerClient::connect_or_spawn_with_options(
+                profile_cfg,
+                Some(ui_secret),
+                cli_bin_override,
+                safe_mode,
+            )
+            .await;
+        }
     }
 
     Ok(client)

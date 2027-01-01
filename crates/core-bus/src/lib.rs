@@ -2378,20 +2378,48 @@ impl CommandBus {
                 | CommandRequest::WorkflowInspect { .. }
                 | CommandRequest::WorkflowTrigger { .. }
         );
-        let is_project_bound_mcp = matches!(
-            caller,
-            CallerContext::AgentMcp {
-                session_project_id: Some(_),
-                ..
-            }
-        );
-        if matches!(caller, CallerContext::AgentMcp { .. })
-            && (!is_global_mcp_v22
-                || is_project_bound_mcp
-                || project_dir.is_some_and(|d| crate::sandbox::find_project_root(d).is_some()))
-            && let Err(err) = self.require_agent_project(caller, project_dir)
+        if let CallerContext::AgentMcp {
+            session_project_id,
+            ..
+        } = caller
         {
-            return CommandEnvelope::failure(command_id, None, err, meta_elapsed(started));
+            if !is_global_mcp_v22
+                || project_dir.is_some_and(|d| crate::sandbox::find_project_root(d).is_some())
+            {
+                if let Err(err) = self.require_agent_project(caller, project_dir) {
+                    return CommandEnvelope::failure(command_id, None, err, meta_elapsed(started));
+                }
+            } else if let Some(bound_pid) = session_project_id.as_deref() {
+                if project_dir.is_some() {
+                    if let Err(err) = self.require_agent_project(caller, project_dir) {
+                        return CommandEnvelope::failure(
+                            command_id,
+                            None,
+                            err,
+                            meta_elapsed(started),
+                        );
+                    }
+                } else {
+                    let allowed = self
+                        .visible_projects(caller)
+                        .map(|projects| projects.iter().any(|p| p.project_id == bound_pid))
+                        .unwrap_or(false);
+                    if !allowed {
+                        return CommandEnvelope::failure(
+                            command_id,
+                            None,
+                            CommandError {
+                                code: ErrorCode::AuthScopeViolation,
+                                message: "当前 Agent 会话无权访问绑定项目（已失效或被撤销）".into(),
+                                hint: "请重新建立有效项目绑定的 MCP 会话。".into(),
+                                retryable: false,
+                                trace_id: None,
+                            },
+                            meta_elapsed(started),
+                        );
+                    }
+                }
+            }
         }
         let is_workspace_lifecycle_cmd = matches!(
             req,

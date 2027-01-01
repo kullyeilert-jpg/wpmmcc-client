@@ -34,8 +34,10 @@ pub const DEMO_STATUS_STOPPED: &str = "stopped";
 
 /// Opt-in CI/lightweight path: allocate ports + synthetic loopback URL without spawning.
 ///
-/// Enabled when `WPMMCC_DEMO_FAKE_ENV=1` **or** profile `data_dir/.wpmmcc-demo-fake-env` exists
-/// (tests use the sentinel file because workspace forbids `unsafe` `env::set_var`).
+/// Enabled ONLY in debug/test builds when `WPMMCC_DEMO_FAKE_ENV=1` **or** profile
+/// `data_dir/.wpmmcc-demo-fake-env` exists (tests use the sentinel file because workspace
+/// forbids `unsafe` `env::set_var`). Release builds always return `false`.
+#[cfg(any(test, debug_assertions))]
 pub fn demo_fake_env_enabled() -> bool {
     matches!(
         std::env::var("WPMMCC_DEMO_FAKE_ENV").as_deref(),
@@ -43,10 +45,21 @@ pub fn demo_fake_env_enabled() -> bool {
     )
 }
 
+#[cfg(not(any(test, debug_assertions)))]
+pub fn demo_fake_env_enabled() -> bool {
+    false
+}
+
 pub const DEMO_FAKE_ENV_SENTINEL: &str = ".wpmmcc-demo-fake-env";
 
+#[cfg(any(test, debug_assertions))]
 pub fn demo_fake_env_enabled_for(data_dir: &Path) -> bool {
     demo_fake_env_enabled() || data_dir.join(DEMO_FAKE_ENV_SENTINEL).is_file()
+}
+
+#[cfg(not(any(test, debug_assertions)))]
+pub fn demo_fake_env_enabled_for(_data_dir: &Path) -> bool {
+    false
 }
 
 /// Test/CI sentinel: force docker-required demos to `blocked` with a stable engine detail

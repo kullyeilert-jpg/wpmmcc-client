@@ -19,10 +19,22 @@ use crate::supervisors::{
     render_winsw_xml,
 };
 
+/// Max single deliverable file streamed over SFTP (`REQ-32`: 2 GiB streaming ceiling,
+/// NEVER silently skips files > 32 MiB).
+const MAX_DEPLOY_BUNDLE_FILE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
 pub struct DirectSshNativeDriver;
 
 fn native_app_root(slug: &str) -> String {
     format!("/opt/wpmmcc/apps/{slug}")
+}
+
+fn build_native_init_env_cmd(release_dir: &str, shared_env: &str) -> String {
+    format!(
+        "cd {rel} && test ! -d {env} && if [ -f deploy/init-env.sh ]; then chmod +x deploy/init-env.sh && sh deploy/init-env.sh && mv -f .env {env}; elif [ -f .env.prod.example ]; then cp .env.prod.example {env}; else touch {env}; fi && chmod 600 {env}",
+        rel = shell_single_quote(release_dir),
+        env = shell_single_quote(shared_env),
+    )
 }
 
 fn provider_runtime_query(provider: &str) -> Option<&'static str> {
@@ -65,17 +77,6 @@ impl RemoteTargetDriver for DirectSshNativeDriver {
             sess.ensure_remote_dir(d, Some(ctx.auth)).await?;
         }
 
-        // Preserve previous release version before updating
-        let current_rec = format!("{base_dir}/.current_release");
-        if let Ok(cur_b) = sess.sftp_read_limited(&current_rec, 128).await {
-            let prev = String::from_utf8_lossy(&cur_b).trim().to_string();
-            if !prev.is_empty() && prev != slice.release_id {
-                let _ = sess
-                    .sftp_write_file(&format!("{base_dir}/.previous_release"), prev.as_bytes())
-                    .await;
-            }
-        }
-
         // Determine target OS & Arch for isolated mirror runtime resolution
         let target_os = ctx.target.os.as_deref().unwrap_or("linux");
         let target_arch = ctx.target.arch.as_deref().unwrap_or("amd64");
@@ -115,48 +116,95 @@ impl RemoteTargetDriver for DirectSshNativeDriver {
             }
         }
 
-        // Upload clean `app/` tree into `release_dir` over SFTP
+        // Upload deploy/init-env.sh (at exact deploy/ depth so BUNDLE_DIR="$(dirname "$SCRIPT_DIR")"
+        // resolves to release_dir) and .env.prod.example if present.
+        // Track uploaded relative paths so `app/` never triggers a duplicate SFTP v3 rename onto
+        // an existing target path (OpenSSH SFTP v3 SSH_FXP_RENAME fails if destination exists).
+        let mut uploaded_rel_paths = std::collections::BTreeSet::<String>::new();
+        let deploy_sh = slice.bundle_dir.join("deploy/init-env.sh");
+        if deploy_sh.is_file() {
+            sess.ensure_remote_dir(&format!("{release_dir}/deploy"), Some(ctx.auth))
+                .await?;
+            sess.sftp_upload_file(
+                &deploy_sh,
+                &format!("{release_dir}/deploy/init-env.sh"),
+                MAX_DEPLOY_BUNDLE_FILE_BYTES,
+            )
+            .await?;
+            uploaded_rel_paths.insert("deploy/init-env.sh".to_string());
+        }
+        let env_ex = slice.bundle_dir.join(".env.prod.example");
+        if env_ex.is_file() {
+            sess.sftp_upload_file(
+                &env_ex,
+                &format!("{release_dir}/.env.prod.example"),
+                MAX_DEPLOY_BUNDLE_FILE_BYTES,
+            )
+            .await?;
+            uploaded_rel_paths.insert(".env.prod.example".to_string());
+        }
+
+        // Stream ALL clean `app/` files into `release_dir` over SFTP with per-file SHA-256 verification
+        // (no silent >32 MiB drop and no full-file RAM buffering).
         let app_src = slice.bundle_dir.join("app");
         if app_src.is_dir() {
-            let deploy_sh = slice.bundle_dir.join("deploy/init-env.sh");
-            if deploy_sh.is_file() && (!sess.sftp_exists(&shared_env).await? || !slice.preserve_remote_env) {
-                let sh_bytes = std::fs::read(&deploy_sh)?;
-                sess.sftp_write_file(&format!("{release_dir}/init-env.sh"), &sh_bytes)
-                    .await?;
-            }
-            // Write .env.prod.example if present
-            let env_ex = slice.bundle_dir.join(".env.prod.example");
-            if env_ex.is_file() {
-                let bytes = std::fs::read(&env_ex)?;
-                sess.sftp_write_file(&format!("{release_dir}/.env.prod.example"), &bytes)
-                    .await?;
-            }
-            for entry in walk_regular_files(&app_src)? {
+            let files = walk_regular_files(&app_src)?;
+            let mut manifest_lines = Vec::with_capacity(files.len());
+            for entry in files {
                 let rel = entry
                     .strip_prefix(&app_src)
                     .map_err(|e| RemoteDeployError::ExecutionFailed(e.to_string()))?;
                 let rel_posix = rel.to_string_lossy().replace('\\', "/");
+                if !uploaded_rel_paths.insert(rel_posix.clone()) {
+                    continue;
+                }
                 if let Some((parent, _)) = rel_posix.rsplit_once('/') {
                     sess.ensure_remote_dir(&format!("{release_dir}/{parent}"), Some(ctx.auth))
                         .await?;
                 }
-                let bytes = std::fs::read(&entry)?;
-                sess.sftp_write_file(&format!("{release_dir}/{rel_posix}"), &bytes)
+                let (_bytes, sha256) = sess
+                    .sftp_upload_file(
+                        &entry,
+                        &format!("{release_dir}/{rel_posix}"),
+                        MAX_DEPLOY_BUNDLE_FILE_BYTES,
+                    )
                     .await?;
+                manifest_lines.push(format!("{sha256}  {rel_posix}"));
             }
+            let manifest_body = format!("{}\n", manifest_lines.join("\n"));
+            sess.sftp_write_file(
+                &format!("{release_dir}/release-upload-manifest.sha256"),
+                manifest_body.as_bytes(),
+            )
+            .await?;
         }
 
-        // Preserve shared .env & merge cross-node overrides cleanly
+        // Preserve shared .env & fail closed if deploy/init-env.sh or chmod fails (NEVER flip `current` on error!)
         if !sess.sftp_exists(&shared_env).await? || !slice.preserve_remote_env {
-            let init_cmd = format!(
-                "cd {} && if [ -f init-env.sh ] && [ -f .env.prod.example ]; then sh init-env.sh && mv -f .env {}; elif [ -f .env.prod.example ]; then cp .env.prod.example {}; else touch {}; fi && chmod 600 {}",
-                shell_single_quote(&release_dir),
-                shell_single_quote(&shared_env),
-                shell_single_quote(&shared_env),
-                shell_single_quote(&shared_env),
-                shell_single_quote(&shared_env),
-            );
-            let _ = sess.exec_redacted(&init_cmd, Some(ctx.auth)).await?;
+            let init_cmd = build_native_init_env_cmd(&release_dir, &shared_env);
+            let init_res = sess.exec_redacted(&init_cmd, Some(ctx.auth)).await?;
+            if init_res.exit_code != 0 {
+                sess.close().await;
+                return Err(RemoteDeployError::ExecutionFailed(format!(
+                    "远端原生环境初始化失败 (exit={}): {}",
+                    init_res.exit_code,
+                    init_res.stderr.trim()
+                )));
+            }
+        }
+        let env_link_cmd = format!(
+            "if [ -f {0} ]; then chmod 600 {0} && ln -sfn {0} {1}; fi",
+            shell_single_quote(&shared_env),
+            shell_single_quote(&format!("{release_dir}/.env"))
+        );
+        let env_link_res = sess.exec_redacted(&env_link_cmd, Some(ctx.auth)).await?;
+        if env_link_res.exit_code != 0 {
+            sess.close().await;
+            return Err(RemoteDeployError::ExecutionFailed(format!(
+                "链接远端共享环境文件失败 (exit={}): {}",
+                env_link_res.exit_code,
+                env_link_res.stderr.trim()
+            )));
         }
         if !slice.sharded_env.is_empty() {
             let ov_lines = format_env_lines(&slice.sharded_env);
@@ -164,7 +212,17 @@ impl RemoteTargetDriver for DirectSshNativeDriver {
                 .await?;
         }
 
-        // Atomic symlink swap: current -> release_dir
+        // Preserve previous release version ONLY after upload + init succeeded, right before atomic swap
+        let current_rec = format!("{base_dir}/.current_release");
+        if let Ok(cur_b) = sess.sftp_read_limited(&current_rec, 128).await {
+            let prev = String::from_utf8_lossy(&cur_b).trim().to_string();
+            if !prev.is_empty() && prev != slice.release_id {
+                sess.sftp_write_file(&format!("{base_dir}/.previous_release"), prev.as_bytes())
+                    .await?;
+            }
+        }
+
+        // Atomic symlink swap: current -> release_dir (fail closed on non-zero exit!)
         let swap_cmd = format!(
             "ln -sfn {} {} && ln -sfn {} {}/data",
             shell_single_quote(&release_dir),
@@ -172,9 +230,16 @@ impl RemoteTargetDriver for DirectSshNativeDriver {
             shell_single_quote(&shared_data),
             shell_single_quote(&release_dir),
         );
-        let _ = sess.exec_redacted(&swap_cmd, Some(ctx.auth)).await?;
-        let _ = sess
-            .sftp_write_file(&current_rec, slice.release_id.as_bytes())
+        let swap_res = sess.exec_redacted(&swap_cmd, Some(ctx.auth)).await?;
+        if swap_res.exit_code != 0 {
+            sess.close().await;
+            return Err(RemoteDeployError::ExecutionFailed(format!(
+                "原子切换远端 current 符号链接失败 (exit={}): {}",
+                swap_res.exit_code,
+                swap_res.stderr.trim()
+            )));
+        }
+        sess.sftp_write_file(&current_rec, slice.release_id.as_bytes())
             .await?;
 
         // Render OS-native supervisor unit (systemd / launchd / WinSW) + optional Caddy reverse proxy
@@ -389,10 +454,16 @@ impl RemoteTargetDriver for DirectSshNativeDriver {
 
 fn walk_regular_files(dir: &std::path::Path) -> Result<Vec<std::path::PathBuf>, RemoteDeployError> {
     let mut out = Vec::new();
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
+    let mut entries: Vec<_> = std::fs::read_dir(dir)?.collect::<Result<Vec<_>, _>>()?;
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name == ".env" || name == ".DS_Store" || name == "node_modules" || name == ".venv" {
+        if name == ".env"
+            || name == ".DS_Store"
+            || name == "node_modules"
+            || name == ".venv"
+            || name == "secrets"
+        {
             continue;
         }
         let meta = std::fs::symlink_metadata(entry.path())?;
@@ -401,9 +472,46 @@ fn walk_regular_files(dir: &std::path::Path) -> Result<Vec<std::path::PathBuf>, 
         }
         if meta.is_dir() {
             out.extend(walk_regular_files(&entry.path())?);
-        } else if meta.is_file() && meta.len() <= 32 * 1024 * 1024 {
+        } else if meta.is_file() {
+            if meta.len() > MAX_DEPLOY_BUNDLE_FILE_BYTES {
+                return Err(RemoteDeployError::ExecutionFailed(format!(
+                    "单文件 `{}` 大小 ({} bytes) 超过 SFTP 流式传输上限 ({} bytes)",
+                    entry.path().display(),
+                    meta.len(),
+                    MAX_DEPLOY_BUNDLE_FILE_BYTES
+                )));
+            }
             out.push(entry.path());
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defect_r3_01_walk_regular_files_keeps_over_32mib_and_skips_secrets() {
+        let root = std::env::temp_dir().join(format!(
+            "wpmmcc-r3-01-native-walk-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(root.join("secrets")).unwrap();
+        std::fs::write(root.join(".env"), "SECRET=1\n").unwrap();
+        std::fs::write(root.join("secrets/key.pem"), "PRIVATE\n").unwrap();
+        let big = root.join("weights33m.bin");
+        let f = std::fs::File::create(&big).unwrap();
+        f.set_len(33 * 1024 * 1024).unwrap();
+
+        let collected = walk_regular_files(&root).unwrap();
+        assert_eq!(collected, vec![big]);
+
+        let cmd = build_native_init_env_cmd("/opt/wpmmcc/apps/demo/releases/v1", "/opt/wpmmcc/apps/demo/shared/.env");
+        assert!(cmd.contains("if [ -f deploy/init-env.sh ]; then"), "cmd must invoke deploy/init-env.sh unconditionally when present: {cmd}");
+        assert!(cmd.contains("test ! -d"), "cmd must fail closed if shared/.env is a directory: {cmd}");
+        assert!(cmd.contains("chmod 600"), "cmd must enforce 0600 on shared/.env: {cmd}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

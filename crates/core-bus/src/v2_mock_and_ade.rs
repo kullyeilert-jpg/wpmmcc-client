@@ -880,12 +880,27 @@ mod embedded_mock_suite {
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
-        let hostname = payload["hostname"].as_str().unwrap_or("").to_string();
+        let (hostname, service) = if let Some(first) = payload
+            .get("config")
+            .and_then(|c| c.get("ingress"))
+            .and_then(|i| i.as_array())
+            .and_then(|arr| arr.iter().find(|r| r.get("hostname").and_then(|h| h.as_str()).is_some()))
+        {
+            (
+                first["hostname"].as_str().unwrap_or("").to_string(),
+                first["service"].clone(),
+            )
+        } else {
+            (
+                payload["hostname"].as_str().unwrap_or("").to_string(),
+                payload["service"].clone(),
+            )
+        };
         routes.retain(|r| r["hostname"].as_str() != Some(hostname.as_str()));
         routes.push(json!({
             "account_id": account_id,
             "hostname": hostname,
-            "service": payload["service"],
+            "service": service,
             "project_id": payload["project_id"],
             "env_stage": payload["env_stage"],
             "updated_at": Utc::now().to_rfc3339(),
@@ -903,6 +918,15 @@ mod embedded_mock_suite {
             })),
         )
             .into_response()
+    }
+
+    async fn mock_cf_put_configurations(
+        State(state): State<MockHttpState>,
+        AxumPath((account_id, _tunnel_id)): AxumPath<(String, String)>,
+        headers: HeaderMap,
+        Json(payload): Json<Value>,
+    ) -> Response {
+        mock_cf_put_route(State(state), AxumPath(account_id), headers, Json(payload)).await
     }
 
     async fn mock_git_user(
@@ -950,6 +974,10 @@ mod embedded_mock_suite {
             .route(
                 "/mock-cf/client/v4/accounts/{account_id}/cfd_tunnel/routes",
                 put(mock_cf_put_route),
+            )
+            .route(
+                "/mock-cf/client/v4/accounts/{account_id}/cfd_tunnel/{tunnel_id}/configurations",
+                put(mock_cf_put_configurations),
             )
             .route("/mock-git/{platform}/user", get(mock_git_user))
             .layer(axum::extract::DefaultBodyLimit::max(128 * 1024 * 1024))
@@ -2245,6 +2273,7 @@ impl CommandBus {
                         r2_secret_key: Some(MOCK_R2_SK.into()),
                         cf_tunnel_enabled: Some(true),
                         cf_tunnel_account_id: Some(MOCK_CF_ACCOUNT_ID.into()),
+                        cf_tunnel_tunnel_id: Some("wpmmcc-local-mock-tunnel".into()),
                         cf_tunnel_zone_domain: Some("preview.wpmmcc.local".into()),
                         cf_tunnel_name: Some("wpmmcc-local-mock-tunnel".into()),
                         cf_tunnel_token: Some(MOCK_CF_TOKEN.into()),
@@ -2515,7 +2544,7 @@ impl CommandBus {
             }
         }
 
-        if t == "all" || t == "git" {
+        if t == "all" || t == "git" || t == "git_platform" {
             for gp in &store.view.git_platforms {
                 if !gp.token_configured {
                     continue;
@@ -2526,7 +2555,11 @@ impl CommandBus {
                     .get(&gp.platform)
                     .cloned()
                     .unwrap_or_default();
-                let user_url = format!("{}/user", gp.base_url.trim_end_matches('/'));
+                let api_base = crate::git_integration::normalize_personal_git_api_base(
+                    &gp.platform,
+                    &gp.base_url,
+                );
+                let user_url = format!("{}/user", api_base.trim_end_matches('/'));
                 let client = build_http_client()?;
                 let resp = client
                     .get(&user_url)
@@ -2648,12 +2681,13 @@ impl CommandBus {
         }
     }
 
-    /// Push tunnel route registration to Cloudflare Tunnel API (or explicit loopback Mock CF Tunnel server).
-    /// Fail-closed: NEVER returns fake `"active_cf_tunnel"` when `api_base_url` is empty or credentials/account_id are missing.
+    /// Push tunnel ingress configuration to Cloudflare Tunnel API v4
+    /// (`PUT /client/v4/accounts/{account_id}/cfd_tunnel/{tunnel_id}/configurations`).
+    /// Fail-closed: NEVER returns fake `"active_cf_tunnel"` when credentials, `account_id`, or `tunnel_id` are missing.
     pub async fn sync_tunnel_route_remote(
         &self,
-        project_id: &str,
-        env_stage: &str,
+        _project_id: &str,
+        _env_stage: &str,
         hostname: &str,
         local_target_url: &str,
     ) -> Option<String> {
@@ -2662,38 +2696,63 @@ impl CommandBus {
         let store = self.load_integrations_store_pub(&integrations_file).ok()?;
         let token = store.cf_tunnel_token.trim();
         let account_id = store.view.cf_tunnel.account_id.trim();
-        if token.is_empty() || account_id.is_empty() {
+        let tunnel_id = {
+            let tid = store.view.cf_tunnel.tunnel_id.trim();
+            if !tid.is_empty() {
+                tid
+            } else {
+                store.view.cf_tunnel.tunnel_name.trim()
+            }
+        };
+        if token.is_empty() || account_id.is_empty() || tunnel_id.is_empty() {
             tracing::warn!(
                 has_token = !token.is_empty(),
                 has_account_id = !account_id.is_empty(),
-                "Cloudflare Tunnel sync refused: missing cf_tunnel_token or cf_tunnel_account_id"
+                has_tunnel_id = !tunnel_id.is_empty(),
+                "Cloudflare Tunnel sync refused: missing cf_tunnel_token, cf_tunnel_account_id, or cf_tunnel_tunnel_id"
             );
             return None;
         }
         let configured_base = store.view.cf_tunnel.api_base_url.trim();
         let url = if !configured_base.is_empty() {
             format!(
-                "{}/client/v4/accounts/{account_id}/cfd_tunnel/routes",
+                "{}/client/v4/accounts/{account_id}/cfd_tunnel/{tunnel_id}/configurations",
                 configured_base.trim_end_matches('/')
             )
-        } else if let Ok(sim) = self.load_simulation_mode()
-            && sim.enabled
-            && let Some(mock_url) = sim
-                .mock_service_url
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| {
-                    s.starts_with("http://127.0.0.1")
-                        || s.starts_with("http://localhost")
-                        || s.starts_with("http://[::1]")
-                })
-        {
-            format!(
-                "{}/mock-cf/client/v4/accounts/{account_id}/cfd_tunnel/routes",
-                mock_url.trim_end_matches('/')
-            )
         } else {
-            format!("https://api.cloudflare.com/client/v4/accounts/{account_id}/cfd_tunnel")
+            #[cfg(any(test, debug_assertions, feature = "mock-suite"))]
+            {
+                self.load_simulation_mode()
+                    .ok()
+                    .filter(|sim| sim.enabled)
+                    .and_then(|sim| {
+                        sim.mock_service_url
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| {
+                                s.starts_with("http://127.0.0.1")
+                                    || s.starts_with("http://localhost")
+                                    || s.starts_with("http://[::1]")
+                            })
+                            .map(|mock_url| {
+                                format!(
+                                    "{}/mock-cf/client/v4/accounts/{account_id}/cfd_tunnel/{tunnel_id}/configurations",
+                                    mock_url.trim_end_matches('/')
+                                )
+                            })
+                    })
+                    .unwrap_or_else(|| {
+                        format!(
+                            "https://api.cloudflare.com/client/v4/accounts/{account_id}/cfd_tunnel/{tunnel_id}/configurations"
+                        )
+                    })
+            }
+            #[cfg(not(any(test, debug_assertions, feature = "mock-suite")))]
+            {
+                format!(
+                    "https://api.cloudflare.com/client/v4/accounts/{account_id}/cfd_tunnel/{tunnel_id}/configurations"
+                )
+            }
         };
 
         let client = build_http_client().ok()?;
@@ -2701,10 +2760,17 @@ impl CommandBus {
             .put(&url)
             .header("Authorization", format!("Bearer {token}"))
             .json(&json!({
-                "hostname": hostname,
-                "service": local_target_url,
-                "project_id": project_id,
-                "env_stage": env_stage,
+                "config": {
+                    "ingress": [
+                        {
+                            "hostname": hostname,
+                            "service": local_target_url,
+                        },
+                        {
+                            "service": "http_status:404",
+                        }
+                    ]
+                }
             }))
             .send()
             .await
@@ -2720,7 +2786,21 @@ impl CommandBus {
             }
         };
         if resp.status().is_success() {
-            Some("active_cf_tunnel_synced".to_string())
+            let body_ok = resp
+                .json::<Value>()
+                .await
+                .ok()
+                .and_then(|v| v.get("success").and_then(Value::as_bool))
+                .unwrap_or(true);
+            if body_ok {
+                Some("active_cf_tunnel_synced".to_string())
+            } else {
+                tracing::warn!(
+                    endpoint = %url,
+                    "Cloudflare Tunnel remote sync returned success=false (fail-closed)"
+                );
+                None
+            }
         } else {
             tracing::warn!(
                 endpoint = %url,
@@ -8621,5 +8701,159 @@ mod tests {
         assert_eq!(loc_host, "127.0.0.1:9000");
         assert_eq!(loc_uri, "/minio-bkt/k.bin");
         assert_eq!(loc_url, "http://127.0.0.1:9000/minio-bkt/k.bin");
+    }
+
+    #[tokio::test]
+    async fn wave2_cf_tunnel_v4_configurations_and_blank_github_base_url_normalization() {
+        let tmp = std::env::temp_dir().join(format!("wpmmcc-w2-cf-git-{}", Uuid::new_v4().simple()));
+        fs::create_dir_all(&tmp).unwrap();
+        let bus = CommandBus::new_test_unlocked(ProfileConfig::resolve_with_home(&tmp, Some("w2cf")));
+
+        let captured = Arc::new(std::sync::Mutex::new(Vec::<(String, Value)>::new()));
+        let captured_cf = captured.clone();
+        let captured_gh = captured.clone();
+        let app = axum::Router::new()
+            .route(
+                "/client/v4/accounts/{account_id}/cfd_tunnel/{tunnel_id}/configurations",
+                axum::routing::put(
+                    move |axum::extract::Path((acct, tid)): axum::extract::Path<(String, String)>,
+                          axum::Json(body): axum::Json<Value>| {
+                        let captured_cf = captured_cf.clone();
+                        async move {
+                            captured_cf
+                                .lock()
+                                .unwrap()
+                                .push((format!("cf:{acct}:{tid}"), body));
+                            (StatusCode::OK, Json(json!({ "success": true, "result": {} })))
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/user",
+                axum::routing::get(move |headers: HeaderMap| {
+                    let captured_gh = captured_gh.clone();
+                    async move {
+                        let auth = headers
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_string();
+                        captured_gh
+                            .lock()
+                            .unwrap()
+                            .push(("gh:/user".to_string(), json!({ "auth": auth })));
+                        (StatusCode::OK, Json(json!({ "login": "w2-gh-bot" })))
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let base_url = format!("http://127.0.0.1:{}", addr.port());
+
+        // 1. CF Tunnel v4 configurations ingress
+        let save_cf = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::IntegrationsSave {
+                    input: GlobalIntegrationsSaveInput {
+                        cf_tunnel_enabled: Some(true),
+                        cf_tunnel_account_id: Some("acc_w2".into()),
+                        cf_tunnel_tunnel_id: Some("tun_w2".into()),
+                        cf_tunnel_zone_domain: Some("w2.example.com".into()),
+                        cf_tunnel_name: Some("w2-personal".into()),
+                        cf_tunnel_token: Some("cf_tok_w2".into()),
+                        cf_tunnel_api_base_url: Some(base_url.clone()),
+                        ..Default::default()
+                    },
+                },
+            )
+            .await;
+        assert!(save_cf.ok, "{:?}", save_cf.error);
+        let synced = bus
+            .sync_tunnel_route_remote("proj_w2", "dev", "app.w2.example.com", "http://127.0.0.1:3000")
+            .await;
+        assert_eq!(synced.as_deref(), Some("active_cf_tunnel_synced"));
+        {
+            let log = captured.lock().unwrap();
+            let cf_hit = log.iter().find(|(k, _)| k == "cf:acc_w2:tun_w2");
+            assert!(cf_hit.is_some(), "expected PUT /cfd_tunnel/tun_w2/configurations, got: {log:?}");
+            let ingress = cf_hit.unwrap().1["config"]["ingress"].as_array().unwrap();
+            assert_eq!(ingress[0]["hostname"].as_str(), Some("app.w2.example.com"));
+            assert_eq!(ingress[0]["service"].as_str(), Some("http://127.0.0.1:3000"));
+            assert_eq!(ingress[1]["service"].as_str(), Some("http_status:404"));
+        }
+
+        // 2. Blank GitHub base_url MUST normalize to https://api.github.com/user (never relative "/user")
+        let save_blank_gh = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::IntegrationsSave {
+                    input: GlobalIntegrationsSaveInput {
+                        git_platform: Some("github".into()),
+                        git_base_url: Some(String::new()),
+                        git_username: Some("fade".into()),
+                        git_token: Some("ghp_blank_test".into()),
+                        ..Default::default()
+                    },
+                },
+            )
+            .await;
+        assert!(save_blank_gh.ok, "{:?}", save_blank_gh.error);
+        let normalized_endpoint = format!(
+            "{}/user",
+            crate::git_integration::normalize_personal_git_api_base("github", "")
+                .trim_end_matches('/')
+        );
+        assert_eq!(normalized_endpoint, "https://api.github.com/user");
+
+        // 3. Custom loopback GitHub base_url hits GET /user with Bearer token via target="git_platform"
+        let save_loop_gh = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::IntegrationsSave {
+                    input: GlobalIntegrationsSaveInput {
+                        git_platform: Some("github".into()),
+                        git_base_url: Some(base_url.clone()),
+                        git_username: Some("fade".into()),
+                        git_token: Some("ghp_loopback_ok".into()),
+                        ..Default::default()
+                    },
+                },
+            )
+            .await;
+        assert!(save_loop_gh.ok, "{:?}", save_loop_gh.error);
+        let verify_res = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::IntegrationVerify {
+                    target: "git_platform".into(),
+                },
+            )
+            .await;
+        assert!(verify_res.ok, "{:?}", verify_res.error);
+        let probes = verify_res.data.unwrap();
+        let probe_arr = probes["results"].as_array().unwrap();
+        assert_eq!(probe_arr.len(), 1);
+        assert_eq!(probe_arr[0]["ok"].as_bool(), Some(true));
+        assert_eq!(probe_arr[0]["endpoint"].as_str(), Some(format!("{base_url}/user").as_str()));
+        {
+            let log = captured.lock().unwrap();
+            assert!(
+                log.iter()
+                    .any(|(k, v)| k == "gh:/user" && v["auth"].as_str() == Some("Bearer ghp_loopback_ok")),
+                "expected GET /user with Bearer token, got: {log:?}"
+            );
+        }
+
+        srv.abort();
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

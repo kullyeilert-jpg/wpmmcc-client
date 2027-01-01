@@ -203,6 +203,7 @@ async fn p2a_vault_v2_encryption_idle_lock_and_integrations_migration() {
                     r2_secret_key: None,
                     cf_tunnel_enabled: None,
                     cf_tunnel_account_id: None,
+                    cf_tunnel_tunnel_id: None,
                     cf_tunnel_zone_domain: None,
                     cf_tunnel_name: None,
                     cf_tunnel_token: None,

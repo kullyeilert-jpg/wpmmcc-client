@@ -2,6 +2,7 @@
 //! and Org MCP Gateway Client Proxy (`Phase 2B-M2`, Decisions #6, #7, #8, #24).
 
 use std::fs;
+#[cfg(any(test, debug_assertions, feature = "mock-suite"))]
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -24,13 +25,16 @@ use wpmmcc_protocol::{
 
 use crate::{CallerContext, CommandBus, OFFICIAL_CLOUD_API_BASE_URL, pm_err_to_cmd_err};
 
+#[cfg(any(test, debug_assertions, feature = "mock-suite"))]
 const SIMULATION_MODE_FILE: &str = "simulation-mode.json";
+#[cfg(any(test, debug_assertions, feature = "mock-suite"))]
 const SIMULATION_MODE_SCHEMA_VERSION: u32 = 1;
 const OAUTH_PKCE_STATE_FILE: &str = "oauth-pkce-states.json";
 const DATA_CONNECTION_GRANTS_FILE: &str = "data-connection-grants.json";
 const MCP_CONNECTORS_CACHE_FILE: &str = "mcp-connectors.json";
 const PKCE_TTL_MINUTES: i64 = 10;
 
+#[cfg(any(test, debug_assertions, feature = "mock-suite"))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PersistedSimulationMode {
     pub schema_version: u32,
@@ -791,37 +795,51 @@ fn secret_key_for_data_connection(platform_id: &str, app_id: &str) -> String {
 }
 
 impl CommandBus {
+    #[cfg(any(test, debug_assertions, feature = "mock-suite"))]
     fn simulation_mode_path(&self) -> PathBuf {
         self.profile.data_dir.join(SIMULATION_MODE_FILE)
     }
 
     pub fn load_simulation_mode(&self) -> Result<SimulationModeState, CommandError> {
-        let path = self.simulation_mode_path();
-        if !path.exists() {
-            return Ok(SimulationModeState {
+        #[cfg(not(any(test, debug_assertions, feature = "mock-suite")))]
+        {
+            Ok(SimulationModeState {
                 enabled: false,
                 mock_service_url: None,
-            });
+                simulation_mode_supported: false,
+            })
         }
-        let meta = fs::symlink_metadata(&path)
-            .map_err(|e| io_err(format!("读取模拟模式配置元数据失败: {e}")))?;
-        if meta.file_type().is_symlink() {
-            return Err(io_err("拒绝读取符号链接模拟模式配置文件"));
+        #[cfg(any(test, debug_assertions, feature = "mock-suite"))]
+        {
+            let path = self.simulation_mode_path();
+            if !path.exists() {
+                return Ok(SimulationModeState {
+                    enabled: false,
+                    mock_service_url: None,
+                    simulation_mode_supported: true,
+                });
+            }
+            let meta = fs::symlink_metadata(&path)
+                .map_err(|e| io_err(format!("读取模拟模式配置元数据失败: {e}")))?;
+            if meta.file_type().is_symlink() {
+                return Err(io_err("拒绝读取符号链接模拟模式配置文件"));
+            }
+            let raw = fs::read_to_string(&path)
+                .map_err(|e| io_err(format!("读取 simulation-mode.json 失败: {e}")))?;
+            let parsed: PersistedSimulationMode = serde_json::from_str(&raw)
+                .map_err(|e| io_err(format!("解析 simulation-mode.json 失败: {e}")))?;
+            if parsed.schema_version != SIMULATION_MODE_SCHEMA_VERSION {
+                return Err(io_err(format!(
+                    "不支持的 simulation-mode.json schema_version={}",
+                    parsed.schema_version
+                )));
+            }
+            Ok(SimulationModeState {
+                enabled: parsed.enabled,
+                mock_service_url: parsed.mock_service_url,
+                simulation_mode_supported: true,
+            })
         }
-        let raw = fs::read_to_string(&path)
-            .map_err(|e| io_err(format!("读取 simulation-mode.json 失败: {e}")))?;
-        let parsed: PersistedSimulationMode = serde_json::from_str(&raw)
-            .map_err(|e| io_err(format!("解析 simulation-mode.json 失败: {e}")))?;
-        if parsed.schema_version != SIMULATION_MODE_SCHEMA_VERSION {
-            return Err(io_err(format!(
-                "不支持的 simulation-mode.json schema_version={}",
-                parsed.schema_version
-            )));
-        }
-        Ok(SimulationModeState {
-            enabled: parsed.enabled,
-            mock_service_url: parsed.mock_service_url,
-        })
     }
 
     pub fn save_simulation_mode(
@@ -829,42 +847,64 @@ impl CommandBus {
         enabled: bool,
         mock_service_url: Option<String>,
     ) -> Result<SimulationModeState, CommandError> {
-        let prev = self.load_simulation_mode().unwrap_or_default();
-        let resolved_url = match mock_service_url
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+        #[cfg(not(any(test, debug_assertions, feature = "mock-suite")))]
         {
-            Some(raw) => Some(validate_http_or_https_url(raw, true)?),
-            None => prev.mock_service_url,
-        };
-        if let Some(parent) = self.simulation_mode_path().parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| io_err(format!("创建配置目录失败: {e}")))?;
+            let _ = mock_service_url;
+            if enabled {
+                return Err(CommandError {
+                    code: ErrorCode::AuthScopeViolation,
+                    message: "生产发行版已禁用客户端模拟模式（Simulation Mode）".to_string(),
+                    hint: "请使用真实外部集成凭据，或在开发/测试构建中启用模拟模式。".to_string(),
+                    retryable: false,
+                    trace_id: None,
+                });
+            }
+            Ok(SimulationModeState {
+                enabled: false,
+                mock_service_url: None,
+                simulation_mode_supported: false,
+            })
         }
-        let persisted = PersistedSimulationMode {
-            schema_version: SIMULATION_MODE_SCHEMA_VERSION,
-            enabled,
-            mock_service_url: resolved_url.clone(),
-            updated_at: Utc::now().to_rfc3339(),
-        };
-        let bytes = serde_json::to_vec_pretty(&persisted)
-            .map_err(|e| io_err(format!("序列化 simulation-mode.json 失败: {e}")))?;
-        atomic_write_bytes_with_options(
-            &self.simulation_mode_path(),
-            &bytes,
-            &AtomicWriteOptions {
-                mode: Some(0o600),
-                symlink_policy: SymlinkPolicy::RejectSymlink,
-                ..Default::default()
-            },
-        )
-        .map_err(|e| io_err(format!("原子写入 simulation-mode.json 失败: {e}")))?;
+        #[cfg(any(test, debug_assertions, feature = "mock-suite"))]
+        {
+            let prev = self.load_simulation_mode().unwrap_or_default();
+            let resolved_url = match mock_service_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(raw) => Some(validate_http_or_https_url(raw, true)?),
+                None => prev.mock_service_url,
+            };
+            if let Some(parent) = self.simulation_mode_path().parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| io_err(format!("创建配置目录失败: {e}")))?;
+            }
+            let persisted = PersistedSimulationMode {
+                schema_version: SIMULATION_MODE_SCHEMA_VERSION,
+                enabled,
+                mock_service_url: resolved_url.clone(),
+                updated_at: Utc::now().to_rfc3339(),
+            };
+            let bytes = serde_json::to_vec_pretty(&persisted)
+                .map_err(|e| io_err(format!("序列化 simulation-mode.json 失败: {e}")))?;
+            atomic_write_bytes_with_options(
+                &self.simulation_mode_path(),
+                &bytes,
+                &AtomicWriteOptions {
+                    mode: Some(0o600),
+                    symlink_policy: SymlinkPolicy::RejectSymlink,
+                    ..Default::default()
+                },
+            )
+            .map_err(|e| io_err(format!("原子写入 simulation-mode.json 失败: {e}")))?;
 
-        Ok(SimulationModeState {
-            enabled,
-            mock_service_url: resolved_url,
-        })
+            Ok(SimulationModeState {
+                enabled,
+                mock_service_url: resolved_url,
+                simulation_mode_supported: true,
+            })
+        }
     }
 
     fn load_pending_pkce_map(&self) -> Result<Vec<PendingPkceTx>, CommandError> {
@@ -2787,6 +2827,7 @@ mod tests {
             SimulationModeState {
                 enabled: false,
                 mock_service_url: None,
+                simulation_mode_supported: true,
             }
         );
 

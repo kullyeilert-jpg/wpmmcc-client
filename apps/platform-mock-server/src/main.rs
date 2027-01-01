@@ -1326,7 +1326,22 @@ async fn mock_cf_routes_handler(
                 .into_response();
         }
     };
-    let hostname = payload["hostname"].as_str().unwrap_or("").trim().to_string();
+    let (hostname, service) = if let Some(first) = payload
+        .get("config")
+        .and_then(|c| c.get("ingress"))
+        .and_then(|i| i.as_array())
+        .and_then(|arr| arr.iter().find(|r| r.get("hostname").and_then(|h| h.as_str()).is_some()))
+    {
+        (
+            first["hostname"].as_str().unwrap_or("").trim().to_string(),
+            first["service"].clone(),
+        )
+    } else {
+        (
+            payload["hostname"].as_str().unwrap_or("").trim().to_string(),
+            payload["service"].clone(),
+        )
+    };
     if hostname.is_empty() {
         return (
             StatusCode::BAD_REQUEST,
@@ -1339,7 +1354,7 @@ async fn mock_cf_routes_handler(
     guard.push(json!({
         "account_id": account_id,
         "hostname": hostname,
-        "service": payload["service"],
+        "service": service,
         "project_id": payload["project_id"],
         "env_stage": payload["env_stage"],
         "updated_at": Utc::now().to_rfc3339(),
@@ -1353,6 +1368,16 @@ async fn mock_cf_routes_handler(
         }
     }))
     .into_response()
+}
+
+async fn mock_cf_configurations_handler(
+    State(state): State<AppState>,
+    method: Method,
+    AxumPath((account_id, _tunnel_id)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    mock_cf_routes_handler(State(state), method, AxumPath(account_id), headers, body).await
 }
 
 async fn mock_git_user(
@@ -1461,6 +1486,10 @@ fn build_router(state: AppState) -> Router {
         .route(
             "/mock-cf/client/v4/accounts/{account_id}/cfd_tunnel/routes",
             put(mock_cf_routes_handler).get(mock_cf_routes_handler),
+        )
+        .route(
+            "/mock-cf/client/v4/accounts/{account_id}/cfd_tunnel/{tunnel_id}/configurations",
+            put(mock_cf_configurations_handler).get(mock_cf_configurations_handler),
         )
         .route("/mock-git/{platform}/user", get(mock_git_user))
         .route(

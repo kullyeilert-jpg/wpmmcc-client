@@ -421,6 +421,9 @@ enum Commands {
     Owner {
         #[arg(long)]
         ui_secret_stdin: bool,
+        /// Exit cleanly once parent closes stdin pipe (OS-guaranteed on GUI crash/SIGKILL) (`DEFECT-R3-02`).
+        #[arg(long, default_value_t = false)]
+        exit_on_stdin_eof: bool,
         /// Start owner in safe recovery mode (skip auto-watchers & orphan service sweeps) (`A5`).
         #[arg(long, default_value_t = false)]
         safe_mode: bool,
@@ -3335,10 +3338,18 @@ async fn async_main() {
 
     if let Commands::Owner {
         ui_secret_stdin,
+        exit_on_stdin_eof,
         safe_mode,
     } = cli.command
     {
-        let code = run_owner_server(profile_cfg, ui_secret_stdin, safe_mode, emit_json).await;
+        let code = run_owner_server(
+            profile_cfg,
+            ui_secret_stdin,
+            exit_on_stdin_eof,
+            safe_mode,
+            emit_json,
+        )
+        .await;
         process::exit(code);
     }
 
@@ -6490,10 +6501,61 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
 async fn run_owner_server(
     profile_cfg: ProfileConfig,
     ui_secret_stdin: bool,
+    exit_on_stdin_eof: bool,
     safe_mode: bool,
     emit_json: bool,
 ) -> i32 {
-    let ui_secret = if ui_secret_stdin {
+    let mut parent_eof_rx: Option<tokio::sync::oneshot::Receiver<()>> = None;
+    let ui_secret = if ui_secret_stdin && exit_on_stdin_eof {
+        let mut reader = std::io::BufReader::new(std::io::stdin());
+        let mut raw = String::new();
+        if let Err(e) = std::io::BufRead::read_line(&mut reader, &mut raw) {
+            let env = CommandEnvelope::<serde_json::Value>::failure(
+                "__owner",
+                None,
+                CommandError {
+                    code: ErrorCode::InvalidParams,
+                    message: format!("读取 --ui-secret-stdin 失败: {e}"),
+                    hint: "请通过标准输入管道传入非空 owner_ui_secret。".to_string(),
+                    retryable: false,
+                    trace_id: None,
+                },
+                ResponseMeta::default(),
+            );
+            print_envelope(&env, emit_json);
+            return 1;
+        }
+        let trimmed = raw.trim().to_string();
+        if trimmed.is_empty() {
+            let env = CommandEnvelope::<serde_json::Value>::failure(
+                "__owner",
+                None,
+                CommandError {
+                    code: ErrorCode::InvalidParams,
+                    message: "--ui-secret-stdin 传入的密钥为空".to_string(),
+                    hint: "请通过标准输入管道传入非空 owner_ui_secret。".to_string(),
+                    retryable: false,
+                    trace_id: None,
+                },
+                ResponseMeta::default(),
+            );
+            print_envelope(&env, emit_json);
+            return 1;
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 64];
+            loop {
+                match std::io::Read::read(&mut reader, &mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => continue,
+                }
+            }
+            let _ = tx.send(());
+        });
+        parent_eof_rx = Some(rx);
+        Some(trimmed)
+    } else if ui_secret_stdin {
         let mut raw = String::new();
         if let Err(e) = std::io::stdin().read_to_string(&mut raw) {
             let env = CommandEnvelope::<serde_json::Value>::failure(
@@ -6530,6 +6592,21 @@ async fn run_owner_server(
         }
         Some(trimmed)
     } else {
+        if exit_on_stdin_eof {
+            let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+            std::thread::spawn(move || {
+                let mut stdin = std::io::stdin();
+                let mut buf = [0u8; 64];
+                loop {
+                    match std::io::Read::read(&mut stdin, &mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => continue,
+                    }
+                }
+                let _ = tx.send(());
+            });
+            parent_eof_rx = Some(rx);
+        }
         None
     };
 
@@ -6548,8 +6625,32 @@ async fn run_owner_server(
     };
     let _ = handle.bus().ensure_mock_suite_hydrated().await;
 
+    let parent_eof_fut = async move {
+        if let Some(rx) = parent_eof_rx {
+            let _ = rx.await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+
     tokio::select! {
         _ = owner_shutdown_signal() => {
+            handle.shutdown().await;
+        }
+        _ = parent_eof_fut => {
+            // Drain brief in-flight operations (up to 2s) then unconditionally release owner.lock.
+            for _ in 0..20 {
+                let busy = handle
+                    .bus()
+                    .index()
+                    .list_active_operations()
+                    .map(|ops| !ops.is_empty())
+                    .unwrap_or(false);
+                if !busy {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
             handle.shutdown().await;
         }
         _ = handle.wait_for_shutdown() => {}
@@ -7489,6 +7590,7 @@ mod tests {
             c1.command,
             Commands::Owner {
                 ui_secret_stdin: false,
+                exit_on_stdin_eof: false,
                 safe_mode: false,
             }
         ));
@@ -7499,6 +7601,7 @@ mod tests {
             "p1",
             "__owner",
             "--ui-secret-stdin",
+            "--exit-on-stdin-eof",
             "--safe-mode",
         ])
         .unwrap();
@@ -7506,6 +7609,7 @@ mod tests {
             c2.command,
             Commands::Owner {
                 ui_secret_stdin: true,
+                exit_on_stdin_eof: true,
                 safe_mode: true,
             }
         ));

@@ -2847,6 +2847,9 @@ pub struct OwnerClient {
     http: reqwest::Client,
     ui_secret: Option<String>,
     spawned_by_this_client: bool,
+    /// Retained write-end of the GUI-spawned owner's stdin pipe (`--exit-on-stdin-eof`, `DEFECT-R3-02`).
+    /// Shared across clones and explicitly cleared on shutdown/invalidation; OS closes FD on parent crash/SIGKILL.
+    parent_stdin: Option<Arc<std::sync::Mutex<Option<std::process::ChildStdin>>>>,
 }
 
 impl OwnerClient {
@@ -2875,6 +2878,7 @@ impl OwnerClient {
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string),
             spawned_by_this_client: false,
+            parent_stdin: None,
         })
     }
 
@@ -2917,6 +2921,7 @@ impl OwnerClient {
                         http,
                         ui_secret: cleaned_secret,
                         spawned_by_this_client: false,
+                        parent_stdin: None,
                     });
                 }
                 wpmmcc_protocol::OwnerHandshakeCompat::UpgradeableIdle => {
@@ -2933,6 +2938,7 @@ impl OwnerClient {
                         http: http.clone(),
                         ui_secret: cleaned_secret.clone(),
                         spawned_by_this_client: false,
+                        parent_stdin: None,
                     };
                     let _ = existing.shutdown_if_idle().await;
                     for _ in 0..50 {
@@ -2967,6 +2973,7 @@ impl OwnerClient {
                         http,
                         ui_secret: cleaned_secret,
                         spawned_by_this_client: false,
+                        parent_stdin: None,
                     });
                 }
             }
@@ -2980,8 +2987,9 @@ impl OwnerClient {
 
         // 3. Unheld: spawn detached `wpmmcc-dev __owner --profile <p>`.
         let cli_bin = resolve_cli_binary(profile, cli_bin_override);
-        let mut child =
+        let (mut child, parent_stdin) =
             spawn_detached_owner(profile, &cli_bin, cleaned_secret.as_deref(), safe_mode)?;
+        let parent_stdin_guard = parent_stdin.map(|s| Arc::new(std::sync::Mutex::new(Some(s))));
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
         while tokio::time::Instant::now() < deadline {
@@ -2994,6 +3002,7 @@ impl OwnerClient {
                     http,
                     ui_secret: cleaned_secret,
                     spawned_by_this_client: true,
+                    parent_stdin: parent_stdin_guard,
                 });
             }
             if let Ok(Some(status)) = child.try_wait() {
@@ -3007,6 +3016,7 @@ impl OwnerClient {
                         http,
                         ui_secret: cleaned_secret,
                         spawned_by_this_client: false,
+                        parent_stdin: None,
                     });
                 }
                 return Err(owner_unavailable(&format!(
@@ -3017,6 +3027,7 @@ impl OwnerClient {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
 
+        drop(parent_stdin_guard);
         let _ = child.kill();
         let _ = child.wait();
         Err(owner_unavailable(&format!(
@@ -3646,6 +3657,16 @@ impl OwnerClient {
             .unwrap_or(false))
     }
 
+    /// Explicitly close any retained parent->owner stdin pipe so stale clones never keep
+    /// an exiting owner alive during manual restart or client invalidation (`DEFECT-R3-02`).
+    pub fn release_parent_stdin(&self) {
+        if let Some(ref cell) = self.parent_stdin
+            && let Ok(mut guard) = cell.lock()
+        {
+            let _ = guard.take();
+        }
+    }
+
     pub async fn shutdown_if_idle(&self) -> Result<(), CommandError> {
         let url = format!("http://{}/v1/owner/shutdown", self.info.listen_addr);
         let mut req = self
@@ -3661,6 +3682,7 @@ impl OwnerClient {
             .await
             .map_err(|e| owner_unavailable(&format!("关闭 idle owner 失败: {e}")))?;
         let _: serde_json::Value = decode_json_or_cmd_err(resp).await?;
+        self.release_parent_stdin();
         Ok(())
     }
 }
@@ -4038,7 +4060,7 @@ fn spawn_detached_owner(
     cli_bin: &Path,
     ui_secret: Option<&str>,
     safe_mode: bool,
-) -> Result<std::process::Child, CommandError> {
+) -> Result<(std::process::Child, Option<std::process::ChildStdin>), CommandError> {
     let mut cmd = std::process::Command::new(cli_bin);
     cmd.arg("__owner")
         .arg("--profile")
@@ -4057,6 +4079,7 @@ fn spawn_detached_owner(
 
     if ui_secret.is_some() {
         cmd.arg("--ui-secret-stdin");
+        cmd.arg("--exit-on-stdin-eof");
         cmd.stdin(Stdio::piped());
     } else {
         cmd.stdin(Stdio::null());
@@ -4104,15 +4127,18 @@ fn spawn_detached_owner(
         ))
     })?;
 
+    let mut retained_stdin = None;
     if let Some(secret) = ui_secret
         && let Some(mut stdin) = child.stdin.take()
     {
         let _ = writeln!(stdin, "{secret}");
         let _ = stdin.flush();
-        drop(stdin);
+        // Retain pipe write-end on OwnerClient so OS-guaranteed stdin EOF triggers clean
+        // owner shutdown if Desktop crashes/SIGKILLs (`DEFECT-R3-02`).
+        retained_stdin = Some(stdin);
     }
 
-    Ok(child)
+    Ok((child, retained_stdin))
 }
 
 fn owner_unavailable(msg: &str) -> CommandError {

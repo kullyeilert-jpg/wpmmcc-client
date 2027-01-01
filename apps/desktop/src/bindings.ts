@@ -800,32 +800,32 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 	name: string,
 	profile: ProjectProfile,
 	overwrite?: boolean,
-} } |
+} } | 
 /**  Unified directory-slug derivation and workspace-scoped duplicate check (`T2-1`, REQ-13/UX04). */
 { command: "project_resolve_destination"; params: {
 	workspace_id?: string | null,
 	display_name: string,
 	profile?: ProjectProfile | null,
 	base_dir?: string | null,
-} } |
+} } | 
 /**  Read `git remote` URL for this project (W4.4). */
 { command: "project_git_remote_get"; params: {
 	name?: string,
-} } |
+} } | 
 /**  Set `git remote` URL (L3; creates remote if missing). */
 { command: "project_git_remote_set"; params: {
 	url: string,
 	name?: string,
-} } |
+} } | 
 /**  Read local Git commit identity (`user.name` / `user.email`) for this project (T07). */
-{ command: "project_git_identity_get" } |
+{ command: "project_git_identity_get" } | 
 /**  Set local Git commit identity only (`git config --local`; never push) (T07 / A07). */
 { command: "project_git_identity_set"; params: {
 	user_name: string,
 	user_email: string,
-} } |
+} } | 
 /**  List orphan compose-volume tombstones left after delete without --delete-volumes (W5.1). */
-{ command: "project_orphan_volumes_list" } |
+{ command: "project_orphan_volumes_list" } | 
 /**  Drop a tombstone record after volumes were cleaned (L3; does not run docker volume rm). */
 { command: "project_orphan_volume_clear"; params: {
 	tombstone_id: string,
@@ -989,20 +989,20 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 	accept_renames?: string[],
 	wizard_answers?: { [key in string]: string },
 	allow_signer_change?: boolean,
-} } |
+} } | 
 /**  Adopt a template into a lockless existing project (managed paths only; Q19). */
 { command: "template_adopt"; params: {
 	template_path: string,
 	accept_conflicts?: string[],
 	wizard_answers?: { [key in string]: string },
-} } |
+} } | 
 /**  Run publish-gate validation and produce a Validation Bundle (L-A/L-B/L-C). */
 { command: "template_validate"; params: {
 	template_path: string,
 	/**  `static` | `instantiate` | `env_live` */
 	level: string,
 	wizard_answers?: { [key in string]: string },
-} } |
+} } | 
 /**  Soft-scan a public Git URL or local path (Coolify Smart Scan–aligned; never blocks create). */
 { command: "github_soft_scan"; params: {
 	/**  HTTPS / git@ URL. When set, performs shallow clone (unless `local_path` is also set). */
@@ -1062,31 +1062,31 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 	dest_dir: string,
 	project_name: string,
 	overwrite?: boolean,
-} } |
+} } | 
 /**  T06: create an isolated demo run, prepare/up its workspace env, return loopback preview (L3, UI/CLI only). */
 { command: "template_demo_run"; params: {
 	template_id: string,
-} } |
+} } | 
 /**  T06: list demo runs that still have data under profile `demos/` (L0, UI/CLI only). */
-{ command: "template_demo_list" } |
+{ command: "template_demo_list" } | 
 /**  T06: env-down then stop/purge a single demo_run_id tree (never formal projects). */
 { command: "template_demo_stop"; params: {
 	demo_run_id: string,
 	purge?: boolean,
-} } |
+} } | 
 /**  T06: re-instantiate the demo's template into a formal project directory. */
 { command: "template_demo_promote"; params: {
 	demo_run_id: string,
 	dest_dir: string,
 	project_name: string,
 	overwrite?: boolean,
-} } |
+} } | 
 /**  T14: build a secret-safe env contrast report from caller-supplied sides (L0, UI+CLI). */
 { command: "env_contrast_build"; params: {
 	left: EnvContrastSideInput_Deserialize,
 	right: EnvContrastSideInput_Deserialize,
 	task_label?: string | null,
-} } |
+} } | 
 /**  T15: bind/rebind environment↔project association only (L1, UI+CLI; no volume migrate). */
 { command: "env_managed_bind"; params: {
 	env_project_id: string,
@@ -1095,7 +1095,7 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 	canonical_root_path: string,
 	compose_project_name: string,
 	lease_namespace: string,
-} } |
+} } | 
 /**
  *  T15: remove environment association only (L1, UI+CLI; delete_volumes rejected).
  *  When the managed runtime is still running, callers must pass either `require_stopped`
@@ -1107,7 +1107,7 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 	/**  Allow association-only unbind while Compose/native services are still running. */
 	retain_running?: boolean,
 	delete_volumes?: boolean,
-} } |
+} } | 
 /**  T04: list associated containers/servers/agents as an ID-stable read projection (L0, CLI-only). */
 { command: "project_resources_list" } | { command: "diagnostics_export"; params: {
 	output_path: string,
@@ -1123,9 +1123,9 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 	force?: boolean,
 } } | { command: "mirror_preset_get" } | { command: "mirror_preset_set"; params: {
 	preset: string,
-} } |
+} } | 
 /**  Read the profile default directory used for *new* projects (T07). */
-{ command: "settings_projects_dir_get" } |
+{ command: "settings_projects_dir_get" } | 
 /**  Persist a new default projects directory without relocating existing projects (T07 / A07). */
 { command: "settings_projects_dir_set"; params: {
 	dir: string,
@@ -1303,24 +1303,24 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 	overwrite?: boolean,
 } } | { command: "hw_setup_check"; params: {
 	probe_mirrors?: boolean,
-} } |
+} } | 
 /**  Host Profile SSOT (hardware + running stacks + effective Fit policy). */
-{ command: "host_profile_get" } |
+{ command: "host_profile_get" } | 
 /**  Read Fit Recommended / Overrides / Effective. */
-{ command: "host_fit_policy_get" } |
+{ command: "host_fit_policy_get" } | 
 /**  Patch Fit overrides or reset to Recommended (`reset_to_recommended`). */
 { command: "host_fit_policy_set"; params: {
 	overrides?: FitPolicyOverridesDto_Deserialize,
 	reset_to_recommended?: boolean,
-} } |
+} } | 
 /**  Evaluate whether an intent may proceed on this host. */
 { command: "host_fit_evaluate"; params: {
 	intent: FitIntent,
 	requirements?: FitRequirementDto_Deserialize,
 	force?: boolean,
-} } |
+} } | 
 /**  Official Skill catalog (vendor-only; no user publish). */
-{ command: "skill_catalog" } |
+{ command: "skill_catalog" } | 
 /**  Import an official skill into `user` or `project` scope. */
 { command: "skill_import"; params: {
 	skill_id: string,
@@ -1703,7 +1703,7 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 	workspace_id: string,
 	project_id: string,
 	output_path: string,
-} } |
+} } | 
 /**
  *  Create a new project directly inside an organization channel workspace (`T2-2`, REQ-13).
  *  Always scaffolds inside an isolated temp staging directory and submits `project-publications`.
@@ -1830,7 +1830,7 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 	container_id: string,
 	enabled: boolean,
 	remove_from_channel?: boolean | null,
-} } |
+} } | 
 /**
  *  Authenticated JSON proxy for channel member/role/policy/asset/audit/runtime admin APIs.
  *  Only allowlisted `/v1/channel/*` administrative paths are accepted; the channel bearer
@@ -2062,7 +2062,7 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 } } | { command: "org_template_policy_update"; params: {
 	workspace_id: string,
 	policy: OrgTemplatePolicyDto_Deserialize,
-} } |
+} } | 
 /**
  *  C01/C08: Unified workspace-scoped object search across projects, apps, containers, templates,
  *  agents, servers, tasks, and workflows (UI/CLI only; strictly never exposed on MCP).
@@ -2072,12 +2072,12 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 	query: string,
 	types?: string[] | null,
 	limit?: number | null,
-} } |
+} } | 
 /**  F09: Read a project document (`doc` | `requirement` | `knowledge` | `run_manifest`) with its SHA-256 baseline. */
 { command: "project_doc_read"; params: {
 	doc_kind: string,
 	doc_id: string,
-} } |
+} } | 
 /**  F09: List project governance documents with their SHA-256 baselines and updated timestamps. */
 { command: "project_doc_list"; params: {
 	doc_kind?: string | null,
@@ -2171,7 +2171,7 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 	primary_category: string,
 	subcategory?: string | null,
 	tags?: string[] | null,
-} } |
+} } | 
 /**
  *  T5-6 (REQ-30): Submit product feedback online (anonymous or logged-in) or export an
  *  offline redacted feedback `.tar.gz` bundle without network or login. UI+CLI only (never MCP).
@@ -2190,13 +2190,13 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 	attachment_paths?: string[],
 	/**  Explicitly opted-in flag to attach a redacted local diagnostic snapshot. */
 	include_diagnostics?: boolean,
-} } |
+} } | 
 /**  T5-6 (REQ-30): Query product feedback status by `{ feedback_id, lookup_code }` in body or portal session. UI+CLI only (never MCP). */
 { command: "product_feedback_status"; params: {
 	feedback_id: string,
 	lookup_code?: string | null,
 	api_base_url?: string | null,
-} } |
+} } | 
 /**  T5-6 (REQ-29): Submit channel feedback (with optional fallback to product support carrying client-side info only when channel is unreachable). UI+CLI only (never MCP). */
 { command: "channel_feedback_submit"; params: {
 	workspace_id?: string | null,
@@ -2209,20 +2209,20 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 	/**  REQ-29 rule 5: when the channel is unreachable, allow submitting directly to product support with client-side info only. */
 	fallback_to_product_on_unreachable?: boolean,
 	portal_api_base_url?: string | null,
-} } |
+} } | 
 /**  T5-6 (REQ-29): List channel feedback visible to the current member (own only unless `FeedbackHandle`). UI+CLI only (never MCP). */
 { command: "channel_feedback_list"; params: {
 	workspace_id?: string | null,
 	status?: string | null,
 	mine?: boolean,
-} } |
+} } | 
 /**  T5-10 (REQ-36): Preview client uninstall impact before deleting anything (L0Read, UI+CLI only, never MCP). */
 { command: "uninstall_preview"; params: {
 	include_profile_data?: boolean,
 	include_keychain_entries?: boolean,
 	include_agent_mcp_cleanup?: boolean,
 	include_webview_cache?: boolean,
-} } |
+} } | 
 /**  T5-10 (REQ-36): Execute previewed client uninstall (L3HumanOnly, UI+CLI only, never MCP). */
 { command: "uninstall_execute"; params: {
 	plan_sha256: string,
@@ -2248,32 +2248,32 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 	name: string,
 	profile: ProjectProfile,
 	overwrite: boolean,
-} } |
+} } | 
 /**  Unified directory-slug derivation and workspace-scoped duplicate check (`T2-1`, REQ-13/UX04). */
 { command: "project_resolve_destination"; params: {
 	workspace_id: string | null,
 	display_name: string,
 	profile: ProjectProfile | null,
 	base_dir: string | null,
-} } |
+} } | 
 /**  Read `git remote` URL for this project (W4.4). */
 { command: "project_git_remote_get"; params: {
 	name: string,
-} } |
+} } | 
 /**  Set `git remote` URL (L3; creates remote if missing). */
 { command: "project_git_remote_set"; params: {
 	url: string,
 	name: string,
-} } |
+} } | 
 /**  Read local Git commit identity (`user.name` / `user.email`) for this project (T07). */
-{ command: "project_git_identity_get" } |
+{ command: "project_git_identity_get" } | 
 /**  Set local Git commit identity only (`git config --local`; never push) (T07 / A07). */
 { command: "project_git_identity_set"; params: {
 	user_name: string,
 	user_email: string,
-} } |
+} } | 
 /**  List orphan compose-volume tombstones left after delete without --delete-volumes (W5.1). */
-{ command: "project_orphan_volumes_list" } |
+{ command: "project_orphan_volumes_list" } | 
 /**  Drop a tombstone record after volumes were cleaned (L3; does not run docker volume rm). */
 { command: "project_orphan_volume_clear"; params: {
 	tombstone_id: string,
@@ -2437,20 +2437,20 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 	accept_renames: string[],
 	wizard_answers: { [key in string]: string },
 	allow_signer_change: boolean,
-} } |
+} } | 
 /**  Adopt a template into a lockless existing project (managed paths only; Q19). */
 { command: "template_adopt"; params: {
 	template_path: string,
 	accept_conflicts: string[],
 	wizard_answers: { [key in string]: string },
-} } |
+} } | 
 /**  Run publish-gate validation and produce a Validation Bundle (L-A/L-B/L-C). */
 { command: "template_validate"; params: {
 	template_path: string,
 	/**  `static` | `instantiate` | `env_live` */
 	level: string,
 	wizard_answers: { [key in string]: string },
-} } |
+} } | 
 /**  Soft-scan a public Git URL or local path (Coolify Smart Scan–aligned; never blocks create). */
 { command: "github_soft_scan"; params: {
 	/**  HTTPS / git@ URL. When set, performs shallow clone (unless `local_path` is also set). */
@@ -2510,31 +2510,31 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 	dest_dir: string,
 	project_name: string,
 	overwrite: boolean,
-} } |
+} } | 
 /**  T06: create an isolated demo run, prepare/up its workspace env, return loopback preview (L3, UI/CLI only). */
 { command: "template_demo_run"; params: {
 	template_id: string,
-} } |
+} } | 
 /**  T06: list demo runs that still have data under profile `demos/` (L0, UI/CLI only). */
-{ command: "template_demo_list" } |
+{ command: "template_demo_list" } | 
 /**  T06: env-down then stop/purge a single demo_run_id tree (never formal projects). */
 { command: "template_demo_stop"; params: {
 	demo_run_id: string,
 	purge: boolean,
-} } |
+} } | 
 /**  T06: re-instantiate the demo's template into a formal project directory. */
 { command: "template_demo_promote"; params: {
 	demo_run_id: string,
 	dest_dir: string,
 	project_name: string,
 	overwrite: boolean,
-} } |
+} } | 
 /**  T14: build a secret-safe env contrast report from caller-supplied sides (L0, UI+CLI). */
 { command: "env_contrast_build"; params: {
 	left: EnvContrastSideInput_Serialize,
 	right: EnvContrastSideInput_Serialize,
 	task_label: string | null,
-} } |
+} } | 
 /**  T15: bind/rebind environment↔project association only (L1, UI+CLI; no volume migrate). */
 { command: "env_managed_bind"; params: {
 	env_project_id: string,
@@ -2543,7 +2543,7 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 	canonical_root_path: string,
 	compose_project_name: string,
 	lease_namespace: string,
-} } |
+} } | 
 /**
  *  T15: remove environment association only (L1, UI+CLI; delete_volumes rejected).
  *  When the managed runtime is still running, callers must pass either `require_stopped`
@@ -2555,7 +2555,7 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 	/**  Allow association-only unbind while Compose/native services are still running. */
 	retain_running: boolean,
 	delete_volumes: boolean,
-} } |
+} } | 
 /**  T04: list associated containers/servers/agents as an ID-stable read projection (L0, CLI-only). */
 { command: "project_resources_list" } | { command: "diagnostics_export"; params: {
 	output_path: string,
@@ -2571,9 +2571,9 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 	force: boolean,
 } } | { command: "mirror_preset_get" } | { command: "mirror_preset_set"; params: {
 	preset: string,
-} } |
+} } | 
 /**  Read the profile default directory used for *new* projects (T07). */
-{ command: "settings_projects_dir_get" } |
+{ command: "settings_projects_dir_get" } | 
 /**  Persist a new default projects directory without relocating existing projects (T07 / A07). */
 { command: "settings_projects_dir_set"; params: {
 	dir: string,
@@ -2751,24 +2751,24 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 	overwrite: boolean,
 } } | { command: "hw_setup_check"; params: {
 	probe_mirrors: boolean,
-} } |
+} } | 
 /**  Host Profile SSOT (hardware + running stacks + effective Fit policy). */
-{ command: "host_profile_get" } |
+{ command: "host_profile_get" } | 
 /**  Read Fit Recommended / Overrides / Effective. */
-{ command: "host_fit_policy_get" } |
+{ command: "host_fit_policy_get" } | 
 /**  Patch Fit overrides or reset to Recommended (`reset_to_recommended`). */
 { command: "host_fit_policy_set"; params: {
 	overrides: FitPolicyOverridesDto_Serialize,
 	reset_to_recommended: boolean,
-} } |
+} } | 
 /**  Evaluate whether an intent may proceed on this host. */
 { command: "host_fit_evaluate"; params: {
 	intent: FitIntent,
 	requirements: FitRequirementDto_Serialize,
 	force: boolean,
-} } |
+} } | 
 /**  Official Skill catalog (vendor-only; no user publish). */
-{ command: "skill_catalog" } |
+{ command: "skill_catalog" } | 
 /**  Import an official skill into `user` or `project` scope. */
 { command: "skill_import"; params: {
 	skill_id: string,
@@ -3151,7 +3151,7 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 	workspace_id: string,
 	project_id: string,
 	output_path: string,
-} } |
+} } | 
 /**
  *  Create a new project directly inside an organization channel workspace (`T2-2`, REQ-13).
  *  Always scaffolds inside an isolated temp staging directory and submits `project-publications`.
@@ -3278,7 +3278,7 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 	container_id: string,
 	enabled: boolean,
 	remove_from_channel: boolean | null,
-} } |
+} } | 
 /**
  *  Authenticated JSON proxy for channel member/role/policy/asset/audit/runtime admin APIs.
  *  Only allowlisted `/v1/channel/*` administrative paths are accepted; the channel bearer
@@ -3510,7 +3510,7 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 } } | { command: "org_template_policy_update"; params: {
 	workspace_id: string,
 	policy: OrgTemplatePolicyDto_Serialize,
-} } |
+} } | 
 /**
  *  C01/C08: Unified workspace-scoped object search across projects, apps, containers, templates,
  *  agents, servers, tasks, and workflows (UI/CLI only; strictly never exposed on MCP).
@@ -3520,12 +3520,12 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 	query: string,
 	types: string[] | null,
 	limit: number | null,
-} } |
+} } | 
 /**  F09: Read a project document (`doc` | `requirement` | `knowledge` | `run_manifest`) with its SHA-256 baseline. */
 { command: "project_doc_read"; params: {
 	doc_kind: string,
 	doc_id: string,
-} } |
+} } | 
 /**  F09: List project governance documents with their SHA-256 baselines and updated timestamps. */
 { command: "project_doc_list"; params: {
 	doc_kind: string | null,
@@ -3619,7 +3619,7 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 	primary_category: string,
 	subcategory: string | null,
 	tags: string[] | null,
-} } |
+} } | 
 /**
  *  T5-6 (REQ-30): Submit product feedback online (anonymous or logged-in) or export an
  *  offline redacted feedback `.tar.gz` bundle without network or login. UI+CLI only (never MCP).
@@ -3638,13 +3638,13 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 	attachment_paths: string[],
 	/**  Explicitly opted-in flag to attach a redacted local diagnostic snapshot. */
 	include_diagnostics: boolean,
-} } |
+} } | 
 /**  T5-6 (REQ-30): Query product feedback status by `{ feedback_id, lookup_code }` in body or portal session. UI+CLI only (never MCP). */
 { command: "product_feedback_status"; params: {
 	feedback_id: string,
 	lookup_code: string | null,
 	api_base_url: string | null,
-} } |
+} } | 
 /**  T5-6 (REQ-29): Submit channel feedback (with optional fallback to product support carrying client-side info only when channel is unreachable). UI+CLI only (never MCP). */
 { command: "channel_feedback_submit"; params: {
 	workspace_id: string | null,
@@ -3657,20 +3657,20 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 	/**  REQ-29 rule 5: when the channel is unreachable, allow submitting directly to product support with client-side info only. */
 	fallback_to_product_on_unreachable: boolean,
 	portal_api_base_url: string | null,
-} } |
+} } | 
 /**  T5-6 (REQ-29): List channel feedback visible to the current member (own only unless `FeedbackHandle`). UI+CLI only (never MCP). */
 { command: "channel_feedback_list"; params: {
 	workspace_id: string | null,
 	status: string | null,
 	mine: boolean,
-} } |
+} } | 
 /**  T5-10 (REQ-36): Preview client uninstall impact before deleting anything (L0Read, UI+CLI only, never MCP). */
 { command: "uninstall_preview"; params: {
 	include_profile_data: boolean,
 	include_keychain_entries: boolean,
 	include_agent_mcp_cleanup: boolean,
 	include_webview_cache: boolean,
-} } |
+} } | 
 /**  T5-10 (REQ-36): Execute previewed client uninstall (L3HumanOnly, UI+CLI only, never MCP). */
 { command: "uninstall_execute"; params: {
 	plan_sha256: string,
@@ -4509,6 +4509,7 @@ export type GlobalIntegrationsSaveInput_Deserialize = {
 	r2_secret_key?: string | null,
 	cf_tunnel_enabled?: boolean | null,
 	cf_tunnel_account_id?: string | null,
+	cf_tunnel_tunnel_id?: string | null,
 	cf_tunnel_zone_domain?: string | null,
 	cf_tunnel_name?: string | null,
 	cf_tunnel_token?: string | null,
@@ -4535,6 +4536,7 @@ export type GlobalIntegrationsSaveInput_Serialize = {
 	r2_secret_key: string | null,
 	cf_tunnel_enabled: boolean | null,
 	cf_tunnel_account_id: string | null,
+	cf_tunnel_tunnel_id: string | null,
 	cf_tunnel_zone_domain: string | null,
 	cf_tunnel_name: string | null,
 	cf_tunnel_token: string | null,
@@ -5262,13 +5264,13 @@ export type PendingUpgradeVerification_Serialize = {
 };
 
 /**  L0-L3 access control tier enforced uniformly by `CommandBus`. */
-export type PermissionLevel =
+export type PermissionLevel = 
 /**  Read-only query. Safe for UI, CLI, and MCP without interactive confirmation. */
-"l0_read" |
+"l0_read" | 
 /**  Local soft-governed write inside project sandbox. Allowed for UI, CLI, and MCP. */
-"l1_local_soft_write" |
+"l1_local_soft_write" | 
 /**  Controlled environment/runtime operation inside project scope. Allowed for UI, CLI, and MCP. */
-"l2_controlled_env" |
+"l2_controlled_env" | 
 /**  Human-only high-risk action. NEVER exposed in MCP; blocked for non-interactive CLI. */
 "l3_human_only";
 

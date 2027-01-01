@@ -1085,6 +1085,7 @@ mod tests {
             r2_secret_key: None,
             cf_tunnel_enabled: Some(true),
             cf_tunnel_account_id: Some("acct_demo".into()),
+            cf_tunnel_tunnel_id: Some("tun_direct_move_1".into()),
             cf_tunnel_zone_domain: None,
             cf_tunnel_name: Some("tun_demo".into()),
             cf_tunnel_token: Some("tok_test_placeholder".into()),
@@ -1110,12 +1111,26 @@ mod tests {
         let unchanged = load_tunnel_routes(&store_dir.join("tunnel-routes.json")).unwrap();
         assert_eq!(unchanged[0].local_target_url, "http://127.0.0.1:18080");
 
-        // 2) When a real loopback CF mock endpoint returns 200 OK, sync_tunnel_route_remote returns active_cf_tunnel_synced and updates route.status.
+        // 2) When a real loopback CF mock endpoint returns 200 OK on Cloudflare v4 /configurations, sync_tunnel_route_remote returns active_cf_tunnel_synced and updates route.status.
         let cf_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let cf_addr = cf_listener.local_addr().unwrap();
         let cf_app = axum::Router::new().route(
-            "/client/v4/accounts/{account_id}/cfd_tunnel/routes",
-            axum::routing::put(|| async { (axum::http::StatusCode::OK, axum::Json(serde_json::json!({ "success": true }))) }),
+            "/client/v4/accounts/{account_id}/cfd_tunnel/{tunnel_id}/configurations",
+            axum::routing::put(
+                |axum::extract::Path((acct, tid)): axum::extract::Path<(String, String)>,
+                 axum::Json(body): axum::Json<serde_json::Value>| async move {
+                    let has_ingress = body
+                        .get("config")
+                        .and_then(|c| c.get("ingress"))
+                        .and_then(|i| i.as_array())
+                        .is_some_and(|arr| !arr.is_empty());
+                    if acct == "acct_demo" && tid == "tun_direct_move_1" && has_ingress {
+                        (axum::http::StatusCode::OK, axum::Json(serde_json::json!({ "success": true })))
+                    } else {
+                        (axum::http::StatusCode::BAD_REQUEST, axum::Json(serde_json::json!({ "success": false })))
+                    }
+                },
+            ),
         );
         let cf_srv = tokio::spawn(async move {
             let _ = axum::serve(cf_listener, cf_app).await;
