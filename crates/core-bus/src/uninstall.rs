@@ -236,6 +236,11 @@ fn is_safe_wpmmcc_owned_profile_dir(data_dir: &Path, home_dir: &Path, project_di
 }
 
 impl CommandBus {
+    /// Release local SQLite handles (`index.sqlite`, `control.sqlite`) before deleting `profile.data_dir`.
+    pub fn close_index_handles_for_uninstall(&self) {
+        self.index.close_file_handles_for_uninstall();
+    }
+
     fn collect_uninstall_plan(
         &self,
         include_profile_data: bool,
@@ -682,12 +687,34 @@ impl CommandBus {
                             format!("请核对路径 {} 并手工清理。", p.display()),
                         ))
                     } else {
-                        fs::remove_dir_all(p).map_err(|e| {
-                            (
+                        self.close_index_handles_for_uninstall();
+                        let mut last_err: Option<std::io::Error> = None;
+                        for attempt in 0..20 {
+                            match fs::remove_dir_all(p) {
+                                Ok(()) => {
+                                    last_err = None;
+                                    break;
+                                }
+                                Err(_) if !p.exists() => {
+                                    last_err = None;
+                                    break;
+                                }
+                                Err(e) => {
+                                    last_err = Some(e);
+                                    if attempt < 19 {
+                                        tokio::time::sleep(std::time::Duration::from_millis(50))
+                                            .await;
+                                    }
+                                }
+                            }
+                        }
+                        match last_err {
+                            None => Ok(()),
+                            Some(e) => Err((
                                 format!("删除 Profile 目录失败: {e}"),
                                 format!("请确认无残留进程占用后重试删除 {}", p.display()),
-                            )
-                        })
+                            )),
+                        }
                     }
                 }
                 _ => Ok(()),

@@ -477,6 +477,7 @@ impl OwnerHandle {
         }
         self.bus.shutdown_managed_services().await;
         self.bus.lock_vault_session();
+        self.bus.close_index_handles_for_uninstall();
         cleanup_daemon_file_matching(
             &self.daemon_file,
             self.info.pid,
@@ -507,6 +508,7 @@ impl OwnerHandle {
         }
         self.bus.shutdown_managed_services().await;
         self.bus.lock_vault_session();
+        self.bus.close_index_handles_for_uninstall();
         cleanup_daemon_file_matching(
             &self.daemon_file,
             self.info.pid,

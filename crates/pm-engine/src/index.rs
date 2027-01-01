@@ -434,6 +434,22 @@ struct FtsItem {
 }
 
 impl LocalIndex {
+    /// Release on-disk `index.sqlite` and `control.sqlite` file handles by swapping both
+    /// connections to in-memory SQLite databases before removing `profile.data_dir` during
+    /// uninstall/shutdown (essential on Windows where open handles block `remove_dir_all`).
+    pub fn close_file_handles_for_uninstall(&self) {
+        if let Ok(mut g) = self.index_conn.lock()
+            && let Ok(mem) = Connection::open_in_memory()
+        {
+            *g = mem;
+        }
+        if let Ok(mut g) = self.control_conn.lock()
+            && let Ok(mem) = Connection::open_in_memory()
+        {
+            *g = mem;
+        }
+    }
+
     /// Open (or initialize) split `index.sqlite` and sibling `control.sqlite` in the same directory.
     pub fn open(index_path: &Path) -> Result<Self, PmError> {
         let control_path = index_path.with_file_name("control.sqlite");
