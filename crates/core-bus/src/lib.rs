@@ -482,11 +482,13 @@ impl CommandBus {
             base_url.trim_end_matches('/'),
             endpoint_suffix.trim_start_matches('/')
         );
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|e| internal_err(&format!("初始化 Bastion HTTP 客户端失败: {e}")))?;
+        let client = trace_ctx::apply_trace_header(
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(30))
+                .redirect(reqwest::redirect::Policy::none()),
+        )
+        .build()
+        .map_err(|e| internal_err(&format!("初始化 Bastion HTTP 客户端失败: {e}")))?;
         let resp = client
             .post(&url)
             .bearer_auth(token)
@@ -4680,11 +4682,12 @@ impl CommandBus {
                     );
                 }
                 let reg_dir = self.profile.official_registry_dir();
-                return match wpmmcc_runtime_mgr::signed_registry::sync_official_registry_bundle(
+                return match wpmmcc_runtime_mgr::signed_registry::sync_official_registry_bundle_with_trace(
                     &reg_dir,
                     &validated_base,
                     &pinned_pubkey,
                     *force,
+                    trace_ctx::current_trace_id().as_deref(),
                 )
                 .await
                 {
@@ -13029,8 +13032,9 @@ impl CommandBus {
                                     || lower_ep.starts_with("https://localhost")
                                     || lower_ep.starts_with("http://[::1]")
                                     || lower_ep.starts_with("https://[::1]");
-                                let mut client_builder =
-                                    reqwest::Client::builder().timeout(Duration::from_secs(25));
+                                let mut client_builder = trace_ctx::apply_trace_header(
+                                    reqwest::Client::builder().timeout(Duration::from_secs(25)),
+                                );
                                 if is_loopback {
                                     client_builder = client_builder.no_proxy();
                                 }
@@ -14581,11 +14585,12 @@ impl CommandBus {
             return offline_free_session(self.identity.node_id.clone(), None, None, false);
         };
 
-        let Ok(client) = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(3))
-            .no_proxy()
-            .build()
-        else {
+        let Ok(client) = trace_ctx::apply_trace_header(
+            reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(3))
+                .no_proxy(),
+        )
+        .build() else {
             let mut info = offline_free_session(
                 self.identity.node_id.clone(),
                 Some(session_meta.api_base_url),

@@ -2756,9 +2756,11 @@ impl CommandBus {
             || lower_snap.starts_with("http://[::1]")
             || lower_snap.starts_with("https://[::1]");
 
-        let mut client_builder = reqwest::Client::builder()
-            .connect_timeout(timeout.min(Duration::from_secs(5)))
-            .timeout(timeout);
+        let mut client_builder = crate::trace_ctx::apply_trace_header(
+            reqwest::Client::builder()
+                .connect_timeout(timeout.min(Duration::from_secs(5)))
+                .timeout(timeout),
+        );
         if is_loopback {
             client_builder = client_builder.no_proxy();
         }

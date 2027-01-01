@@ -7640,6 +7640,7 @@ dependencies = [
  "tokio",
  "toml 0.8.2",
  "tracing",
+ "tracing-subscriber",
  "uuid",
  "walkdir",
  "wpmmcc-agent-adapters",

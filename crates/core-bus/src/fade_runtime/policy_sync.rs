@@ -322,7 +322,11 @@ impl CommandBus {
             let _guard = self.acquire_resource_lock("fade:registry").await.lock_owned().await;
             let mut current = self.load_fade_registry()?;
             if let Err(err) = self.sync_org_workspace(&mut current, &ws.workspace_id, None).await {
-                tracing::warn!(code = ?err.code, "FADE workspace policy refresh deferred");
+                tracing::warn!(
+                    trace_id = ?crate::trace_ctx::current_trace_id(),
+                    code = ?err.code,
+                    "FADE workspace policy refresh deferred"
+                );
             }
         }
         Ok(())

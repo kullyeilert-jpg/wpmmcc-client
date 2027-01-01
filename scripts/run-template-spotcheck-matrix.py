@@ -20,11 +20,14 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+from datetime import datetime, timezone
 import gzip
+import hashlib
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import ipaddress
 import json
+import locale
 import math
 import os
 from pathlib import Path
@@ -39,6 +42,7 @@ import socketserver
 import ssl
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -78,6 +82,96 @@ _BEARER_RE = re.compile(r"(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}", re.IGNORECASE)
 _PEM_BLOCK_RE = re.compile(
     r"-----BEGIN [^-]+-----[\s\S]*?-----END [^-]+-----", re.MULTILINE
 )
+_TRACE_ID_RE = re.compile(r"\btr_[0-9a-f]{32}\b")
+_POSIX_HOME_RE = re.compile(r"(^|[\s\"'`(=,:;\[{]|file://)/(?:Users|home)/[^/\s\"'`<>|;,)\]}]+")
+_WIN_HOME_RE = re.compile(r"(?i)[A-Z]:(?:\\\\|\\|/)Users(?:\\\\|\\|/)[^\\/\s\"'`<>|;,)\]}]+")
+_PROVIDER_SECRET_RE = re.compile(
+    r"\b(?:(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{10,}|whsec_[A-Za-z0-9]{10,}|gh[pous]_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|(?:adm|wpm|wpt|orgm|inst|ninst)_[A-Za-z0-9_-]{12,})\b"
+)
+_AUTH_HDR_RE = re.compile(
+    r"(?im)(^|[\s,{])(X-Wpmmcc-Ui-Secret|X-Wpmmcc-Ui-Token|X-Admin-Secret|1Panel-Token|X-API-Key|X-Api-Secret|(?:Set-)?Cookie)[ \t]*:[ \t]*([^\r\n\"'}\]\\]+)"
+)
+_GCP_INFRA_RE = re.compile(
+    r"(?i)\bmetadata\.google\.internal\b|\.internal\b|\.googleapis\.com\b|\b169\.254\.169\.254\b"
+)
+_NON_SYNTHETIC_EMAIL_RE = re.compile(
+    r"\b[A-Za-z0-9._%+-]+@(?!example\.(?:com|org|net|test)\b)(?![A-Za-z0-9.-]*\.(?:invalid|test|local)\b)[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"
+)
+_JSON_SECRET_FIELD_RE = re.compile(
+    r'(?i)"([A-Za-z0-9_-]*(?:password|passwd|secret|access_token|refresh_token|id_token|private_key|api_key|apikey|webhook_secret|authorization|cookie)[A-Za-z0-9_-]*)"\s*:\s*"(?!\[REDACTED\]|\*\*\*REDACTED\*\*\*|\[REDACTED_PEM\]|\*\*\*REDACTED_PRIVATE_KEY\*\*\*|")[^"]+"'
+)
+_UUID_SEG_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+_ID_PREFIX_SEG_RE = re.compile(
+    r"^(?:tpl|otpl|mem|oinst|flic|capp|rev|ord|xfer|fb|pfb|cfb|ndiag|node|ccmd|usr|proj|fdep|fapp|fdev|wft|wf|wfrun|conn|dept|asgn|op)_[A-Za-z0-9_-]+$"
+)
+_SEMVER_SEG_RE = re.compile(r"^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$")
+
+
+def normalize_trace_id(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    s = raw.strip()
+    if len(s) == 35 and s.startswith("tr_") and all(c in "0123456789abcdefABCDEF" for c in s[3:]):
+        return s.lower()
+    return None
+
+
+def normalize_path_template(raw_path: str) -> str:
+    """Normalize HTTP path by stripping query values and collapsing dynamic IDs to `{id}`/`{ver}`."""
+    path_only = (raw_path or "/").split("?", 1)[0].split("#", 1)[0]
+    if not path_only.startswith("/"):
+        path_only = "/" + path_only
+    parts = path_only.split("/")
+    out: list[str] = []
+    for idx, seg in enumerate(parts):
+        if not seg:
+            out.append(seg)
+            continue
+        prev = parts[idx - 1] if idx > 0 else ""
+        if prev == "versions" or _SEMVER_SEG_RE.match(seg):
+            out.append("{ver}")
+        elif _UUID_SEG_RE.match(seg) or _ID_PREFIX_SEG_RE.match(seg) or (len(seg) >= 24 and re.fullmatch(r"[0-9a-fA-F]+", seg)):
+            out.append("{id}")
+        elif prev in ("wpmmcc-official", "artifacts", "objects", "downloads") and len(seg) > 12:
+            out.append("{object}")
+        else:
+            out.append(seg)
+    return "/".join(out) or "/"
+
+
+def check_public_zero_leak(text: str, forbidden_literals: list[str] | None = None) -> list[str]:
+    """Fail-closed Pre-Upload Zero-Leak Gate for public `wpmmcc-client` Actions Artifacts."""
+    violations: list[str] = []
+    if _NON_LOOPBACK_IPV4_RE.search(text):
+        violations.append("non_loopback_ipv4")
+    if _GCP_INFRA_RE.search(text):
+        violations.append("gcp_infra_literal")
+    if "-----BEGIN " in text:
+        violations.append("pem_block")
+    if re.search(r"(?i)Bearer\s+(?!\[REDACTED\]|\*\*\*REDACTED\*\*\*)[A-Za-z0-9._~+/=-]{8,}", text):
+        violations.append("bearer_token")
+    if _PROVIDER_SECRET_RE.search(text):
+        violations.append("provider_or_product_secret_token")
+    if re.search(
+        r"(?im)(X-Wpmmcc-Ui-Secret|X-Wpmmcc-Ui-Token|X-Admin-Secret)\s*:\s*(?!\[REDACTED\]|\*\*\*REDACTED\*\*\*)\S+",
+        text,
+    ):
+        violations.append("raw_auth_header")
+    if "WPMMCC_ADMIN_SECRET=" in text and "WPMMCC_ADMIN_SECRET=[REDACTED]" not in text:
+        violations.append("admin_secret_env")
+    if _POSIX_HOME_RE.search(text) or _WIN_HOME_RE.search(text):
+        violations.append("raw_runner_home_path")
+    if _NON_SYNTHETIC_EMAIL_RE.search(text):
+        violations.append("non_synthetic_email")
+    if _JSON_SECRET_FIELD_RE.search(text):
+        violations.append("raw_json_secret_field")
+    for literal in forbidden_literals or []:
+        if literal and len(literal) >= 6 and literal in text:
+            violations.append("registered_forbidden_literal")
+            break
+    return sorted(set(violations))
 
 
 class SecretRedactor:
@@ -134,8 +228,16 @@ class SecretRedactor:
                 out = out.replace(needle, repl)
         out = _PEM_BLOCK_RE.sub("[REDACTED_PEM]", out)
         out = _BEARER_RE.sub(r"\1[REDACTED]", out)
+        out = _AUTH_HDR_RE.sub(r"\1\2: [REDACTED]", out)
+        out = _PROVIDER_SECRET_RE.sub("[REDACTED]", out)
+        out = _POSIX_HOME_RE.sub(r"\1~", out)
+        out = _WIN_HOME_RE.sub("~", out)
         out = _NON_LOOPBACK_IPV4_RE.sub("[REDACTED_IP]", out)
         return out
+
+    def registered_needles(self) -> list[str]:
+        with self._lock:
+            return [needle for needle, _ in self._replacements]
 
     def scrub_obj(self, value: Any) -> Any:
         if isinstance(value, str):
@@ -261,6 +363,52 @@ class TlsLoopbackProxy:
         # matches `WPMMCC_S3_PUBLIC_BASE_URL` verbatim.
         self._presigned_hosts: dict[str, tuple[str, str, int, str]] = {}
         self._presigned_lock = threading.Lock()
+        self.http_manifest: list[dict[str, Any]] = []
+        self._manifest_lock = threading.Lock()
+        self._manifest_seq = 0
+        self._step_id = "startup"
+
+    def set_step(self, step_id: str) -> None:
+        with self._manifest_lock:
+            self._step_id = step_id
+
+    def snapshot_manifest(self) -> list[dict[str, Any]]:
+        with self._manifest_lock:
+            return list(self.http_manifest)
+
+    def _record_manifest_entry(
+        self,
+        method: str,
+        raw_path: str,
+        status: int,
+        latency_ms: float,
+        retries: int,
+        trace_sent: str | None,
+        trace_read: str | None,
+    ) -> None:
+        with self._manifest_lock:
+            self._manifest_seq += 1
+            seq = self._manifest_seq
+            step_id = self._step_id
+            if len(self.http_manifest) < 2000:
+                self.http_manifest.append(
+                    {
+                        "seq": seq,
+                        "step_id": step_id,
+                        "upstream": self.alias,
+                        "method": method,
+                        "path_template": normalize_path_template(raw_path),
+                        "status": int(status),
+                        "latency_ms": round(latency_ms, 2),
+                        "retries": int(retries),
+                        "client_sent_trace": trace_sent is not None,
+                        "trace_sent": trace_sent,
+                        "trace_read": trace_read,
+                        "trace_reissued": bool(
+                            trace_sent and trace_read and trace_sent != trace_read
+                        ),
+                    }
+                )
 
     def _register_presigned_url(self, raw_url: str) -> str | None:
         parsed = urllib.parse.urlsplit(raw_url.strip())
@@ -298,8 +446,10 @@ class TlsLoopbackProxy:
                 return
 
             def _forward(self) -> None:
+                req_t0 = time.monotonic()
                 length = int(self.headers.get("Content-Length", "0") or "0")
                 req_body = self.rfile.read(length) if length > 0 else None
+                trace_sent = normalize_trace_id(self.headers.get("X-Wpmmcc-Trace"))
 
                 req_path_only = self.path.split("?", 1)[0]
                 with proxy._presigned_lock:
@@ -334,8 +484,10 @@ class TlsLoopbackProxy:
                 resp_reason = "Bad Gateway"
                 resp_headers: list[tuple[str, str]] = []
                 resp_body = b""
+                retries_used = 0
 
                 for attempt in range(3):
+                    retries_used = attempt
                     conn: http.client.HTTPConnection | None = None
                     try:
                         if up_scheme == "https":
@@ -382,6 +534,15 @@ class TlsLoopbackProxy:
                                 pass
 
                 if last_exc is not None:
+                    proxy._record_manifest_entry(
+                        self.command,
+                        req_path_only,
+                        502,
+                        (time.monotonic() - req_t0) * 1000.0,
+                        retries_used,
+                        trace_sent,
+                        None,
+                    )
                     err_payload = json.dumps(
                         {
                             "ok": False,
@@ -398,6 +559,21 @@ class TlsLoopbackProxy:
                     except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
                         pass
                     return
+
+                trace_read: str | None = None
+                for hk, hv in resp_headers:
+                    if hk.lower() == "x-wpmmcc-trace":
+                        trace_read = normalize_trace_id(hv)
+                        break
+                proxy._record_manifest_entry(
+                    self.command,
+                    req_path_only,
+                    resp_status,
+                    (time.monotonic() - req_t0) * 1000.0,
+                    retries_used,
+                    trace_sent,
+                    trace_read,
+                )
 
                 # Transparently decompress gzip upstream responses (e.g. 526 KB vs 4.27 MB catalog snapshot).
                 was_gzipped = False
@@ -834,6 +1010,52 @@ class SpotCheckHarness:
         self.env: dict[str, str] = {}
         self.checks: list[dict[str, Any]] = []
         self.started_at = time.time()
+        self.run_started_utc = datetime.now(timezone.utc).isoformat()
+        self.observed_trace_ids: set[str] = set()
+        self.client_diagnostics_summary: dict[str, Any] | None = None
+        self.disk_free_mb_before: int | None = self._disk_free_mb()
+        self.disk_free_mb_after: int | None = None
+        self.zero_orphans_verified: bool = False
+        self.redactor.register_secret(str(self.orig_home), "~")
+        self.redactor.register_secret(str(self.isolated_home), "~")
+
+    def _disk_free_mb(self) -> int | None:
+        try:
+            usage = shutil.disk_usage(self.tmp_root)
+            return int(usage.free // (1024 * 1024))
+        except OSError:
+            return None
+
+    def _probe_fs_case_sensitive(self) -> bool | None:
+        probe_dir = self.tmp_root / "_fs_case_probe"
+        try:
+            probe_dir.mkdir(parents=True, exist_ok=True)
+            a_upper = probe_dir / "Aa"
+            a_lower = probe_dir / "aa"
+            a_upper.write_text("1", encoding="utf-8")
+            sensitive = not a_lower.exists()
+            shutil.rmtree(probe_dir, ignore_errors=True)
+            return sensitive
+        except OSError:
+            return None
+
+    def _set_proxy_step(self, step_id: str) -> None:
+        if self.portal_proxy is not None:
+            self.portal_proxy.set_step(step_id)
+        if self.channel_proxy is not None:
+            self.channel_proxy.set_step(step_id)
+
+    def _note_trace_from_envelope(self, parsed: dict[str, Any]) -> None:
+        meta = parsed.get("meta")
+        if isinstance(meta, dict):
+            tid = normalize_trace_id(meta.get("trace_id"))
+            if tid:
+                self.observed_trace_ids.add(tid)
+        err = parsed.get("error")
+        if isinstance(err, dict):
+            tid = normalize_trace_id(err.get("trace_id"))
+            if tid:
+                self.observed_trace_ids.add(tid)
 
     def log(self, level: str, msg: str) -> None:
         safe = self.redactor.scrub_str(msg)
@@ -846,6 +1068,7 @@ class SpotCheckHarness:
             "detail": self.redactor.scrub_obj(detail or {}),
         }
         self.checks.append(entry)
+        self._set_proxy_step(f"after:{check_id}")
         summary = json.dumps(entry["detail"], ensure_ascii=False)
         if len(summary) > 220:
             summary = summary[:217] + "..."
@@ -1101,6 +1324,7 @@ class SpotCheckHarness:
                 f"UI-Bridge dispatch({command}) HTTP {st}: {self.redactor.scrub_str(raw.decode('utf-8', errors='replace')[:400])}"
             )
         parsed = json.loads(raw.decode("utf-8"))
+        self._note_trace_from_envelope(parsed)
         if expect_ok and parsed.get("ok") is not True:
             err = self.redactor.scrub_obj(parsed.get("error") or parsed)
             raise AssertionError(f"UI-Bridge dispatch({command}) failed: {err}")
@@ -1133,6 +1357,7 @@ class SpotCheckHarness:
                 f"{self.redactor.scrub_str((proc.stdout + proc.stderr)[-500:])}"
             )
         parsed = parse_last_json_line(proc.stdout)
+        self._note_trace_from_envelope(parsed)
         if expect_ok and parsed.get("ok") is not True:
             raise AssertionError(
                 f"CLI {cli_args} returned ok=false: {self.redactor.scrub_obj(parsed.get('error'))}"
@@ -1184,6 +1409,7 @@ class SpotCheckHarness:
                 f"Orphan owner daemon still listening on {self.daemon_addr}!"
             )
 
+        self.zero_orphans_verified = True
         self.record(
             "harness.zero_orphans",
             "pass",
@@ -2948,6 +3174,269 @@ class SpotCheckHarness:
             {"app_starter": app_starter, "workflows": r3_wfs},
         )
 
+    def collect_client_diagnostics_summary(self) -> dict[str, Any]:
+        """Execute REQ-27 `wpmmcc-dev diagnostics export` inside runner, verify, and delete raw tar.gz."""
+        diag_path = self.tmp_root / f"diag-{secrets.token_hex(4)}.tar.gz"
+        summary: dict[str, Any] = {
+            "cli_exit": None,
+            "ok": False,
+            "preview_entries_count": 0,
+            "archive_bytes": 0,
+            "entries": [],
+            "redacted_entries": 0,
+            "degraded": None,
+            "degraded_reasons_count": 0,
+            "canary_hits": [],
+            "owner_log_present": False,
+            "owner_log_lines_count": 0,
+            "desktop_shell_log_present": False,
+            "trace_ids_found_in_profile_logs": 0,
+            "matched_run_trace_ids_in_profile_logs": 0,
+            "raw_archive_deleted": False,
+        }
+        try:
+            prev_cmd = [
+                str(self.cli_bin),
+                "--json",
+                "--profile",
+                self.profile,
+                "diagnostics",
+                "export",
+                "--preview",
+            ]
+            prev_proc = subprocess.run(
+                prev_cmd,
+                env=self.env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=30,
+            )
+            if prev_proc.returncode == 0:
+                try:
+                    prev_json = parse_last_json_line(prev_proc.stdout)
+                    self._note_trace_from_envelope(prev_json)
+                    prev_data = prev_json.get("data") or {}
+                    summary["preview_entries_count"] = len(prev_data.get("entries") or [])
+                except Exception:
+                    pass
+
+            exp_cmd = [
+                str(self.cli_bin),
+                "--json",
+                "--profile",
+                self.profile,
+                "diagnostics",
+                "export",
+                "--output",
+                str(diag_path),
+            ]
+            exp_proc = subprocess.run(
+                exp_cmd,
+                env=self.env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=45,
+            )
+            summary["cli_exit"] = int(exp_proc.returncode)
+            if exp_proc.returncode == 0:
+                exp_json = parse_last_json_line(exp_proc.stdout)
+                self._note_trace_from_envelope(exp_json)
+                summary["ok"] = exp_json.get("ok") is True
+                exp_data = exp_json.get("data") or {}
+                summary["archive_bytes"] = int(exp_data.get("archive_bytes") or 0)
+                summary["redacted_entries"] = int(exp_data.get("redacted_entries") or 0)
+                summary["degraded"] = bool(exp_data.get("degraded"))
+                summary["degraded_reasons_count"] = len(exp_data.get("degraded_reasons") or [])
+
+            if diag_path.is_file():
+                profile_log_text = ""
+                canary_hits: list[str] = []
+                entries_meta: list[dict[str, Any]] = []
+                with tarfile.open(diag_path, "r:gz") as tf:
+                    for member in tf.getmembers():
+                        if not member.isfile():
+                            continue
+                        entries_meta.append(
+                            {"name": member.name, "size_bytes": int(member.size)}
+                        )
+                        fobj = tf.extractfile(member)
+                        if fobj is None:
+                            continue
+                        raw_bytes = fobj.read()
+                        txt = raw_bytes.decode("utf-8", errors="replace")
+                        if member.name == "profile-logs.txt":
+                            profile_log_text = txt
+                        # Scan exported diagnostics text for leaked UI token, vault pass, or raw secrets.
+                        for hit in check_public_zero_leak(
+                            txt,
+                            [
+                                self.ui_token,
+                                self.vault_pass,
+                                *(
+                                    [self.portal_origin]
+                                    if self.portal_origin and "127.0.0.1" not in self.portal_origin
+                                    else []
+                                ),
+                                *(
+                                    [self.channel_origin]
+                                    if self.channel_origin and "127.0.0.1" not in self.channel_origin
+                                    else []
+                                ),
+                            ],
+                        ):
+                            # Runner paths normalized inside diagnostics export to `~`, ignore raw_runner_home_path
+                            # if hardware/profile metadata happens to hold an OS path outside logs; record secret hits.
+                            if hit != "raw_runner_home_path":
+                                canary_hits.append(f"{member.name}:{hit}")
+                summary["entries"] = entries_meta
+                summary["canary_hits"] = sorted(set(canary_hits))
+                summary["owner_log_present"] = "owner.log" in profile_log_text or bool(
+                    any((d / "logs" / "owner.log").is_file() for d in self.profile_data_dirs)
+                )
+                summary["desktop_shell_log_present"] = "desktop-shell.log" in profile_log_text or bool(
+                    any((d / "logs" / "desktop-shell.log").is_file() for d in self.profile_data_dirs)
+                )
+                for d in self.profile_data_dirs:
+                    ol = d / "logs" / "owner.log"
+                    if ol.is_file():
+                        try:
+                            summary["owner_log_lines_count"] = len(
+                                ol.read_text(encoding="utf-8", errors="replace").splitlines()
+                            )
+                        except OSError:
+                            pass
+                found_traces = set(_TRACE_ID_RE.findall(profile_log_text))
+                summary["trace_ids_found_in_profile_logs"] = len(found_traces)
+                summary["matched_run_trace_ids_in_profile_logs"] = len(
+                    found_traces & self.observed_trace_ids
+                )
+        except Exception as exc:
+            summary["error"] = self.redactor.scrub_str(f"{type(exc).__name__}: {exc}")
+        finally:
+            try:
+                if diag_path.exists():
+                    diag_path.unlink()
+                summary["raw_archive_deleted"] = not diag_path.exists()
+            except OSError:
+                summary["raw_archive_deleted"] = False
+        return summary
+
+    def _sha256_file(self, path: Path) -> str | None:
+        try:
+            h = hashlib.sha256()
+            with path.open("rb") as fh:
+                for chunk in iter(lambda: fh.read(1 << 20), b""):
+                    h.update(chunk)
+            return h.hexdigest()
+        except OSError:
+            return None
+
+    def write_observe_sidecar(self, overall_ok: bool, error_msg: str | None = None) -> None:
+        """Write Tier 1 scrubbed observation sidecar behind fail-closed Pre-Upload Zero-Leak Gate."""
+        if not self.args.observe_path:
+            return
+        self.disk_free_mb_after = self._disk_free_mb()
+        manifest: list[dict[str, Any]] = []
+        if self.portal_proxy is not None:
+            manifest.extend(self.portal_proxy.snapshot_manifest())
+        if self.channel_proxy is not None:
+            manifest.extend(self.channel_proxy.snapshot_manifest())
+
+        for item in manifest:
+            if item.get("trace_sent"):
+                self.observed_trace_ids.add(item["trace_sent"])
+            if item.get("trace_read"):
+                self.observed_trace_ids.add(item["trace_read"])
+
+        total_reqs = len(manifest)
+        sent_cnt = sum(1 for m in manifest if m.get("client_sent_trace"))
+        read_cnt = sum(1 for m in manifest if m.get("trace_read"))
+        reissued_cnt = sum(1 for m in manifest if m.get("trace_reissued"))
+        status_counts: dict[str, int] = {}
+        for m in manifest:
+            st_key = str(m.get("status"))
+            status_counts[st_key] = status_counts.get(st_key, 0) + 1
+
+        pubkey_sha = (
+            hashlib.sha256(self.portal_pubkey.encode("utf-8")).hexdigest()
+            if self.portal_pubkey
+            else None
+        )
+        observe = {
+            "schema": "wpmmcc.spotcheck_observe.v1",
+            "ok": overall_ok,
+            "error": error_msg,
+            "condition": {
+                "round": self.round_name,
+                "platform": self.platform_label,
+                "require_live": self.require_live,
+                "portal_mode": "[LIVE_PORTAL]" if self.portal_origin else "offline",
+                "channel_mode": "[LIVE_CHANNEL]"
+                if (self.channel_origin and self.channel_member)
+                else "disabled",
+                "workflow_run_id": os.environ.get("GITHUB_RUN_ID"),
+                "git_sha": os.environ.get("GITHUB_SHA"),
+                "binary_sha256s": {
+                    "desktop": self._sha256_file(self.desktop_bin),
+                    "cli": self._sha256_file(self.cli_bin),
+                    "mcp": self._sha256_file(self.mcp_bin),
+                    "workflow_runner": self._sha256_file(self.runner_bin),
+                },
+                "official_pubkey_sha256": pubkey_sha,
+                "env_var_names_only": sorted(
+                    k for k in self.env.keys() if k.startswith("WPMMCC_")
+                ),
+            },
+            "environment": {
+                "os": sys.platform,
+                "arch": platform.machine(),
+                "os_release": platform.release(),
+                "python_version": platform.python_version(),
+                "locale": locale.getpreferredencoding(False),
+                "timezone": time.tzname[0] if time.tzname else "UTC",
+                "fs_case_sensitive": self._probe_fs_case_sensitive(),
+                "path_sep": os.sep,
+                "disk_free_mb_before": self.disk_free_mb_before,
+                "disk_free_mb_after": self.disk_free_mb_after,
+                "zero_orphans_verified": self.zero_orphans_verified,
+            },
+            "proxy_http_stats": {
+                "total_requests": total_reqs,
+                "portal_requests": sum(1 for m in manifest if m.get("upstream") == "[LIVE_PORTAL]"),
+                "channel_requests": sum(1 for m in manifest if m.get("upstream") == "[LIVE_CHANNEL]"),
+                "client_sent_trace_count": sent_cnt,
+                "client_sent_trace_ratio": round(sent_cnt / total_reqs, 4) if total_reqs else 1.0,
+                "trace_read_count": read_cnt,
+                "trace_reissued_count": reissued_cnt,
+                "status_counts": status_counts,
+            },
+            "proxy_http_manifest": manifest,
+            "client_diagnostics_summary": self.client_diagnostics_summary,
+            "trace_index": {
+                "run_started_utc": self.run_started_utc,
+                "run_finished_utc": datetime.now(timezone.utc).isoformat(),
+                "total_unique_trace_ids": len(self.observed_trace_ids),
+                "unique_trace_ids": sorted(self.observed_trace_ids),
+            },
+        }
+        scrubbed = self.redactor.scrub_obj(observe)
+        serialized = json.dumps(scrubbed, ensure_ascii=False, indent=2) + "\n"
+        leaks = check_public_zero_leak(serialized, self.redactor.registered_needles())
+        if leaks:
+            raise RuntimeError(
+                f"PRE_UPLOAD_ZERO_LEAK_GATE_FAILED: refused to write observe sidecar ({', '.join(leaks)})"
+            )
+        out_path = Path(self.args.observe_path)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(serialized, encoding="utf-8")
+        self.log("INFO", f"Wrote scrubbed Tier 1 observe sidecar to {out_path} ({len(serialized)}B, 0 leaks)")
+
     def write_report(self, overall_ok: bool, error_msg: str | None = None) -> None:
         if not self.args.report_path:
             return
@@ -2984,6 +3473,9 @@ class SpotCheckHarness:
                 self.run_round3()
             else:
                 raise ValueError(f"Unsupported round: {self.round_name}")
+            if self.args.observe_path:
+                self._set_proxy_step("client_diagnostics_export")
+                self.client_diagnostics_summary = self.collect_client_diagnostics_summary()
             self.shutdown_and_verify_zero_orphans()
             if self.require_live:
                 skipped = [
@@ -3011,6 +3503,7 @@ class SpotCheckHarness:
         finally:
             try:
                 self.write_report(overall_ok, err_msg)
+                self.write_observe_sidecar(overall_ok, err_msg)
             finally:
                 self.cleanup()
 
@@ -3078,6 +3571,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Output path for structured redacted JSON report.",
     )
+    parser.add_argument(
+        "--observe-path",
+        dest="observe_path",
+        default=None,
+        help="Optional Tier 1 scrubbed observation sidecar JSON path (fail-closed zero-leak gated).",
+    )
+    parser.add_argument(
+        "--self-test-observe",
+        dest="self_test_observe",
+        action="store_true",
+        default=False,
+        help="Run deterministic offline self-test of Tier 1 proxy manifest & pre-upload zero-leak gate.",
+    )
     live_group = parser.add_mutually_exclusive_group()
     live_group.add_argument(
         "--require-live",
@@ -3101,9 +3607,99 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def run_observe_self_test() -> int:
+    """Deterministic self-test for Tier 1 TlsLoopbackProxy manifest & Pre-Upload Zero-Leak Gate."""
+    # 1. Verify TlsLoopbackProxy captures trace_sent, trace_read, trace_reissued, normalized path, 0 bodies.
+    upstream_hits: list[dict[str, Any]] = []
+
+    class _EchoHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def do_GET(self) -> None:
+            incoming = self.headers.get("X-Wpmmcc-Trace")
+            upstream_hits.append({"path": self.path, "trace": incoming})
+            resp_tid = (
+                "tr_ffffffffffffffffffffffffffffffff"
+                if "reissue" in self.path
+                else (incoming or "tr_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+            )
+            payload = b'{"secret_body_never_logged":"should_not_appear"}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("X-Wpmmcc-Trace", resp_tid)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    srv = _FastLoopbackHTTPServer(("127.0.0.1", 0), _EchoHandler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    proxy = TlsLoopbackProxy(f"http://127.0.0.1:{port}", alias="[LIVE_PORTAL]")
+    try:
+        local = proxy.start()
+        proxy.set_step("self_test_step")
+        tid = "tr_0123456789abcdef0123456789abcdef"
+        st1, _, _ = http_request_loopback(
+            f"{local}/v1/templates/tpl_1a011413ae4c/versions/3.0.0/download?token=secret_q",
+            headers={"X-Wpmmcc-Trace": tid},
+        )
+        assert st1 == 200
+        st2, _, _ = http_request_loopback(f"{local}/v1/templates?reissue=1", headers={"X-Wpmmcc-Trace": tid})
+        assert st2 == 200
+        st3, _, _ = http_request_loopback(f"{local}/v1/channels")
+        assert st3 == 200
+        manifest = proxy.snapshot_manifest()
+        assert len(manifest) == 3, manifest
+        assert manifest[0]["path_template"] == "/v1/templates/{id}/versions/{ver}/download", manifest[0]
+        assert manifest[0]["client_sent_trace"] is True and manifest[0]["trace_sent"] == tid
+        assert manifest[0]["trace_read"] == tid and manifest[0]["trace_reissued"] is False
+        assert manifest[1]["trace_reissued"] is True, manifest[1]
+        assert manifest[2]["client_sent_trace"] is False and manifest[2]["trace_read"] is not None
+        manifest_text = json.dumps(manifest)
+        assert "secret_q" not in manifest_text and "should_not_appear" not in manifest_text
+    finally:
+        proxy.stop()
+        srv.shutdown()
+        srv.server_close()
+
+    # 2. Verify SecretRedactor preserves tr_<32hex> while scrubbing home/secrets/IPs.
+    red = SecretRedactor()
+    red.register_origin("https://203.0.113.42:8443", "[LIVE_PORTAL]")
+    clean_sample = red.scrub_str(
+        f"trace={tid} home=/home/runner/work ip=203.0.113.42 Bearer tok_1234567890 sk_live_canary12345678 X-Wpmmcc-Ui-Secret: s_999"
+    )
+    assert tid in clean_sample, clean_sample
+    assert check_public_zero_leak(clean_sample, red.registered_needles()) == [], clean_sample
+
+    # 3. Verify Pre-Upload Zero-Leak Gate catches EVERY leak class fail-closed!
+    leak_cases = {
+        "non_loopback_ipv4": '{"ip": "203.0.113.42"}',
+        "gcp_infra_literal": '{"vm": "box.c.demo.internal"}',
+        "pem_block": '{"k": "-----BEGIN PRIVATE KEY-----\\nabc\\n-----END PRIVATE KEY-----"}',
+        "bearer_token": '{"h": "Bearer eyJhbGciOiJIUzI1NiJ9.abcdef"}',
+        "provider_or_product_secret_token": '{"k": "sk_live_canary1234567890"}',
+        "raw_auth_header": 'X-Wpmmcc-Ui-Secret: supersecret999',
+        "raw_runner_home_path": '{"p": "/home/runner/work/client"}',
+        "non_synthetic_email": '{"e": "alice@realcompany.com"}',
+        "raw_json_secret_field": '{"password": "plain_password_123"}',
+    }
+    for expected_tag, sample in leak_cases.items():
+        got = check_public_zero_leak(sample)
+        assert expected_tag in got, f"zero-leak gate missed {expected_tag}: got={got}"
+
+    print(
+        f"[PASS] run-template-spotcheck-matrix --self-test-observe: ALL checks PASS (0 FP, {len(leak_cases)}/{len(leak_cases)} leak classes blocked)"
+    )
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
+    if args.self_test_observe:
+        return run_observe_self_test()
     harness = SpotCheckHarness(args)
     return harness.run()
 

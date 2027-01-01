@@ -634,8 +634,18 @@ impl OwnerServer {
                     tokio::select! {
                         _ = stop.changed() => break,
                         _ = interval.tick() => {
-                            if let Err(err) = policy_bus.refresh_org_policies().await {
-                                tracing::warn!(code = ?err.code, "FADE policy refresh failed");
+                            let tick_trace = wpmmcc_protocol::channel::generate_trace_id();
+                            let refresh_res = crate::trace_ctx::with_trace_id(
+                                tick_trace.clone(),
+                                policy_bus.refresh_org_policies(),
+                            )
+                            .await;
+                            if let Err(err) = refresh_res {
+                                tracing::warn!(
+                                    trace_id = %tick_trace,
+                                    code = ?err.code,
+                                    "FADE policy refresh failed"
+                                );
                             }
                         }
                     }
@@ -1197,6 +1207,12 @@ async fn handle_dispatch_inner(
     trace_id: String,
 ) -> Response {
     if let Err((status, Json(mut err))) = check_bearer_auth(&state, &headers) {
+        tracing::warn!(
+            trace_id = %trace_id,
+            status = %status.as_u16(),
+            code = ?err.code,
+            "owner.dispatch.rejected"
+        );
         err.trace_id = Some(trace_id.clone());
         return (status, Json(err)).into_response();
     }
@@ -1251,6 +1267,12 @@ async fn handle_dispatch_inner(
     if (matches!(payload.caller, CallerContext::HumanUi) || claimed_ui_header)
         && let Err(err) = check_ui_secret(&state, &headers)
     {
+        tracing::warn!(
+            trace_id = %trace_id,
+            command = %command_id,
+            code = ?err.code,
+            "owner.dispatch.rejected"
+        );
         let env = CommandEnvelope::<serde_json::Value>::failure(
             command_id,
             None,
@@ -1281,6 +1303,12 @@ async fn handle_dispatch_inner(
         .bus
         .precheck_caller_scope_for_owner(&payload.caller, project_path.as_deref(), &payload.request)
     {
+        tracing::warn!(
+            trace_id = %trace_id,
+            command = %command_id,
+            code = ?err.code,
+            "owner.dispatch.rejected"
+        );
         let env = CommandEnvelope::<serde_json::Value>::failure(
             command_id,
             None,
@@ -1729,6 +1757,14 @@ async fn handle_dispatch_inner(
             )
             .await;
         attach_trace_to_envelope(&mut env, &bg_trace_id);
+        tracing::info!(
+            trace_id = %bg_trace_id,
+            operation_id = %bg_operation_id,
+            command = %bg_command_id,
+            ok = env.ok,
+            error_code = ?env.error.as_ref().map(|e| e.code),
+            "owner.dispatch.completed"
+        );
 
         bg_state.bus.unregister_cancellation(&bg_operation_id);
         let (final_state, should_emit_event) = {
@@ -3892,24 +3928,19 @@ pub fn redact_owner_log_text(raw: &str) -> String {
             break;
         }
     }
-    // Redact common header / key=value / URL credentials line by line
+    // Redact common header / key=value / URL credentials line by line without truncating
+    // preceding structured fields such as `trace_id=tr_<32hex>`.
+    static AUTH_HDR_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let hdr_re = AUTH_HDR_RE.get_or_init(|| {
+        regex::Regex::new(
+            r#"(?i)\b(authorization|x-wpmmcc-ui-secret|x-wpmmcc-ui-token|cookie|set-cookie)[ \t]*:[ \t]*(?:(?:Bearer|Basic)[ \t]+)?([^\s,;}\]'"]+)"#,
+        )
+        .expect("valid auth header regex")
+    });
     let mut out_lines = Vec::new();
     for line in text.lines() {
-        let lower = line.to_ascii_lowercase();
-        let cleaned = if lower.contains("x-wpmmcc-ui-secret")
-            || lower.contains("authorization:")
-            || lower.contains("cookie:")
-            || lower.contains("set-cookie:")
-        {
-            if let Some((hdr, _)) = line.split_once(':') {
-                format!("{hdr}: [REDACTED]")
-            } else {
-                "[REDACTED_AUTH_HEADER]".to_string()
-            }
-        } else {
-            redact_credentialed_urls_and_tokens(line)
-        };
-        out_lines.push(cleaned);
+        let hdr_cleaned = hdr_re.replace_all(line, "$1: [REDACTED]");
+        out_lines.push(redact_credentialed_urls_and_tokens(&hdr_cleaned));
     }
     out_lines.join("\n")
 }
@@ -4002,6 +4033,121 @@ pub fn append_redacted_owner_log(logs_dir: &Path, message: &str) -> std::io::Res
     let redacted = redact_owner_log_text(message);
     writeln!(file, "[{}] {redacted}", Utc::now().to_rfc3339())?;
     Ok(log_path)
+}
+
+#[derive(Clone)]
+struct SanitizedRotatingMakeWriter {
+    logs_dir: PathBuf,
+    filename: String,
+    max_bytes: u64,
+    max_files: usize,
+    lock: Arc<Mutex<()>>,
+}
+
+struct SanitizedRotatingEventWriter {
+    logs_dir: PathBuf,
+    filename: String,
+    max_bytes: u64,
+    max_files: usize,
+    lock: Arc<Mutex<()>>,
+    buf: Vec<u8>,
+}
+
+impl SanitizedRotatingEventWriter {
+    fn flush_line(&mut self) {
+        if self.buf.is_empty() {
+            return;
+        }
+        let raw = String::from_utf8_lossy(&self.buf).into_owned();
+        self.buf.clear();
+        let trimmed = raw.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            return;
+        }
+        let redacted = redact_owner_log_text(trimmed);
+        let Ok(_guard) = self.lock.lock() else {
+            return;
+        };
+        if fs::create_dir_all(&self.logs_dir).is_err() {
+            return;
+        }
+        let log_path = self.logs_dir.join(&self.filename);
+        let _ = rotate_owner_log_if_needed(&log_path, self.max_bytes, self.max_files);
+        let mut opts = OpenOptions::new();
+        opts.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        if let Ok(mut file) = opts.open(&log_path) {
+            let _ = writeln!(file, "{redacted}");
+            let _ = file.flush();
+        }
+    }
+}
+
+impl std::io::Write for SanitizedRotatingEventWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.flush_line();
+        Ok(())
+    }
+}
+
+impl Drop for SanitizedRotatingEventWriter {
+    fn drop(&mut self) {
+        self.flush_line();
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for SanitizedRotatingMakeWriter {
+    type Writer = SanitizedRotatingEventWriter;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        SanitizedRotatingEventWriter {
+            logs_dir: self.logs_dir.clone(),
+            filename: self.filename.clone(),
+            max_bytes: self.max_bytes,
+            max_files: self.max_files,
+            lock: self.lock.clone(),
+            buf: Vec::with_capacity(256),
+        }
+    }
+}
+
+/// Install a process-wide sanitized, rotating, ANSI-free `tracing-subscriber` writer (`O-H6`/`O-H4`/`REQ-27`).
+/// Preserves `tr_<32hex>` correlation IDs while scrubbing tokens, secrets, passwords, cookies, and PEM blocks.
+/// Idempotent: subsequent calls in the same process are safe no-ops.
+pub fn init_sanitized_file_tracing(
+    logs_dir: &Path,
+    filename: &str,
+    max_bytes: u64,
+    max_files: usize,
+) {
+    let _ = fs::create_dir_all(logs_dir);
+    let make_writer = SanitizedRotatingMakeWriter {
+        logs_dir: logs_dir.to_path_buf(),
+        filename: filename.to_string(),
+        max_bytes: max_bytes.max(1024),
+        max_files: max_files.max(1),
+        lock: Arc::new(Mutex::new(())),
+    };
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+        tracing_subscriber::EnvFilter::new(
+            "info,hyper=warn,hyper_util=warn,reqwest=warn,h2=warn,tower=warn,mio=warn,want=warn",
+        )
+    });
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_ansi(false)
+        .with_target(true)
+        .with_writer(make_writer)
+        .try_init();
 }
 
 fn open_owner_log_stdio(logs_dir: &Path) -> Option<(Stdio, Stdio)> {
@@ -5765,5 +5911,68 @@ compose_file = "docker-compose.yml"
 
         owner.shutdown().await;
         let _ = fs::remove_dir_all(home);
+    }
+
+    #[tokio::test]
+    async fn stage3_o_h4_h6_h7_sanitized_tracing_writer_and_internal_http_trace_propagation() {
+        use std::io::Write as _;
+        use tracing_subscriber::fmt::MakeWriter;
+
+        // 1. O-H6 + O-H4: SanitizedRotatingMakeWriter persists tracing lines into owner.log,
+        //    preserving tr_<32hex> while redacting Bearer, Stripe sk_live_, and X-Wpmmcc-Ui-Secret.
+        let dir = std::env::temp_dir().join(format!("wpmmcc-stage3-trace-{}", Uuid::new_v4().simple()));
+        let logs_dir = dir.join("logs");
+        let maker = SanitizedRotatingMakeWriter {
+            logs_dir: logs_dir.clone(),
+            filename: "owner.log".to_string(),
+            max_bytes: OWNER_LOG_MAX_BYTES,
+            max_files: OWNER_LOG_MAX_FILES,
+            lock: Arc::new(Mutex::new(())),
+        };
+        let tid = "tr_0123456789abcdef0123456789abcdef";
+        {
+            let mut w = maker.make_writer();
+            writeln!(
+                w,
+                "INFO wpmmcc_core_bus::owner: owner.dispatch.completed trace_id={tid} Authorization: Bearer secret_bearer_999 X-Wpmmcc-Ui-Secret: secret_ui_888 sk_live_canary1234567890"
+            )
+            .unwrap();
+        }
+        let log_txt = fs::read_to_string(logs_dir.join("owner.log")).unwrap();
+        assert!(log_txt.contains(tid), "owner.log must preserve tr_<32hex>: {log_txt}");
+        assert!(!log_txt.contains("secret_bearer_999"), "Bearer leaked: {log_txt}");
+        assert!(!log_txt.contains("secret_ui_888"), "X-Wpmmcc-Ui-Secret leaked: {log_txt}");
+        assert!(!log_txt.contains("sk_live_canary1234567890"), "sk_live_ leaked: {log_txt}");
+
+        // 2. O-H7: CommandBus::build_org_http_client attaches X-Wpmmcc-Trace when inside trace_ctx::with_trace_id.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = Arc::new(Mutex::new(String::new()));
+        let captured_srv = captured.clone();
+        let srv = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                if let Ok(n) = stream.read(&mut buf).await {
+                    *captured_srv.lock().unwrap() = String::from_utf8_lossy(&buf[..n]).to_string();
+                }
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                    .await;
+            }
+        });
+        let base = format!("http://{addr}");
+        crate::trace_ctx::with_trace_id(tid.to_string(), async {
+            let client = CommandBus::build_org_http_client(&base, 5).unwrap();
+            let _ = client.get(format!("{base}/v1/channel/info")).send().await;
+        })
+        .await;
+        let _ = srv.await;
+        let req_raw = captured.lock().unwrap().to_ascii_lowercase();
+        assert!(
+            req_raw.contains(&format!("x-wpmmcc-trace: {tid}")),
+            "build_org_http_client must send X-Wpmmcc-Trace header, got:\n{req_raw}"
+        );
+        let _ = fs::remove_dir_all(dir);
     }
 }

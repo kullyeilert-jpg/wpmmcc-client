@@ -404,6 +404,10 @@ pub struct ChannelSyncCommand {
     pub data: serde_json::Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_at: Option<String>,
+    /// Originating portal cross-end correlation id (`tr_<32 lowercase hex>`), propagated into
+    /// channel audit logs when the command is applied (`O-H3` / `NFR-08`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace_id: Option<String>,
 }
 
 /// Event reported by the channel server to the portal.
@@ -1125,6 +1129,7 @@ mod tests {
                 })
                 .unwrap(),
                 created_at: Some(now().to_rfc3339()),
+                trace_id: Some("tr_fedcba9876543210fedcba9876543210".into()),
             }],
             has_more: false,
             revoked_official_user_ids: vec!["usr_revoked_1".into()],
@@ -1153,6 +1158,7 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(unknown_cmd.kind, ChannelSyncCommandKind::Unknown);
+        assert_eq!(unknown_cmd.trace_id, None);
 
         let unbind_cmd: ChannelSyncCommand = serde_json::from_value(serde_json::json!({
             "command_id": "cmd_unbind_1",

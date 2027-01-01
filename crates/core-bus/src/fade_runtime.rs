@@ -8063,8 +8063,9 @@ impl CommandBus {
                                 || lower_req.starts_with("https://localhost")
                                 || lower_req.starts_with("http://[::1]")
                                 || lower_req.starts_with("https://[::1]");
-                            let mut client_builder =
-                                reqwest::Client::builder().timeout(Duration::from_secs(25));
+                            let mut client_builder = crate::trace_ctx::apply_trace_header(
+                                reqwest::Client::builder().timeout(Duration::from_secs(25)),
+                            );
                             if is_loopback {
                                 client_builder = client_builder.no_proxy();
                             }
@@ -9166,10 +9167,12 @@ impl CommandBus {
             || lower.starts_with("https://localhost")
             || lower.starts_with("http://[::1]")
             || lower.starts_with("https://[::1]");
-        let mut builder = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(timeout_secs.min(5)))
-            .timeout(Duration::from_secs(timeout_secs))
-            .redirect(reqwest::redirect::Policy::none());
+        let mut builder = crate::trace_ctx::apply_trace_header(
+            reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(timeout_secs.min(5)))
+                .timeout(Duration::from_secs(timeout_secs))
+                .redirect(reqwest::redirect::Policy::none()),
+        );
         if is_loopback {
             builder = builder.no_proxy();
         }

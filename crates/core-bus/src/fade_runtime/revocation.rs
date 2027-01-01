@@ -2313,9 +2313,11 @@ async fn upload_handoff_and_store_receipt(
         || lower.starts_with("https://localhost")
         || lower.starts_with("http://[::1]")
         || lower.starts_with("https://[::1]");
-    let mut builder = reqwest::Client::builder()
-        .timeout(Duration::from_secs(60))
-        .redirect(reqwest::redirect::Policy::none());
+    let mut builder = crate::trace_ctx::apply_trace_header(
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(60))
+            .redirect(reqwest::redirect::Policy::none()),
+    );
     if is_loopback {
         builder = builder.no_proxy();
     }
@@ -2382,9 +2384,11 @@ async fn send_receipt(url: &str, device: &str, order: &FadeRevocationOrder) -> b
         || lower.starts_with("https://localhost")
         || lower.starts_with("http://[::1]")
         || lower.starts_with("https://[::1]");
-    let mut builder = reqwest::Client::builder()
-        .timeout(Duration::from_secs(3))
-        .redirect(reqwest::redirect::Policy::none());
+    let mut builder = crate::trace_ctx::apply_trace_header(
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(3))
+            .redirect(reqwest::redirect::Policy::none()),
+    );
     if is_loopback {
         builder = builder.no_proxy();
     }

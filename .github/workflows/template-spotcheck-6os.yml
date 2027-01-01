@@ -151,6 +151,7 @@ jobs:
             --round "${{ inputs.round }}" \
             --platform-label "${{ matrix.label }}" \
             --report-path "spotcheck-report-${{ inputs.round }}-${{ matrix.label }}.json" \
+            --observe-path "spotcheck-observe-${{ inputs.round }}-${{ matrix.label }}.json" \
             "${EXTRA_ARGS[@]}"
 
       - name: Upload redacted spot-check report artifact
@@ -159,5 +160,14 @@ jobs:
         with:
           name: spotcheck-report-${{ inputs.round }}-${{ matrix.label }}
           path: spotcheck-report-${{ inputs.round }}-${{ matrix.label }}.json
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Upload scrubbed Tier 1 observation sidecar artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: spotcheck-observe-${{ inputs.round }}-${{ matrix.label }}
+          path: spotcheck-observe-${{ inputs.round }}-${{ matrix.label }}.json
           if-no-files-found: warn
           retention-days: 14

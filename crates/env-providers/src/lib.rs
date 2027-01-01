@@ -308,10 +308,10 @@ fn redact_secrets_with_depth(input: &str, depth: usize) -> String {
                 Regex::new(r"(?i)Bearer\s+[A-Za-z0-9._\-]{8,}").unwrap(),
                 "Bearer ***REDACTED***",
             ),
-            // Remote panel & product auth headers (`1Panel-Token`, `X-API-Key`, `X-Admin-Secret`, `X-Wpmmcc-Ui-Token`, etc.)
+            // Remote panel & product auth headers (`1Panel-Token`, `X-API-Key`, `X-Admin-Secret`, `X-Wpmmcc-Ui-Token`, `X-Wpmmcc-Ui-Secret`, etc.)
             (
                 Regex::new(
-                    r#"(?im)(^|[\s,{])(1Panel-Token|X-API-Key|X-Api-Secret|X-Admin-Secret|X-Wpmmcc-Ui-Token|X-Channel-Ha-Token)[ \t]*:[ \t]*([^\r\n"'}\]]+)"#,
+                    r#"(?im)(^|[\s,{])(1Panel-Token|X-API-Key|X-Api-Secret|X-Admin-Secret|X-Wpmmcc-Ui-Token|X-Wpmmcc-Ui-Secret|X-Channel-Ha-Token)[ \t]*:[ \t]*([^\r\n"'}\]]+)"#,
                 )
                 .unwrap(),
                 "${1}${2}: ***REDACTED***",
@@ -7884,5 +7884,26 @@ exit 0
         );
 
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn stage3_redact_secrets_scrubs_ui_secret_header_and_preserves_trace_id() {
+        let tid = "tr_0123456789abcdef0123456789abcdef";
+        let raw = format!(
+            "trace_id={tid} X-Wpmmcc-Ui-Secret: super_secret_ui_999 X-Wpmmcc-Ui-Token: tok_abc123"
+        );
+        let scrubbed = redact_secrets(&raw);
+        assert!(
+            scrubbed.contains(tid),
+            "tr_<32hex> trace_id must survive redact_secrets: {scrubbed}"
+        );
+        assert!(
+            !scrubbed.contains("super_secret_ui_999"),
+            "X-Wpmmcc-Ui-Secret value must be redacted: {scrubbed}"
+        );
+        assert!(
+            !scrubbed.contains("tok_abc123"),
+            "X-Wpmmcc-Ui-Token value must be redacted: {scrubbed}"
+        );
     }
 }

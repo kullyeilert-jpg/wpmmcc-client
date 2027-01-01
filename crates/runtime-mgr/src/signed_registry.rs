@@ -1439,6 +1439,25 @@ pub async fn sync_official_registry_bundle(
     pinned_public_key_b64: &str,
     force: bool,
 ) -> Result<RegistryOfficialSyncReport, RuntimeError> {
+    sync_official_registry_bundle_with_trace(
+        registry_dir,
+        api_base_url,
+        pinned_public_key_b64,
+        force,
+        None,
+    )
+    .await
+}
+
+/// Variant of [`sync_official_registry_bundle`] that attaches `X-Wpmmcc-Trace` when a valid
+/// `tr_<32hex>` correlation id is supplied (`REQ-27` / `O-H7`).
+pub async fn sync_official_registry_bundle_with_trace(
+    registry_dir: &Path,
+    api_base_url: &str,
+    pinned_public_key_b64: &str,
+    force: bool,
+    trace_id: Option<&str>,
+) -> Result<RegistryOfficialSyncReport, RuntimeError> {
     // REG-01: never write official sync into the custom/ namespace (fail-closed).
     assert_registry_dir_namespace(registry_dir, RegistryAssetNamespace::Official)?;
 
@@ -1476,6 +1495,12 @@ pub async fn sync_official_registry_bundle(
         .build()?;
 
     let mut req = client.get(&bundle_url);
+    if let Some(tid) = trace_id.map(str::trim).filter(|raw| {
+        raw.strip_prefix("tr_")
+            .is_some_and(|hex| hex.len() == 32 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+    }) {
+        req = req.header("X-Wpmmcc-Trace", tid.to_ascii_lowercase());
+    }
     let cached_key_matches = fs::read_to_string(registry_dir.join(REGISTRY_VERIFY_PUBKEY_FILENAME))
         .is_ok_and(|key| key.trim() == pub_clean);
     let conditional = !force
@@ -2962,5 +2987,55 @@ mod tests {
             max_err.to_string().contains("schema_version"),
             "unexpected: {max_err}"
         );
+    }
+
+    #[tokio::test]
+    async fn stage3_registry_bundle_sync_forwards_trace_header() {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let rng = SystemRandom::new();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let pub_b64 = B64.encode(kp.public_key().as_ref());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = Arc::new(Mutex::new(String::new()));
+        let captured_srv = captured.clone();
+        let srv = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                if let Ok(n) = stream.read(&mut buf).await {
+                    *captured_srv.lock().unwrap() =
+                        String::from_utf8_lossy(&buf[..n]).to_string();
+                }
+                let _ = stream
+                    .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "wpmmcc-reg-trace-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let tid = "tr_0123456789abcdef0123456789abcdef";
+        let _ = sync_official_registry_bundle_with_trace(
+            &dir,
+            &format!("http://{addr}"),
+            &pub_b64,
+            false,
+            Some(tid),
+        )
+        .await;
+        let _ = srv.await;
+        let raw_req = captured.lock().unwrap().to_ascii_lowercase();
+        assert!(
+            raw_req.contains(&format!("x-wpmmcc-trace: {tid}")),
+            "GET /v1/meta/registry/bundle must carry X-Wpmmcc-Trace, got:\n{raw_req}"
+        );
+        let _ = fs::remove_dir_all(dir);
     }
 }

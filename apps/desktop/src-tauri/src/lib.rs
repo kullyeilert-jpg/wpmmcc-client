@@ -5544,6 +5544,12 @@ pub fn run_ui_bridge(profile: Option<&str>, listen_addr: &str) -> i32 {
 
     let profile_cfg = ProfileConfig::resolve(profile);
     let _ = profile_cfg.ensure_dirs();
+    wpmmcc_core_bus::owner::init_sanitized_file_tracing(
+        &profile_cfg.logs_dir,
+        shell_log::SHELL_LOG_FILENAME,
+        shell_log::SHELL_LOG_MAX_BYTES,
+        shell_log::SHELL_LOG_MAX_FILES,
+    );
     let shell_logger = DesktopShellLogger::new(profile_cfg.logs_dir.clone());
     shell_logger.install_panic_hook();
     let _ = stage_bundled_binaries_with_diagnostics(&profile_cfg, Some(&shell_logger));
@@ -5646,6 +5652,12 @@ pub fn run_ui_bridge(_profile: Option<&str>, _listen_addr: &str) -> i32 {
 pub fn run_smoke_test(profile: Option<&str>) -> i32 {
     let profile_cfg = ProfileConfig::resolve(profile);
     let _ = profile_cfg.ensure_dirs();
+    wpmmcc_core_bus::owner::init_sanitized_file_tracing(
+        &profile_cfg.logs_dir,
+        shell_log::SHELL_LOG_FILENAME,
+        shell_log::SHELL_LOG_MAX_BYTES,
+        shell_log::SHELL_LOG_MAX_FILES,
+    );
     let shell_logger = DesktopShellLogger::new(profile_cfg.logs_dir.clone());
     shell_logger.install_panic_hook();
     let staging_error = stage_bundled_binaries_with_diagnostics(&profile_cfg, Some(&shell_logger));
@@ -5938,6 +5950,12 @@ pub fn run(profile: Option<&str>) {
 pub fn run_with_options(profile: Option<&str>, ui_e2e_report: Option<&str>) {
     let profile_cfg = ProfileConfig::resolve(profile);
     let _ = profile_cfg.ensure_dirs();
+    wpmmcc_core_bus::owner::init_sanitized_file_tracing(
+        &profile_cfg.logs_dir,
+        shell_log::SHELL_LOG_FILENAME,
+        shell_log::SHELL_LOG_MAX_BYTES,
+        shell_log::SHELL_LOG_MAX_FILES,
+    );
     let shell_logger = DesktopShellLogger::new(profile_cfg.logs_dir.clone());
     shell_logger.install_panic_hook();
     let staging_error = stage_bundled_binaries_with_diagnostics(&profile_cfg, Some(&shell_logger));

@@ -115,10 +115,21 @@ fn git_err(code: ErrorCode, msg: impl Into<String>) -> CommandError {
 }
 
 fn build_git_http_client() -> Result<reqwest::Client, CommandError> {
+    build_git_http_client_inner(false)
+}
+
+fn build_org_git_http_client() -> Result<reqwest::Client, CommandError> {
+    build_git_http_client_inner(true)
+}
+
+fn build_git_http_client_inner(include_trace: bool) -> Result<reqwest::Client, CommandError> {
     let mut builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none());
+    if include_trace {
+        builder = crate::trace_ctx::apply_trace_header(builder);
+    }
     if let Ok(ca_path) = std::env::var("WPMMCC_ORG_EXTRA_CA_CERT") {
         let trimmed = ca_path.trim();
         if !trimmed.is_empty()
@@ -412,7 +423,7 @@ impl CommandBus {
                 ));
             };
             let base = org_url.trim_end_matches('/');
-            let client = build_git_http_client()?;
+            let client = build_org_git_http_client()?;
 
             match action {
                 "repo_list" => {
@@ -1191,7 +1202,7 @@ impl CommandBus {
                 reg.org_tokens.get(&ws.workspace_id),
             )
         {
-            let client = build_git_http_client()?;
+            let client = build_org_git_http_client()?;
             let deploy_url = format!("{}/v1/channel/git/gitea/deploy", org_url.trim_end_matches('/'));
             let resp = client
                 .post(&deploy_url)

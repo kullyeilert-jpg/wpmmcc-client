@@ -6610,6 +6610,13 @@ async fn run_owner_server(
         None
     };
 
+    wpmmcc_core_bus::owner::init_sanitized_file_tracing(
+        &profile_cfg.logs_dir,
+        "owner.log",
+        wpmmcc_core_bus::owner::OWNER_LOG_MAX_BYTES,
+        wpmmcc_core_bus::owner::OWNER_LOG_MAX_FILES,
+    );
+
     let mut handle = match OwnerServer::start_with_options(profile_cfg, ui_secret, safe_mode) {
         Ok(h) => h,
         Err(err) => {

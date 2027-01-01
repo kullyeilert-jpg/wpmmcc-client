@@ -50,6 +50,24 @@ fn map_validation_or_remote(err: RemoteDeployError) -> CommandError {
 }
 
 fn build_org_http_client() -> Result<reqwest::Client, CommandError> {
+    crate::trace_ctx::apply_trace_header(
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(15))
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none()),
+    )
+    .build()
+    .map_err(|e| CommandError {
+        code: ErrorCode::EnvUnavailable,
+        message: format!("构建 HTTP 客户端失败: {e}"),
+        hint: String::new(),
+        retryable: true,
+        trace_id: None,
+    })
+}
+
+#[cfg(any(test, debug_assertions, feature = "mock-suite"))]
+fn build_external_cf_http_client() -> Result<reqwest::Client, CommandError> {
     reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
         .no_proxy()
@@ -341,7 +359,7 @@ impl CommandBus {
                     if sim.enabled
                         && let Some(mock_url) = sim.mock_service_url.as_deref().filter(|s| !s.trim().is_empty())
                     {
-                        let client = build_org_http_client()?;
+                        let client = build_external_cf_http_client()?;
                         let acct = if int_store.view.cf_tunnel.account_id.is_empty() {
                             "sim-acct"
                         } else {

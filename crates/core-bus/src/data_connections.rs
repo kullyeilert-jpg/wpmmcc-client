@@ -95,7 +95,25 @@ fn is_loopback_url(raw: &str) -> bool {
 }
 
 fn build_http_client_for_url(url: &str, timeout_secs: u64) -> Result<reqwest::Client, CommandError> {
+    build_http_client_for_url_inner(url, timeout_secs, false)
+}
+
+fn build_internal_http_client_for_url(
+    url: &str,
+    timeout_secs: u64,
+) -> Result<reqwest::Client, CommandError> {
+    build_http_client_for_url_inner(url, timeout_secs, true)
+}
+
+fn build_http_client_for_url_inner(
+    url: &str,
+    timeout_secs: u64,
+    include_trace: bool,
+) -> Result<reqwest::Client, CommandError> {
     let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(timeout_secs));
+    if include_trace {
+        builder = crate::trace_ctx::apply_trace_header(builder);
+    }
     if is_loopback_url(url) {
         builder = builder.no_proxy();
     }
@@ -1015,7 +1033,7 @@ impl CommandBus {
             let allow_custom =
                 std::env::var("WPMMCC_REGISTRY_SYNC_ALLOW_CUSTOM").ok().as_deref() == Some("1");
             if let Ok(base) = crate::validate_cloud_api_url(&raw_base, allow_custom)
-                && let Ok(client) = build_http_client_for_url(&base, 3)
+                && let Ok(client) = build_internal_http_client_for_url(&base, 3)
             {
                 let url = format!("{}/v1/catalog/mcp-connectors", base.trim_end_matches('/'));
                 if let Ok(resp) = client.get(&url).send().await
@@ -2182,7 +2200,7 @@ impl CommandBus {
                 .ok_or_else(|| auth_denied("缺少频道成员会话令牌，请重新连接频道工作空间"))?;
 
             let url = format!("{org_base}/v1/channel/mcp-gateway/{conn_id}/rpc");
-            let client = build_http_client_for_url(&url, 20)?;
+            let client = build_internal_http_client_for_url(&url, 20)?;
             let mut gw_req = client.post(&url).bearer_auth(&org_tok).json(&rpc_payload);
             if let Some(ref idem_key) = explicit_idem_key {
                 gw_req = gw_req
@@ -2488,7 +2506,7 @@ impl CommandBus {
                 .cloned()
                 .ok_or_else(|| auth_denied("缺少频道成员会话令牌"))?;
             let url = format!("{org_base}/v1/channel/mcp-gateway/{org_cid}/rpc");
-            let client = build_http_client_for_url(&url, 10)?;
+            let client = build_internal_http_client_for_url(&url, 10)?;
             let res = match client
                 .post(&url)
                 .bearer_auth(&org_tok)
