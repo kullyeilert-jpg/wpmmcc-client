@@ -1037,10 +1037,28 @@ const EXACT_MANAGED_EXCLUDED_ROOT_DIRS: &[&str] = &[
     ".wpmmcc-dev/checkpoints/",
 ];
 
+/// Live runtime credentials, lockfiles, and profile-global state files that must NEVER be packed
+/// into any backup archive across personal or organization scopes (`DEFECT-R2-02` / REQ-31).
+const EXACT_MANAGED_EXCLUDED_ROOT_FILES: &[&str] = &[
+    "l3-ticket.key",
+    "daemon.json",
+    "owner.lock",
+    "secrets-vault.json",
+    "secrets-vault.json.lock",
+];
+
 pub(crate) fn is_exact_managed_backup_exclusion(rel_posix: &str) -> bool {
-    EXACT_MANAGED_EXCLUDED_ROOT_DIRS
+    if EXACT_MANAGED_EXCLUDED_ROOT_DIRS
         .iter()
         .any(|prefix| rel_posix == prefix.trim_end_matches('/') || rel_posix.starts_with(prefix))
+    {
+        return true;
+    }
+    let fname = rel_posix.rsplit('/').next().unwrap_or(rel_posix);
+    EXACT_MANAGED_EXCLUDED_ROOT_FILES.contains(&rel_posix)
+        || EXACT_MANAGED_EXCLUDED_ROOT_FILES.contains(&fname)
+        || rel_posix.starts_with("secrets-vault.json.")
+        || fname.starts_with("secrets-vault.json.")
 }
 
 pub(crate) fn write_standalone_recovery_index(
@@ -1577,6 +1595,9 @@ impl CommandBus {
         let Ok(reg) = self.load_fade_registry() else {
             return 0;
         };
+        // D19 / DEFECT-R2-04: Pause any Organization backup plans whose workspace is currently
+        // expired/revoked/disconnected so renewal never silently auto-restarts them.
+        self.pause_expired_or_revoked_org_schedules(&reg);
         let mut triggered = 0usize;
         for ws in &reg.workspaces {
             let Ok(store_dir) = self.v2_store_dir_for_ws(&ws.workspace_id) else {
@@ -1630,6 +1651,16 @@ impl CommandBus {
                         triggered += 1;
                     }
                     Err(err) => {
+                        if ws.workspace_type == FadeWorkspaceType::Organization
+                            && err.code == ErrorCode::AuthScopeViolation
+                            && let Ok(mut latest_plans) = read_json_vec::<BackupPlanRecord>(&plans_file)
+                            && let Some(p) = latest_plans.iter_mut().find(|p| p.plan_id == plan.plan_id)
+                            && p.enabled
+                        {
+                            p.enabled = false;
+                            p.updated_at = Utc::now().to_rfc3339();
+                            let _ = atomic_write_json(&plans_file, &latest_plans);
+                        }
                         tracing::warn!(
                             workspace_id = %ws.workspace_id,
                             plan_id = %plan.plan_id,
@@ -1771,7 +1802,11 @@ impl CommandBus {
             .ok_or_else(|| err_bad(format!("未找到备份计划 `{}`", req.plan_id)))?;
 
         let source_root = if plan.scope == "application" {
-            self.profile.data_dir.clone()
+            if ws.workspace_type == FadeWorkspaceType::Organization {
+                self.fade_workspace_dir(&ws.workspace_id)
+            } else {
+                self.profile.data_dir.clone()
+            }
         } else if plan.scope == "workspace" {
             store_dir.clone()
         } else if let Some(ref pd) = plan.project_dir {
@@ -1798,11 +1833,8 @@ impl CommandBus {
         let ext = if plan.encrypt { "wpmbak1" } else { "tar.zst" };
         let archive_file = backups_dir.join(format!("{bid}-{}.{ext}", plan.scope));
 
-        let protected_exclusions = if ws.workspace_type == FadeWorkspaceType::Personal {
-            self.collect_channel_protected_backup_exclusions()
-        } else {
-            Vec::new()
-        };
+        let protected_exclusions =
+            self.collect_protected_backup_exclusions_for_workspace(&ws.workspace_id);
         let progress_file = backups_dir.join(format!("{bid}.progress.json"));
         let _ = atomic_write_json(
             &progress_file,
@@ -3706,6 +3738,183 @@ role_id: (FadeOrgRole::Owner).as_str().to_string(),
         assert!(data["latency_ms"].as_u64().is_some());
 
         srv.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn r2_02_backup_cross_channel_runtime_cache_and_live_key_isolation() {
+        let dir = std::env::temp_dir().join(format!("bak_r202_{}", Uuid::new_v4().simple()));
+        fs::create_dir_all(&dir).unwrap();
+        let bus = CommandBus::new_test_unlocked(crate::ProfileConfig::resolve_with_home(
+            &dir,
+            Some("r202unit"),
+        ));
+        let data_dir = bus.profile.data_dir.clone();
+        fs::create_dir_all(&data_dir).unwrap();
+
+        // Seed live credential/runtime files at profile root
+        fs::write(data_dir.join("l3-ticket.key"), "LIVE_L3_SECRET").unwrap();
+        fs::write(data_dir.join("daemon.json"), "{\"token\":\"LIVE_DAEMON\"}").unwrap();
+        fs::write(data_dir.join("owner.lock"), "12345").unwrap();
+        fs::write(data_dir.join("secrets-vault.json"), "{\"vault\":\"LIVE\"}").unwrap();
+
+        // Seed 2 org workspaces (`org_a`, `org_b`) + `personal` in registry & disk
+        let mut reg = bus.load_fade_registry().unwrap();
+        for ws_id in ["org_a", "org_b"] {
+            let ws_rec: wpmmcc_protocol::FadeWorkspace = serde_json::from_value(serde_json::json!({
+                "workspace_id": ws_id,
+                "workspace_type": "organization",
+                "display_name": ws_id,
+                "organization_id": format!("id_{ws_id}"),
+                "org_instance_id": format!("oinst_{ws_id}"),
+                "org_server_url": "http://127.0.0.1:9999",
+                "active_member_id": format!("mem_{ws_id}"),
+                "active_member_login": "owner",
+                "active_role_id": "owner",
+                "active_role_name": "Owner",
+                "device_id": "dev_test_1",
+                "connection_state": "active_online",
+                "license_state": "active",
+                "offline_allowed": true,
+                "policy_version": 1,
+                "updated_at": Utc::now().to_rfc3339(),
+            }))
+            .unwrap();
+            reg.workspaces.push(ws_rec);
+            let grant: wpmmcc_protocol::FadeOrgMemberGrant =
+                serde_json::from_value(serde_json::json!({
+                    "member_id": format!("mem_{ws_id}"),
+                    "org_instance_id": format!("oinst_{ws_id}"),
+                    "organization_id": format!("id_{ws_id}"),
+                    "login_handle": "owner",
+                    "display_name": "Owner",
+                    "role_id": "owner",
+                    "role_name": "Owner",
+                    "status": "active",
+                    "effective_actions": ["backup_create"],
+                    "authorized_device_ids": ["dev_test_1"],
+                    "policy_version": 1,
+                    "updated_at": Utc::now().to_rfc3339(),
+                }))
+                .unwrap();
+            reg.member_grants.insert(ws_id.into(), grant);
+            reg.device_records.insert(
+                ws_id.into(),
+                wpmmcc_protocol::FadeDeviceRecord {
+                    device_id: "dev_test_1".into(),
+                    organization_id: format!("id_{ws_id}"),
+                    member_id: format!("mem_{ws_id}"),
+                    device_label: "test-dev".into(),
+                    platform_os: "linux".into(),
+                    status: "active".into(),
+                    local_exec_authorized: true,
+                    offline_lease_allowed: true,
+                    offline_lease_ttl_hours: 24,
+                    last_seen_at: Utc::now().to_rfc3339(),
+                },
+            );
+            let ws_dir = bus.fade_workspace_dir(ws_id);
+            fs::create_dir_all(ws_dir.join("projects/p1")).unwrap();
+            fs::create_dir_all(ws_dir.join("channel-runtime-cache/p1")).unwrap();
+            fs::write(ws_dir.join("partition_state.json"), format!("{{\"ws\":\"{ws_id}\"}}")).unwrap();
+            fs::write(ws_dir.join("projects/p1/secret.txt"), format!("PROJ_{ws_id}")).unwrap();
+            fs::write(ws_dir.join("channel-runtime-cache/p1/rt.txt"), format!("RT_{ws_id}")).unwrap();
+        }
+        let pers_ws_dir = bus.fade_workspace_dir("personal");
+        fs::create_dir_all(pers_ws_dir.join("projects/p_pers")).unwrap();
+        fs::write(pers_ws_dir.join("projects/p_pers/private.txt"), "PERSONAL_PRIVATE").unwrap();
+        bus.save_fade_registry(&reg).unwrap();
+
+        let list_entries = |archive_path: &str| -> Vec<String> {
+            let raw = fs::read(archive_path).unwrap();
+            let dec = zstd::decode_all(raw.as_slice()).unwrap();
+            let mut ar = tar::Archive::new(dec.as_slice());
+            ar.entries()
+                .unwrap()
+                .map(|e| e.unwrap().path().unwrap().to_string_lossy().to_string())
+                .collect()
+        };
+
+        // 1. Personal application backup MUST exclude live keys/vault AND BOTH org workspaces!
+        let r_pers = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                wpmmcc_protocol::CommandRequest::BackupCreate {
+                    scope: "application".into(),
+                    target_project_dir: None,
+                    storage_target: "local".into(),
+                    note: None,
+                },
+            )
+            .await;
+        assert!(r_pers.ok, "{:?}", r_pers.error);
+        let pers_entries = list_entries(
+            r_pers.data.unwrap()["backup"]["archive_path"].as_str().unwrap(),
+        );
+        for forbidden in ["l3-ticket.key", "daemon.json", "owner.lock", "secrets-vault.json", "org_a", "org_b"] {
+            assert!(
+                !pers_entries.iter().any(|e| e.contains(forbidden)),
+                "Personal app backup leaked `{forbidden}`: {pers_entries:?}"
+            );
+        }
+
+        // 2. Switch to org_a: application backup MUST NOT leak org_b, org_a runtime cache, personal data, or live keys!
+        reg.active_workspace_id = "org_a".into();
+        bus.save_fade_registry(&reg).unwrap();
+
+        let r_orga = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                wpmmcc_protocol::CommandRequest::BackupCreate {
+                    scope: "application".into(),
+                    target_project_dir: None,
+                    storage_target: "local".into(),
+                    note: None,
+                },
+            )
+            .await;
+        assert!(r_orga.ok, "{:?}", r_orga.error);
+        let orga_entries = list_entries(
+            r_orga.data.unwrap()["backup"]["archive_path"].as_str().unwrap(),
+        );
+        for forbidden in [
+            "l3-ticket.key",
+            "daemon.json",
+            "owner.lock",
+            "secrets-vault.json",
+            "org_b",
+            "channel-runtime-cache",
+            "private.txt",
+            "workspaces_registry.json",
+            "control.sqlite",
+        ] {
+            assert!(
+                !orga_entries.iter().any(|e| e.contains(forbidden)),
+                "Org A app backup leaked `{forbidden}`: {orga_entries:?}"
+            );
+        }
+
+        // 3. Parent-directory project backup targeting `data_dir` MUST be rejected with AuthScopeViolation!
+        let r_par = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                wpmmcc_protocol::CommandRequest::BackupCreate {
+                    scope: "project".into(),
+                    target_project_dir: Some(data_dir.to_string_lossy().to_string()),
+                    storage_target: "local".into(),
+                    note: None,
+                },
+            )
+            .await;
+        assert!(!r_par.ok, "parent-dir data_dir project backup must be rejected");
+        assert_eq!(
+            r_par.error.as_ref().map(|e| e.code),
+            Some(ErrorCode::AuthScopeViolation)
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

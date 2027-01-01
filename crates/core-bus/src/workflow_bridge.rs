@@ -4709,6 +4709,11 @@ impl CommandBus {
         if !store_path.is_file() {
             return Ok(0);
         }
+        // D19 / DEFECT-R2-04: Pause any Organization schedules whose workspace is currently
+        // expired/revoked/disconnected BEFORE evaluating due slots.
+        if let Ok(reg) = self.load_fade_registry() {
+            self.pause_expired_or_revoked_org_schedules(&reg);
+        }
         let mut scheduler =
             wpmmcc_workflow_engine::scheduler::PersistentWorkflowScheduler::load(store_path)
                 .map_err(|e| wf_err(ErrorCode::InternalError, e, ""))?;
@@ -4744,6 +4749,9 @@ impl CommandBus {
                     let workspace_id = scheduler
                         .get_schedule(&schedule_id)
                         .map(|s| s.workspace_id.clone());
+                    let is_org_schedule = workspace_id
+                        .as_deref()
+                        .is_some_and(|w| !w.trim().is_empty() && w != "personal");
                     let env = self
                         .dispatch(
                             &caller,
@@ -4764,6 +4772,14 @@ impl CommandBus {
                     let (final_status, detail) = if env.ok {
                         ("succeeded", None)
                     } else {
+                        if is_org_schedule
+                            && env
+                                .error
+                                .as_ref()
+                                .is_some_and(|e| e.code == ErrorCode::AuthScopeViolation)
+                        {
+                            let _ = scheduler.disable_schedule(&schedule_id, Utc::now());
+                        }
                         (
                             "failed",
                             env.error.as_ref().map(|e| e.message.clone()),
@@ -5725,6 +5741,139 @@ role_id: (FadeOrgRole::Operator).as_str().to_string(),
         assert_eq!(n_rec, 1);
         let reloaded2 = PersistentWorkflowScheduler::load(bus.workflow_schedules_path()).unwrap();
         assert_eq!(reloaded2.list_runs(Some("sch_real_1")).len(), 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn r2_04_pause_expired_org_schedules_preserves_personal() {
+        use chrono::TimeZone;
+        use crate::sandbox::atomic_write_json;
+        use crate::v2_hub::read_json_vec;
+        use wpmmcc_protocol::{BackupPlanRecord, BackupProviderKind, FadeLicenseState};
+        use wpmmcc_workflow_engine::scheduler::{
+            ConcurrencyPolicy, MisfirePolicy, PersistentWorkflowScheduler,
+        };
+
+        let dir = std::env::temp_dir().join(format!("wf_r204_{}", Uuid::new_v4().simple()));
+        fs::create_dir_all(&dir).unwrap();
+        let bus = CommandBus::new_test_unlocked(crate::ProfileConfig::resolve_with_home(
+            &dir,
+            Some("r204unit"),
+        ));
+
+        // Seed expired Organization workspace `org_exp` alongside Personal workspace
+        let mut reg = bus.load_fade_registry().unwrap();
+        let ws_exp: wpmmcc_protocol::FadeWorkspace = serde_json::from_value(serde_json::json!({
+            "workspace_id": "org_exp",
+            "workspace_type": "organization",
+            "display_name": "Expired Org",
+            "organization_id": "org_1",
+            "org_instance_id": "oinst_1",
+            "org_server_url": "http://127.0.0.1:9999",
+            "active_member_id": "mem_1",
+            "active_member_login": "owner",
+            "active_role_id": "owner",
+            "active_role_name": "Owner",
+            "device_id": "dev_1",
+            "connection_state": "active_online",
+            "license_state": "expired_restricted",
+            "offline_allowed": false,
+            "policy_version": 1,
+            "updated_at": Utc::now().to_rfc3339(),
+        }))
+        .unwrap();
+        reg.workspaces.push(ws_exp);
+        bus.save_fade_registry(&reg).unwrap();
+
+        let base_t = Utc.with_ymd_and_hms(2026, 6, 1, 10, 0, 0).unwrap();
+        let mut sched = PersistentWorkflowScheduler::load(bus.workflow_schedules_path()).unwrap();
+        sched
+            .upsert_schedule(
+                "sch_org_exp".into(),
+                "org_exp".into(),
+                "".into(),
+                "wf_org".into(),
+                "rev1".into(),
+                "* * * * *",
+                "UTC",
+                MisfirePolicy::CatchupOnce,
+                ConcurrencyPolicy::Skip,
+                true,
+                base_t,
+            )
+            .unwrap();
+        sched
+            .upsert_schedule(
+                "sch_pers_ok".into(),
+                PERSONAL_WORKSPACE_ID.into(),
+                "".into(),
+                "wf_pers".into(),
+                "rev1".into(),
+                "* * * * *",
+                "UTC",
+                MisfirePolicy::CatchupOnce,
+                ConcurrencyPolicy::Skip,
+                true,
+                base_t,
+            )
+            .unwrap();
+        drop(sched);
+
+        // Also seed an enabled backup plan in `org_exp`
+        let store_dir = bus.v2_store_dir_for_ws("org_exp").unwrap();
+        let plans_file = store_dir.join("backup-plans.json");
+        let plan: BackupPlanRecord = serde_json::from_value(serde_json::json!({
+            "plan_id": "bplan_exp",
+            "workspace_id": "org_exp",
+            "name": "Org Plan",
+            "scope": "workspace",
+            "target_provider": BackupProviderKind::Oss,
+            "endpoint": "http://127.0.0.1:9",
+            "bucket_or_root": "b",
+            "schedule_cron": "* * * * *",
+            "retention_count": 3,
+            "encrypt": false,
+            "enabled": true,
+            "ownership_scope": "org_escrowed",
+            "created_at": Utc::now().to_rfc3339(),
+            "updated_at": Utc::now().to_rfc3339(),
+        }))
+        .unwrap();
+        atomic_write_json(&plans_file, &vec![plan]).unwrap();
+
+        // Pausing restricted org schedules disables BOTH org workflow schedule & org backup plan,
+        // while keeping Personal schedule enabled!
+        bus.pause_expired_or_revoked_org_schedules(&reg);
+        let reloaded = PersistentWorkflowScheduler::load(bus.workflow_schedules_path()).unwrap();
+        assert!(
+            !reloaded.get_schedule("sch_org_exp").unwrap().enabled,
+            "D19: expired org workflow schedule must be paused (enabled=false)"
+        );
+        assert!(
+            reloaded.get_schedule("sch_pers_ok").unwrap().enabled,
+            "Personal workflow schedule must remain enabled"
+        );
+        let plans_after: Vec<BackupPlanRecord> = read_json_vec(&plans_file).unwrap();
+        assert!(
+            !plans_after[0].enabled,
+            "D19: expired org backup plan must be paused (enabled=false)"
+        );
+
+        // Renewing license does NOT auto-re-enable the paused schedule!
+        reg.workspaces
+            .iter_mut()
+            .find(|w| w.workspace_id == "org_exp")
+            .unwrap()
+            .license_state = FadeLicenseState::Active;
+        bus.save_fade_registry(&reg).unwrap();
+        bus.pause_expired_or_revoked_org_schedules(&reg);
+        let reloaded_after_renew =
+            PersistentWorkflowScheduler::load(bus.workflow_schedules_path()).unwrap();
+        assert!(
+            !reloaded_after_renew.get_schedule("sch_org_exp").unwrap().enabled,
+            "D19: license renewal must NOT auto-restart previously paused org schedule"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -257,6 +257,14 @@ pub fn audit_container_blueprint(
     compose_or_spec: &str,
     dockerfile: Option<&str>,
 ) -> (bool, Vec<ContainerSecurityFinding>, Vec<String>) {
+    audit_container_blueprint_in_dir(compose_or_spec, dockerfile, None)
+}
+
+fn audit_container_blueprint_in_dir(
+    compose_or_spec: &str,
+    dockerfile: Option<&str>,
+    project_root: Option<&Path>,
+) -> (bool, Vec<ContainerSecurityFinding>, Vec<String>) {
     let mut findings = Vec::new();
     let lower = compose_or_spec.to_lowercase();
 
@@ -299,7 +307,8 @@ pub fn audit_container_blueprint(
         });
     }
     if !compose_or_spec.trim().is_empty()
-        && let Err(h03_err) = wpmmcc_recipe_parser::validate_compose_file_text(compose_or_spec, None)
+        && let Err(h03_err) =
+            wpmmcc_env_providers::validate_compose_file_strict(compose_or_spec, project_root)
     {
         let msg = h03_err.to_string();
         let msg_l = msg.to_ascii_lowercase();
@@ -4220,7 +4229,9 @@ impl CommandBus {
                     crate::fade_runtime::compose_app::VerifiedOssComposeSpec,
                 > = None;
 
+                let mut probe_root: Option<PathBuf> = None;
                 if p.exists() && p.is_dir() {
+                    probe_root = Some(fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
                     for cname in ["docker-compose.yml", "docker-compose.yaml", "compose.yml", "compose.yaml"] {
                         if p.join(cname).is_file() {
                             probe_tier = "L1_compose".to_string();
@@ -4332,8 +4343,11 @@ impl CommandBus {
                     }
                 }
 
-                let (passed_sec, findings, _) =
-                    audit_container_blueprint(&compose_content, df_content.as_deref());
+                let (passed_sec, findings, _) = audit_container_blueprint_in_dir(
+                    &compose_content,
+                    df_content.as_deref(),
+                    probe_root.as_deref(),
+                );
                 let repo_name = target
                     .trim_end_matches('/')
                     .trim_end_matches(".git")
@@ -5589,6 +5603,44 @@ impl CommandBus {
                 filter_target_id,
             } => {
                 let mut items: Vec<AdeTaskAssignment> = read_json_vec(&ade_tasks_file)?;
+                if let CallerContext::AgentMcp {
+                    session_project_id, ..
+                } = caller
+                    && (project_dir.is_some() || session_project_id.is_some())
+                {
+                    let bound_dir = project_dir.map(|d| {
+                        fs::canonicalize(d).unwrap_or_else(|_| d.to_path_buf())
+                    });
+                    let bound_pid = session_project_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                        .or_else(|| {
+                            project_dir.and_then(|d| {
+                                crate::read_json_optional::<WpmmccProject>(&d.join("wpmmcc.json"))
+                                    .map(|p| p.project_id)
+                            })
+                        });
+                    items.retain(|i| {
+                        if i.scope_kind != "project" {
+                            return false;
+                        }
+                        let raw_dir = i.project_dir.trim();
+                        if raw_dir.is_empty() {
+                            return false;
+                        }
+                        let dir_match = bound_dir.as_ref().is_none_or(|bd| {
+                            let item_dir = fs::canonicalize(raw_dir)
+                                .unwrap_or_else(|_| PathBuf::from(raw_dir));
+                            &item_dir == bd
+                        });
+                        let pid_match = bound_pid
+                            .as_deref()
+                            .is_none_or(|bp| !i.project_id.trim().is_empty() && i.project_id == bp);
+                        dir_match && pid_match
+                    });
+                }
                 if let Some(pid) = filter_project_id.as_deref().filter(|s| !s.trim().is_empty()) {
                     items.retain(|i| i.project_id == pid.trim());
                 }
@@ -6759,8 +6811,16 @@ impl CommandBus {
                     "oss" => "oss",
                     _ => "local",
                 };
+                let active_ws_id = self
+                    .load_fade_registry()
+                    .map(|r| r.active_workspace_id)
+                    .unwrap_or_else(|_| PERSONAL_WORKSPACE_ID.to_string());
                 let source_root = if sc == "application" {
-                    self.profile.data_dir.clone()
+                    if active_ws_id != PERSONAL_WORKSPACE_ID {
+                        self.fade_workspace_dir(&active_ws_id)
+                    } else {
+                        self.profile.data_dir.clone()
+                    }
                 } else if let Some(d) = target_project_dir.as_deref().filter(|s| !s.trim().is_empty()) {
                     PathBuf::from(d)
                 } else if let Some(pd) = project_dir {
@@ -6784,10 +6844,6 @@ impl CommandBus {
                         None,
                     )?;
                 }
-                let active_ws_id = self
-                    .load_fade_registry()
-                    .map(|r| r.active_workspace_id)
-                    .unwrap_or_else(|_| PERSONAL_WORKSPACE_ID.to_string());
 
                 let backups_dir = self.membership_backups_dir();
                 fs::create_dir_all(&backups_dir)
@@ -6795,11 +6851,8 @@ impl CommandBus {
                 let bid = format!("bak_{}", &Uuid::new_v4().simple().to_string()[..12]);
                 let archive_file = backups_dir.join(format!("{bid}-{sc}.tar.zst"));
 
-                let protected_exclusions: Vec<PathBuf> = if active_ws_id == PERSONAL_WORKSPACE_ID {
-                    self.collect_channel_protected_backup_exclusions()
-                } else {
-                    Vec::new()
-                };
+                let protected_exclusions: Vec<PathBuf> =
+                    self.collect_protected_backup_exclusions_for_workspace(&active_ws_id);
                 // T2-9 (REQ-31): Use the unified unlimited-depth, fail-closed archiver with exact
                 // root-relative exclusions and embedded self-describing manifest.
                 let strict_res = crate::backup_crypto::archive_tar_zst_directory_strict(

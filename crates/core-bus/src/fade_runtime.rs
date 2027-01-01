@@ -3343,29 +3343,56 @@ impl CommandBus {
         }
     }
 
-    /// Collect channel-origin directories that must be excluded from personal global/local backups
-    /// (`docs/02` §8, M7-02):
-    /// 1. All channel workspace runtime-sync project caches (`fade/workspaces/<org_ws>/projects`);
-    /// 2. Personal working copies (`channel_origin.is_some()`) lacking explicit export authorization.
-    pub(crate) fn collect_channel_protected_backup_exclusions(&self) -> Vec<PathBuf> {
+    /// Collect protected directories and live profile files that must be excluded from backups
+    /// for `active_ws_id` (`REQ-31` rule 1 / `REQ-17` rule 3 / `D23` / `Q05` / `DEFECT-R2-02`):
+    /// 1. Every workspace directory under `fade/workspaces/` other than `active_ws_id` (entire dir,
+    ///    including `partition_state.json`, `v2-state/`, `projects/`, `channel-runtime-cache/`);
+    /// 2. In Organization workspaces: `<active_ws>/channel-runtime-cache/`, non-exportable projects,
+    ///    profile-global `fade/workspaces_registry.json`, `control.sqlite*`, and personal projects;
+    /// 3. In Personal workspace: all organization workspace partitions plus any personal working copy
+    ///    (`channel_origin.is_some()`) lacking explicit per-project export authorization.
+    pub(crate) fn collect_protected_backup_exclusions_for_workspace(
+        &self,
+        active_ws_id: &str,
+    ) -> Vec<PathBuf> {
         let mut out = Vec::new();
+        let mut push_unique = |p: PathBuf| {
+            if !out.contains(&p) {
+                out.push(p);
+            }
+        };
+
+        // Never pack live profile secrets, daemon state, or lockfiles into any backup scope.
+        for name in [
+            "l3-ticket.key",
+            "daemon.json",
+            "owner.lock",
+            "secrets-vault.json",
+            "secrets-vault.json.lock",
+        ] {
+            push_unique(self.profile.data_dir.join(name));
+        }
+        if active_ws_id != PERSONAL_WORKSPACE_ID {
+            push_unique(self.fade_root_dir().join("workspaces_registry.json"));
+            for db_name in ["control.sqlite", "control.sqlite-wal", "control.sqlite-shm"] {
+                push_unique(self.profile.data_dir.join(db_name));
+            }
+        }
+
         let workspaces_dir = self.fade_root_dir().join("workspaces");
         if let Ok(entries) = fs::read_dir(&workspaces_dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
-                if path.is_dir()
-                    && entry
-                        .file_name()
-                        .to_str()
-                        .is_some_and(|name| name != PERSONAL_WORKSPACE_ID)
-                {
-                    let proj_dir = path.join("projects");
-                    if proj_dir.exists() {
-                        out.push(proj_dir);
-                    }
-                    let rt_cache = path.join("channel-runtime-cache");
-                    if rt_cache.exists() {
-                        out.push(rt_cache);
+                if path.is_dir() {
+                    let name = entry.file_name();
+                    let name_str = name.to_string_lossy();
+                    if name_str != active_ws_id {
+                        push_unique(path);
+                    } else if active_ws_id != PERSONAL_WORKSPACE_ID {
+                        let rt_cache = path.join("channel-runtime-cache");
+                        if rt_cache.exists() {
+                            push_unique(rt_cache);
+                        }
                     }
                 }
             }
@@ -3374,10 +3401,25 @@ impl CommandBus {
             return out;
         };
         for ws in &reg.workspaces {
-            if ws.workspace_type == FadeWorkspaceType::Organization {
-                let p = self.fade_workspace_dir(&ws.workspace_id).join("projects");
-                if !out.contains(&p) {
-                    out.push(p);
+            let ws_dir = self.fade_workspace_dir(&ws.workspace_id);
+            if ws.workspace_id != active_ws_id {
+                push_unique(ws_dir);
+            } else if ws.workspace_type == FadeWorkspaceType::Organization {
+                push_unique(ws_dir.join("channel-runtime-cache"));
+                let part = self
+                    .load_workspace_partition(&ws.workspace_id)
+                    .unwrap_or_default();
+                let member_grant = reg.member_grants.get(&ws.workspace_id);
+                for p in &part.projects {
+                    let member_can_export = member_grant.is_some_and(|m| {
+                        m.status == "active"
+                            && m.has_action(FadeAction::ProjectExport)
+                            && m.export_authorized_project_ids.contains(&p.envelope.asset_id)
+                            && (m.is_owner() || m.granted_project_ids.contains(&p.envelope.asset_id))
+                    });
+                    if !p.envelope.export_allowed || p.envelope.remote_only || !member_can_export {
+                        push_unique(PathBuf::from(&p.project_dir));
+                    }
                 }
             }
         }
@@ -3385,6 +3427,10 @@ impl CommandBus {
             .load_workspace_partition(PERSONAL_WORKSPACE_ID)
             .unwrap_or_default();
         for p in &personal_part.projects {
+            if active_ws_id != PERSONAL_WORKSPACE_ID {
+                push_unique(PathBuf::from(&p.project_dir));
+                continue;
+            }
             let Some(origin) = p.channel_origin.as_ref() else {
                 continue;
             };
@@ -3417,7 +3463,7 @@ impl CommandBus {
                 || !ws_ok
                 || !member_ok
             {
-                out.push(PathBuf::from(&p.project_dir));
+                push_unique(PathBuf::from(&p.project_dir));
             }
         }
         out
@@ -3434,11 +3480,63 @@ impl CommandBus {
         let reg = self.load_fade_registry()?;
         let canonical_target = fs::canonicalize(target_dir).unwrap_or_else(|_| target_dir.to_path_buf());
 
-        // 1. Check whether target_dir belongs to ANY organization workspace partition on disk
+        // 0. Reject target directories that equal or are ancestors of profile `data_dir` or `fade/`
+        // (prevents parent-directory bypass packing other workspaces, personal space, or live keys).
+        let canon_data_dir =
+            fs::canonicalize(&self.profile.data_dir).unwrap_or_else(|_| self.profile.data_dir.clone());
+        let fade_root = self.fade_root_dir();
+        let canon_fade_root = fs::canonicalize(&fade_root).unwrap_or(fade_root);
+        if canon_data_dir.starts_with(&canonical_target)
+            || canon_fade_root.starts_with(&canonical_target)
+        {
+            return Err(fade_err(
+                ErrorCode::AuthScopeViolation,
+                "跨工作空间导出拦截: 禁止对应用数据目录或其父目录执行项目级打包或备份",
+                "请明确指定单一已授权项目目录，不可包含工作空间根目录或全局凭证目录。",
+            ));
+        }
+
+        // 1. Check whether target_dir belongs to or encloses ANY workspace partition on disk
         for w in &reg.workspaces {
+            let ws_root = self.fade_workspace_dir(&w.workspace_id);
+            let canon_ws_root = fs::canonicalize(&ws_root).unwrap_or(ws_root);
+            if canon_ws_root.starts_with(&canonical_target) {
+                return Err(fade_err(
+                    ErrorCode::AuthScopeViolation,
+                    format!(
+                        "跨工作空间导出拦截: 目标目录包含受保护工作空间 `{}` 的根目录，禁止越界打包或备份",
+                        w.workspace_id
+                    ),
+                    "请明确指定具体已授权项目子目录。",
+                ));
+            }
+            if w.workspace_type == FadeWorkspaceType::Personal {
+                if reg.active_workspace_id != PERSONAL_WORKSPACE_ID
+                    && canonical_target.starts_with(&canon_ws_root)
+                {
+                    return Err(fade_err(
+                        ErrorCode::AuthScopeViolation,
+                        format!(
+                            "跨工作空间导出拦截: 禁止从频道空间 `{}` 打包或备份个人空间目录",
+                            reg.active_workspace_id
+                        ),
+                        "请先切换至个人空间后再执行个人项目备份。",
+                    ));
+                }
+                continue;
+            }
             if w.workspace_type == FadeWorkspaceType::Organization {
-                let ws_root = self.fade_workspace_dir(&w.workspace_id);
-                let canon_ws_root = fs::canonicalize(&ws_root).unwrap_or(ws_root);
+                let rt_cache = canon_ws_root.join("channel-runtime-cache");
+                if canonical_target.starts_with(&rt_cache) {
+                    return Err(fade_err(
+                        ErrorCode::AuthScopeViolation,
+                        format!(
+                            "频道运行缓存导出拦截: 禁止打包或备份频道 `{}` 的 channel-runtime-cache 目录",
+                            w.workspace_id
+                        ),
+                        "运行缓存仅供本地执行使用，禁止纳入备份或导出。",
+                    ));
+                }
                 let part = self.load_workspace_partition(&w.workspace_id).unwrap_or_default();
                 let matched_proj = part.projects.iter().find(|p| {
                     let p_path = PathBuf::from(&p.project_dir);
@@ -3479,14 +3577,15 @@ impl CommandBus {
         }
 
         // 1.5 Working copies carrying channel origin metadata never enter personal backup/export
-        // unless the channel member has explicit per-project export authorization and valid access.
+        // (nor may an ancestor directory enclosing them be backed up!) unless the channel member
+        // has explicit per-project export authorization and valid access.
         let personal_part = self.load_workspace_partition(PERSONAL_WORKSPACE_ID).unwrap_or_default();
         if let Some(wc) = personal_part.projects.iter().find(|p| {
             p.channel_origin.is_some()
                 && {
                     let p_path = PathBuf::from(&p.project_dir);
                     let canon_p = fs::canonicalize(&p_path).unwrap_or(p_path);
-                    canonical_target.starts_with(&canon_p)
+                    canonical_target.starts_with(&canon_p) || canon_p.starts_with(&canonical_target)
                 }
         }) && let Some(origin) = wc.channel_origin.as_ref() {
             let ws_ok = reg.workspaces.iter().find(|w| w.workspace_id == origin.channel_workspace_id).is_some_and(|w| {

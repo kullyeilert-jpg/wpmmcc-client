@@ -864,3 +864,656 @@ async fn fade10_ade_concurrent_claim_cross_project_progress_submit_and_workspace
     assert!(ok_sub.ok, "{:?}", ok_sub.error);
     assert_eq!(ok_sub.data.unwrap()["assignment"]["status"], "review_needed");
 }
+
+#[tokio::test]
+async fn ta01_1_2_3_project_flows_actor_attempt_accepted_and_rework_invariants() {
+    let dir = TempDir::new("ta01-flows");
+    let home = dir.0.join("home");
+    let proj = dir.0.join("proj-a");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&proj).unwrap();
+
+    let cfg = ProfileConfig::resolve_with_home(&home, Some("ta01f"));
+    let bus = CommandBus::new(cfg);
+    let init = bus
+        .dispatch(
+            &CallerContext::HumanUi,
+            None,
+            CommandRequest::ProjectInit {
+                dir: proj.to_string_lossy().to_string(),
+                name: "TA01 Flows".into(),
+                profile: ProjectProfile::Web,
+                overwrite: false,
+            },
+        )
+        .await;
+    assert!(init.ok, "{:?}", init.error);
+    let pid = init
+        .project_id
+        .clone()
+        .or_else(|| init.data.as_ref().and_then(|d| d["project_id"].as_str().map(str::to_string)))
+        .unwrap();
+
+    assert!(
+        bus.dispatch(
+            &CallerContext::HumanUi,
+            Some(&proj),
+            CommandRequest::BoardFlowUpsert {
+                flow: reconcile_flow(3),
+                set_active: true,
+            },
+        )
+        .await
+        .ok
+    );
+
+    let mcp_a = CallerContext::AgentMcp {
+        session_project_id: Some(pid.clone()),
+        session_id: "agent-alpha".into(),
+    };
+    let mcp_b = CallerContext::AgentMcp {
+        session_project_id: Some(pid.clone()),
+        session_id: "agent-beta".into(),
+    };
+
+    // Card 1: TA01-1 cross-actor hijack & attempt=999 jump
+    let reg1 = bus
+        .dispatch(
+            &mcp_a,
+            Some(&proj),
+            CommandRequest::BoardRegisterExternal {
+                external_ref: "ta01-c1".into(),
+                source_adapter: "claude-code".into(),
+                title: "TA01 Card 1".into(),
+                column: BoardColumn::Todo,
+                note: None,
+                claimed_by: None,
+                flow_id: None,
+                flow_version: None,
+            },
+        )
+        .await;
+    assert!(reg1.ok, "{:?}", reg1.error);
+    let c1 = reg1.data.unwrap()["card_id"].as_str().unwrap().to_string();
+
+    // Human directly completes human-owned `sample` with explicit artifact
+    assert!(
+        bus.dispatch(
+            &CallerContext::HumanUi,
+            Some(&proj),
+            CommandRequest::BoardFlowNodeAction {
+                card_id: c1.clone(),
+                node_id: "sample".into(),
+                action: "accept".into(),
+                event_id: Some("e-s1".into()),
+                attempt: None,
+                artifact_ref: Some("fix-1".into()),
+                proof_summary: None,
+                note: None,
+                expected_revision: None,
+            },
+        )
+        .await
+        .ok
+    );
+
+    // `check` is not_ready -> block must fail
+    let blk_not_ready = bus
+        .dispatch(
+            &mcp_a,
+            Some(&proj),
+            CommandRequest::BoardFlowNodeAction {
+                card_id: c1.clone(),
+                node_id: "check".into(),
+                action: "block".into(),
+                event_id: Some("e-blk-nr".into()),
+                attempt: None,
+                artifact_ref: None,
+                proof_summary: None,
+                note: Some("too early".into()),
+                expected_revision: None,
+            },
+        )
+        .await;
+    assert!(!blk_not_ready.ok, "block on not_ready node must fail");
+
+    // Agent A claims `rule` (attempt 1)
+    assert!(
+        bus.dispatch(
+            &mcp_a,
+            Some(&proj),
+            CommandRequest::BoardFlowNodeAction {
+                card_id: c1.clone(),
+                node_id: "rule".into(),
+                action: "claim".into(),
+                event_id: Some("e-claim-a".into()),
+                attempt: None,
+                artifact_ref: None,
+                proof_summary: None,
+                note: None,
+                expected_revision: None,
+            },
+        )
+        .await
+        .ok
+    );
+
+    // Non-claimer Agent B tries submit(attempt=999) and block -> BOTH must fail
+    let hijack_sub = bus
+        .dispatch(
+            &mcp_b,
+            Some(&proj),
+            CommandRequest::BoardFlowNodeAction {
+                card_id: c1.clone(),
+                node_id: "rule".into(),
+                action: "submit".into(),
+                event_id: Some("e-hijack-sub".into()),
+                attempt: Some(999),
+                artifact_ref: Some("poison-v999".into()),
+                proof_summary: None,
+                note: None,
+                expected_revision: None,
+            },
+        )
+        .await;
+    assert!(!hijack_sub.ok, "non-claimer submit must be rejected");
+
+    let hijack_blk = bus
+        .dispatch(
+            &mcp_b,
+            Some(&proj),
+            CommandRequest::BoardFlowNodeAction {
+                card_id: c1.clone(),
+                node_id: "rule".into(),
+                action: "block".into(),
+                event_id: Some("e-hijack-blk".into()),
+                attempt: None,
+                artifact_ref: None,
+                proof_summary: None,
+                note: Some("sabotage".into()),
+                expected_revision: None,
+            },
+        )
+        .await;
+    assert!(!hijack_blk.ok, "non-claimer block on in_progress node must be rejected");
+
+    // Even the legitimate claimer Agent A cannot jump attempt to 999
+    let jump_att = bus
+        .dispatch(
+            &mcp_a,
+            Some(&proj),
+            CommandRequest::BoardFlowNodeAction {
+                card_id: c1.clone(),
+                node_id: "rule".into(),
+                action: "submit".into(),
+                event_id: Some("e-jump-999".into()),
+                attempt: Some(999),
+                artifact_ref: Some("jump-v999".into()),
+                proof_summary: None,
+                note: None,
+                expected_revision: None,
+            },
+        )
+        .await;
+    assert!(!jump_att.ok, "attempt jump past current_attempt+1 must be rejected");
+    assert_eq!(jump_att.error.unwrap().code, ErrorCode::VersionConflict);
+
+    // Agent A's legitimate attempt=1 submit succeeds cleanly!
+    let legit_sub = bus
+        .dispatch(
+            &mcp_a,
+            Some(&proj),
+            CommandRequest::BoardFlowNodeAction {
+                card_id: c1.clone(),
+                node_id: "rule".into(),
+                action: "submit".into(),
+                event_id: Some("e-legit-1".into()),
+                attempt: Some(1),
+                artifact_ref: Some("legit-v1".into()),
+                proof_summary: Some("proof-v1".into()),
+                note: None,
+                expected_revision: None,
+            },
+        )
+        .await;
+    assert!(legit_sub.ok, "legit claimer submit failed: {:?}", legit_sub.error);
+    let c1_after: BoardCard = serde_json::from_value(legit_sub.data.unwrap()["card"].clone()).unwrap();
+    assert_eq!(c1_after.node_states["rule"].artifact_ref.as_deref(), Some("legit-v1"));
+    assert_eq!(c1_after.node_states["rule"].current_attempt, 1);
+
+    // Human accepts `rule` -> TA01-2: MCP submit & block on accepted nodes MUST fail
+    assert!(
+        bus.dispatch(
+            &CallerContext::HumanUi,
+            Some(&proj),
+            CommandRequest::BoardFlowNodeAction {
+                card_id: c1.clone(),
+                node_id: "rule".into(),
+                action: "accept".into(),
+                event_id: Some("e-acc-rule".into()),
+                attempt: None,
+                artifact_ref: Some("legit-v1".into()),
+                proof_summary: None,
+                note: None,
+                expected_revision: None,
+            },
+        )
+        .await
+        .ok
+    );
+    let sub_accepted = bus
+        .dispatch(
+            &mcp_b,
+            Some(&proj),
+            CommandRequest::BoardFlowNodeAction {
+                card_id: c1.clone(),
+                node_id: "rule".into(),
+                action: "submit".into(),
+                event_id: Some("e-sub-acc".into()),
+                attempt: Some(2),
+                artifact_ref: Some("revert-rule".into()),
+                proof_summary: None,
+                note: None,
+                expected_revision: None,
+            },
+        )
+        .await;
+    assert!(!sub_accepted.ok, "MCP submit on already human-accepted node must fail");
+
+    let blk_accepted = bus
+        .dispatch(
+            &mcp_b,
+            Some(&proj),
+            CommandRequest::BoardFlowNodeAction {
+                card_id: c1.clone(),
+                node_id: "sample".into(),
+                action: "block".into(),
+                event_id: Some("e-blk-acc".into()),
+                attempt: None,
+                artifact_ref: None,
+                proof_summary: None,
+                note: Some("revert-sample".into()),
+                expected_revision: None,
+            },
+        )
+        .await;
+    assert!(!blk_accepted.ok, "MCP block on already human-accepted node must fail");
+
+    // TA01-3: Complete detail + check, then rework `rule` -> stale artifact_ref & proof_summary
+    // MUST be cleared on `rule` and downstream `check`, and accepting `check` without fresh
+    // resubmit MUST fail!
+    assert!(
+        bus.dispatch(
+            &CallerContext::HumanUi,
+            Some(&proj),
+            CommandRequest::BoardFlowNodeAction {
+                card_id: c1.clone(),
+                node_id: "detail".into(),
+                action: "accept".into(),
+                event_id: Some("e-acc-detail".into()),
+                attempt: None,
+                artifact_ref: Some("detail-v1".into()),
+                proof_summary: None,
+                note: None,
+                expected_revision: None,
+            },
+        )
+        .await
+        .ok
+    );
+    assert!(
+        bus.dispatch(
+            &CallerContext::HumanUi,
+            Some(&proj),
+            CommandRequest::BoardFlowNodeAction {
+                card_id: c1.clone(),
+                node_id: "check".into(),
+                action: "submit".into(),
+                event_id: Some("e-sub-chk1".into()),
+                attempt: Some(1),
+                artifact_ref: Some("stale-check-v1".into()),
+                proof_summary: Some("stale-proof-v1".into()),
+                note: None,
+                expected_revision: None,
+            },
+        )
+        .await
+        .ok
+    );
+    assert!(
+        bus.dispatch(
+            &CallerContext::HumanUi,
+            Some(&proj),
+            CommandRequest::BoardFlowNodeAction {
+                card_id: c1.clone(),
+                node_id: "check".into(),
+                action: "accept".into(),
+                event_id: Some("e-acc-chk1".into()),
+                attempt: None,
+                artifact_ref: Some("stale-check-v1".into()),
+                proof_summary: None,
+                note: None,
+                expected_revision: None,
+            },
+        )
+        .await
+        .ok
+    );
+
+    let rw = bus
+        .dispatch(
+            &CallerContext::HumanUi,
+            Some(&proj),
+            CommandRequest::BoardFlowNodeAction {
+                card_id: c1.clone(),
+                node_id: "rule".into(),
+                action: "reject".into(),
+                event_id: Some("e-rw-rule".into()),
+                attempt: None,
+                artifact_ref: None,
+                proof_summary: None,
+                note: Some("rework rule".into()),
+                expected_revision: None,
+            },
+        )
+        .await;
+    assert!(rw.ok, "{:?}", rw.error);
+    let c1_rw: BoardCard = serde_json::from_value(rw.data.unwrap()["card"].clone()).unwrap();
+    assert_eq!(c1_rw.node_states["rule"].artifact_ref, None, "reworked rule must clear stale artifact_ref");
+    assert_eq!(c1_rw.node_states["rule"].proof_summary, None, "reworked rule must clear stale proof_summary");
+    assert_eq!(c1_rw.node_states["check"].artifact_ref, None, "downstream check must clear stale artifact_ref");
+    assert_eq!(c1_rw.node_states["check"].proof_summary, None, "downstream check must clear stale proof_summary");
+    assert!(!c1_rw.node_states["rule"].attempts.is_empty(), "attempts history must be preserved");
+    assert_eq!(c1_rw.node_states["detail"].status, "accepted");
+    assert_eq!(c1_rw.node_states["detail"].artifact_ref.as_deref(), Some("detail-v1"));
+
+    // Resubmit & accept rule v2 -> check becomes ready, but accept WITHOUT resubmit must fail!
+    assert!(
+        bus.dispatch(
+            &CallerContext::HumanUi,
+            Some(&proj),
+            CommandRequest::BoardFlowNodeAction {
+                card_id: c1.clone(),
+                node_id: "rule".into(),
+                action: "submit".into(),
+                event_id: Some("e-sub-r2".into()),
+                attempt: None,
+                artifact_ref: Some("rule-v2".into()),
+                proof_summary: Some("proof-v2".into()),
+                note: None,
+                expected_revision: None,
+            },
+        )
+        .await
+        .ok
+    );
+    assert!(
+        bus.dispatch(
+            &CallerContext::HumanUi,
+            Some(&proj),
+            CommandRequest::BoardFlowNodeAction {
+                card_id: c1.clone(),
+                node_id: "rule".into(),
+                action: "accept".into(),
+                event_id: Some("e-acc-r2".into()),
+                attempt: None,
+                artifact_ref: Some("rule-v2".into()),
+                proof_summary: None,
+                note: None,
+                expected_revision: None,
+            },
+        )
+        .await
+        .ok
+    );
+    let accept_unsubmitted_check = bus
+        .dispatch(
+            &CallerContext::HumanUi,
+            Some(&proj),
+            CommandRequest::BoardFlowNodeAction {
+                card_id: c1.clone(),
+                node_id: "check".into(),
+                action: "accept".into(),
+                event_id: Some("e-acc-stale-chk".into()),
+                attempt: None,
+                artifact_ref: None,
+                proof_summary: None,
+                note: None,
+                expected_revision: None,
+            },
+        )
+        .await;
+    assert!(
+        !accept_unsubmitted_check.ok,
+        "accept on unsubmitted runner node check after rework must fail"
+    );
+
+    // Fresh submit + accept on check succeeds cleanly
+    assert!(
+        bus.dispatch(
+            &CallerContext::HumanUi,
+            Some(&proj),
+            CommandRequest::BoardFlowNodeAction {
+                card_id: c1.clone(),
+                node_id: "check".into(),
+                action: "submit".into(),
+                event_id: Some("e-sub-chk2".into()),
+                attempt: None,
+                artifact_ref: Some("fresh-check-v2".into()),
+                proof_summary: Some("fresh-proof-v2".into()),
+                note: None,
+                expected_revision: None,
+            },
+        )
+        .await
+        .ok
+    );
+    assert!(
+        bus.dispatch(
+            &CallerContext::HumanUi,
+            Some(&proj),
+            CommandRequest::BoardFlowNodeAction {
+                card_id: c1.clone(),
+                node_id: "check".into(),
+                action: "accept".into(),
+                event_id: Some("e-acc-chk2".into()),
+                attempt: None,
+                artifact_ref: Some("fresh-check-v2".into()),
+                proof_summary: None,
+                note: None,
+                expected_revision: None,
+            },
+        )
+        .await
+        .ok
+    );
+}
+
+#[tokio::test]
+async fn ta01_4_project_bound_mcp_ade_list_and_container_scope_isolation() {
+    let dir = TempDir::new("ta01-ade-scope");
+    let home = dir.0.join("home");
+    let proj_a = dir.0.join("proj-a");
+    let proj_b = dir.0.join("proj-b");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&proj_a).unwrap();
+    fs::create_dir_all(&proj_b).unwrap();
+
+    let cfg = ProfileConfig::resolve_with_home(&home, Some("ta01s"));
+    let store_dir = cfg.data_dir.join("v2-state");
+    let bus = CommandBus::new(cfg);
+
+    let mut pids = Vec::new();
+    for (p, name) in [(&proj_a, "Proj A"), (&proj_b, "Proj B Secret")] {
+        let init = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::ProjectInit {
+                    dir: p.to_string_lossy().to_string(),
+                    name: name.into(),
+                    profile: ProjectProfile::Web,
+                    overwrite: false,
+                },
+            )
+            .await;
+        assert!(init.ok, "{:?}", init.error);
+        let pid = init
+            .project_id
+            .clone()
+            .or_else(|| init.data.as_ref().and_then(|d| d["project_id"].as_str().map(str::to_string)))
+            .unwrap();
+        pids.push(pid);
+    }
+    let (pid_a, pid_b) = (pids[0].clone(), pids[1].clone());
+
+    fs::create_dir_all(&store_dir).unwrap();
+    let doc_a = proj_a.join(".wpmmcc-dev/tasks/ade_a.md");
+    let doc_b = proj_b.join(".wpmmcc-dev/tasks/ade_b.md");
+    let doc_cnt = store_dir.join("ade_cnt.md");
+    fs::create_dir_all(doc_a.parent().unwrap()).unwrap();
+    fs::create_dir_all(doc_b.parent().unwrap()).unwrap();
+    let assignments: Vec<AdeTaskAssignment> = serde_json::from_value(serde_json::json!([
+        {
+            "assignment_id": "ade_proj_a",
+            "scope_kind": "project",
+            "target_id": pid_a,
+            "project_id": pid_a,
+            "project_dir": proj_a.to_string_lossy().to_string(),
+            "item_kind": "board_task",
+            "item_id": "PA-1",
+            "title": "Project A Task",
+            "assigned_agent_id": "claude-code",
+            "execution_rules": "",
+            "status": "assigned",
+            "diff_patch": "",
+            "task_doc_path": doc_a.to_string_lossy().to_string(),
+            "interactions": [],
+            "workspace_id": "personal",
+            "updated_at": "2027-01-01T00:00:00Z"
+        },
+        {
+            "assignment_id": "ade_proj_b",
+            "scope_kind": "project",
+            "target_id": pid_b,
+            "project_id": pid_b,
+            "project_dir": proj_b.to_string_lossy().to_string(),
+            "item_kind": "board_task",
+            "item_id": "PB-SECRET",
+            "title": "Project B Secret Task",
+            "assigned_agent_id": "claude-code",
+            "execution_rules": "",
+            "status": "assigned",
+            "diff_patch": "",
+            "task_doc_path": doc_b.to_string_lossy().to_string(),
+            "interactions": [],
+            "workspace_id": "personal",
+            "updated_at": "2027-01-01T00:00:00Z"
+        },
+        {
+            "assignment_id": "ade_cnt_global",
+            "scope_kind": "container",
+            "target_id": "ctr_ops_1",
+            "container_id": "ctr_ops_1",
+            "project_id": "",
+            "project_dir": "",
+            "item_kind": "container_task",
+            "item_id": "CNT-GLOBAL",
+            "title": "Workspace Container Task",
+            "assigned_agent_id": "claude-code",
+            "execution_rules": "",
+            "status": "assigned",
+            "diff_patch": "",
+            "task_doc_path": doc_cnt.to_string_lossy().to_string(),
+            "interactions": [],
+            "workspace_id": "personal",
+            "updated_at": "2027-01-01T00:00:00Z"
+        }
+    ]))
+    .unwrap();
+    fs::write(
+        store_dir.join("ade-assignments.json"),
+        serde_json::to_string_pretty(&assignments).unwrap(),
+    )
+    .unwrap();
+
+    let mcp_a = CallerContext::AgentMcp {
+        session_project_id: Some(pid_a.clone()),
+        session_id: "agent-alpha".into(),
+    };
+
+    // 1. Project-A-bound MCP ade_task_list must return ONLY Project A (zero leak of Proj B or Container)
+    let listed = bus
+        .dispatch(
+            &mcp_a,
+            Some(&proj_a),
+            CommandRequest::AdeTaskList {
+                filter_project_id: None,
+                filter_scope_kind: None,
+                filter_target_id: None,
+            },
+        )
+        .await;
+    assert!(listed.ok, "{:?}", listed.error);
+    let ids: Vec<String> = listed.data.unwrap()["assignments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["assignment_id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(ids, vec!["ade_proj_a".to_string()], "MCP list leaked cross-scope tasks: {ids:?}");
+
+    // 2. Project-bound MCP passing project_dir=None MUST NOT bypass require_agent_project
+    let no_dir_claim = bus
+        .dispatch(
+            &mcp_a,
+            None,
+            CommandRequest::AdeTaskClaim {
+                assignment_id: "ade_cnt_global".into(),
+                agent_id: "agent-alpha".into(),
+                note: Some("bypass attempt".into()),
+            },
+        )
+        .await;
+    assert!(!no_dir_claim.ok, "project-bound MCP with project_dir=None must be rejected");
+    assert_eq!(no_dir_claim.error.unwrap().code, ErrorCode::AuthScopeViolation);
+
+    // 3. Project-bound MCP claim/progress/submit on container-scoped assignment (project_dir="") MUST fail with AuthScopeViolation
+    for req in [
+        CommandRequest::AdeTaskClaim {
+            assignment_id: "ade_cnt_global".into(),
+            agent_id: "agent-alpha".into(),
+            note: Some("escape".into()),
+        },
+        CommandRequest::AdeTaskProgress {
+            assignment_id: "ade_cnt_global".into(),
+            progress_note: "escape".into(),
+            progress_pct: Some(50),
+        },
+        CommandRequest::AdeTaskSubmit {
+            assignment_id: "ade_cnt_global".into(),
+            summary: "escape".into(),
+            changed_files: vec![],
+            worktree_path: None,
+        },
+    ] {
+        let res = bus.dispatch(&mcp_a, Some(&proj_a), req).await;
+        assert!(!res.ok, "container-scoped ADE action from project-bound MCP must fail");
+        assert_eq!(res.error.unwrap().code, ErrorCode::AuthScopeViolation);
+    }
+
+    // 4. Same-project claim/progress/submit succeeds cleanly
+    assert!(
+        bus.dispatch(
+            &mcp_a,
+            Some(&proj_a),
+            CommandRequest::AdeTaskClaim {
+                assignment_id: "ade_proj_a".into(),
+                agent_id: "agent-alpha".into(),
+                note: Some("ok".into()),
+            },
+        )
+        .await
+        .ok
+    );
+}

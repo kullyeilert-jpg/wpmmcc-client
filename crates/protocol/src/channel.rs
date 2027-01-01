@@ -333,6 +333,7 @@ pub enum ChannelSyncCommandKind {
     ApplicationWithdrawn,
     DelegatedDecision,
     RevokeMembership,
+    UnbindOfficialAccount,
     HolderChanged,
     LicenseUpdated,
     FeedbackUpdated,
@@ -347,6 +348,7 @@ impl ChannelSyncCommandKind {
             Self::ApplicationWithdrawn => "application_withdrawn",
             Self::DelegatedDecision => "delegated_decision",
             Self::RevokeMembership => "revoke_membership",
+            Self::UnbindOfficialAccount => "unbind_official_account",
             Self::HolderChanged => "holder_changed",
             Self::LicenseUpdated => "license_updated",
             Self::FeedbackUpdated => "feedback_updated",
@@ -463,6 +465,12 @@ pub struct ChannelSyncResponse {
     pub commands: Vec<ChannelSyncCommand>,
     #[serde(default)]
     pub has_more: bool,
+    /// Authoritative revoked official user IDs on Portal for DR restore-set reconciliation (`DEFECT-TA03-1`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub revoked_official_user_ids: Vec<String>,
+    /// Authoritative suspended member IDs on Portal for DR restore-set reconciliation (`DEFECT-TA03-1`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suspended_member_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trace_id: Option<String>,
     pub issued_at: String,
@@ -536,6 +544,16 @@ pub struct ChannelSyncRevokeMembership {
     #[serde(default)]
     pub reason: String,
     pub requested_by_official_user_id: String,
+}
+
+/// Sent when a password-bound member unbinds their official account on Portal (`DEFECT-TA02-2`).
+/// Channel server MUST remove ONLY `source = 'password'` bindings (never application identities).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelSyncUnbindOfficialAccount {
+    pub official_user_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member_id: Option<String>,
+    pub unbound_at: String,
 }
 
 /// Sent when instance license ownership transfers; intentionally contains NO holder emails.
@@ -1109,6 +1127,8 @@ mod tests {
                 created_at: Some(now().to_rfc3339()),
             }],
             has_more: false,
+            revoked_official_user_ids: vec!["usr_revoked_1".into()],
+            suspended_member_ids: vec!["mem_susp_1".into()],
             trace_id: Some("tr_0123456789abcdef0123456789abcdef".into()),
             issued_at: now().to_rfc3339(),
             expires_at: (now() + Duration::seconds(CHANNEL_SYNC_TTL_SECS)).to_rfc3339(),
@@ -1133,6 +1153,19 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(unknown_cmd.kind, ChannelSyncCommandKind::Unknown);
+
+        let unbind_cmd: ChannelSyncCommand = serde_json::from_value(serde_json::json!({
+            "command_id": "cmd_unbind_1",
+            "kind": "unbind_official_account",
+            "data": serde_json::to_value(ChannelSyncUnbindOfficialAccount {
+                official_user_id: "usr_1".into(),
+                member_id: Some("mem_1".into()),
+                unbound_at: now().to_rfc3339(),
+            }).unwrap()
+        }))
+        .unwrap();
+        assert_eq!(unbind_cmd.kind, ChannelSyncCommandKind::UnbindOfficialAccount);
+        assert_eq!(unbind_cmd.kind.as_str(), "unbind_official_account");
 
         let unknown_evt: ChannelSyncEvent = serde_json::from_value(serde_json::json!({
             "event_id": "evt_future",

@@ -12,6 +12,11 @@ name: 6-OS Representative Template Spot-Check
           - round1
           - round2
           - round3
+      allow_offline:
+        description: "Explicitly allow offline spot-check without live GCP portal (default false = fail-closed --require-live)"
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -131,7 +136,13 @@ jobs:
           fi
 
           EXTRA_ARGS=()
-          if [ -n "${WPMMCC_LIVE_PORTAL_ORIGIN:-}" ]; then
+          if [ "${{ inputs.allow_offline }}" = "true" ]; then
+            echo "[INFO] allow_offline=true explicitly requested; running without --require-live"
+          else
+            if [ -z "${WPMMCC_LIVE_PORTAL_ORIGIN:-}" ]; then
+              echo "ERROR: WPMMCC_LIVE_PORTAL_ORIGIN secret is empty while allow_offline=false; refusing silent offline downgrade!" >&2
+              exit 1
+            fi
             EXTRA_ARGS+=(--require-live)
           fi
 

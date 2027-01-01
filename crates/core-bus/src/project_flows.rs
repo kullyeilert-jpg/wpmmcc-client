@@ -844,14 +844,45 @@ impl CommandBus {
                     .node_states
                     .get_mut(clean_nid)
                     .ok_or_else(|| invalid_params(&format!("缺少节点状态 `{clean_nid}`")))?;
-                if let Some(att_req) = attempt
-                    && st.current_attempt > 0
-                    && att_req < st.current_attempt
+                if st.status == "accepted" {
+                    return Err(CommandError {
+                        code: ErrorCode::ValidationFailed,
+                        message: format!(
+                            "NODE_ALREADY_ACCEPTED: 节点 `{clean_nid}` 已人工验收通过，禁止覆盖提交；如需返工请由人类执行 reject/rework"
+                        ),
+                        hint: "已通过人类验收的节点仅可由有权限的人类退回重做。".into(),
+                        retryable: false,
+                        trace_id: None,
+                    });
+                }
+                if st.status == "in_progress"
+                    && let Some(owner) = st.active_actor.as_deref()
+                    && owner != actor
                 {
-                    return Err(version_conflict_err(&format!(
-                        "STALE_ATTEMPT: 节点 `{clean_nid}` 已进入第 {} 次尝试，拒绝晚到的第 {att_req} 次旧尝试推进状态",
-                        st.current_attempt
-                    )));
+                    return Err(CommandError {
+                        code: ErrorCode::ResourceBusy,
+                        message: format!(
+                            "NODE_OWNED_BY_OTHER_ACTOR: 节点 `{clean_nid}` 已由 `{owner}` 认领且处理中，拒绝 `{actor}` 越权提交"
+                        ),
+                        hint: "仅当前认领执行者可提交该次尝试的产物。".into(),
+                        retryable: false,
+                        trace_id: None,
+                    });
+                }
+                if let Some(att_req) = attempt {
+                    if st.current_attempt > 0 && att_req < st.current_attempt {
+                        return Err(version_conflict_err(&format!(
+                            "STALE_ATTEMPT: 节点 `{clean_nid}` 已进入第 {} 次尝试，拒绝晚到的第 {att_req} 次旧尝试推进状态",
+                            st.current_attempt
+                        )));
+                    }
+                    let max_allowed = st.current_attempt.saturating_add(1).max(1);
+                    if att_req > max_allowed {
+                        return Err(version_conflict_err(&format!(
+                            "INVALID_ATTEMPT: 节点 `{clean_nid}` 当前尝试为 {}，拒绝跳跃提交第 {att_req} 次尝试",
+                            st.current_attempt
+                        )));
+                    }
                 }
                 if st.current_attempt == 0 {
                     st.current_attempt = attempt.unwrap_or(1).max(1);
@@ -887,6 +918,43 @@ impl CommandBus {
                     .node_states
                     .get_mut(clean_nid)
                     .ok_or_else(|| invalid_params(&format!("缺少节点状态 `{clean_nid}`")))?;
+                if st.status == "accepted" {
+                    return Err(CommandError {
+                        code: ErrorCode::ValidationFailed,
+                        message: format!(
+                            "NODE_ALREADY_ACCEPTED: 节点 `{clean_nid}` 已人工验收通过，禁止标记为受阻"
+                        ),
+                        hint: "已验收节点仅可由人类退回返工。".into(),
+                        retryable: false,
+                        trace_id: None,
+                    });
+                }
+                if st.status == "not_ready" {
+                    return Err(CommandError {
+                        code: ErrorCode::ValidationFailed,
+                        message: format!(
+                            "PREREQ_NOT_MET: 节点 `{clean_nid}` 处于 not_ready 状态，前置未满足时禁止标记为受阻"
+                        ),
+                        hint: "请等待前置节点满足后再上报节点状态。".into(),
+                        retryable: false,
+                        trace_id: None,
+                    });
+                }
+                if st.status == "in_progress"
+                    && let Some(owner) = st.active_actor.as_deref()
+                    && owner != actor
+                    && matches!(caller, CallerContext::AgentMcp { .. })
+                {
+                    return Err(CommandError {
+                        code: ErrorCode::ResourceBusy,
+                        message: format!(
+                            "NODE_OWNED_BY_OTHER_ACTOR: 节点 `{clean_nid}` 正由 `{owner}` 处理中，拒绝 `{actor}` 越权标记受阻"
+                        ),
+                        hint: "仅当前认领者或人类项目负责人可标记该节点受阻。".into(),
+                        retryable: false,
+                        trace_id: None,
+                    });
+                }
                 let att_no = st.current_attempt.max(1);
                 st.status = "blocked".to_string();
                 st.updated_at = Some(now_str.clone());
@@ -925,6 +993,32 @@ impl CommandBus {
                     .node_states
                     .get_mut(clean_nid)
                     .ok_or_else(|| invalid_params(&format!("缺少节点状态 `{clean_nid}`")))?;
+                if st.status == "accepted" {
+                    return Err(CommandError {
+                        code: ErrorCode::ValidationFailed,
+                        message: format!("NODE_ALREADY_ACCEPTED: 节点 `{clean_nid}` 已完成验收"),
+                        hint: "如需重新验收，请先执行 reject/rework 退回重做。".into(),
+                        retryable: false,
+                        trace_id: None,
+                    });
+                }
+                let is_human_direct_accept = node_def.owner.trim() == "human"
+                    && matches!(st.status.as_str(), "ready" | "in_progress")
+                    && clean_artifact.is_some();
+                if !matches!(st.status.as_str(), "pending_accept" | "submitted")
+                    && !is_human_direct_accept
+                {
+                    return Err(CommandError {
+                        code: ErrorCode::ValidationFailed,
+                        message: format!(
+                            "NODE_NOT_SUBMITTED: 节点 `{clean_nid}` 当前状态为 `{}`，尚未提交有效产物，拒绝直接验收",
+                            st.status
+                        ),
+                        hint: "请先提交新的节点产物（或由人类负责人提供明确产物），再执行验收。".into(),
+                        retryable: false,
+                        trace_id: None,
+                    });
+                }
                 if let (Some(req_art), Some(cur_art)) = (&clean_artifact, &st.artifact_ref)
                     && req_art != cur_art
                 {
@@ -971,6 +1065,8 @@ impl CommandBus {
                 });
                 st.status = "ready".to_string();
                 st.active_actor = None;
+                st.artifact_ref = None;
+                st.proof_summary = None;
                 st.accepted_by = None;
                 st.accepted_artifact_ref = None;
                 st.updated_at = Some(now_str.clone());
@@ -982,6 +1078,8 @@ impl CommandBus {
                     if let Some(dst) = card.node_states.get_mut(&dn) {
                         dst.status = "not_ready".to_string();
                         dst.active_actor = None;
+                        dst.artifact_ref = None;
+                        dst.proof_summary = None;
                         dst.accepted_by = None;
                         dst.accepted_artifact_ref = None;
                         dst.updated_at = Some(now_str.clone());

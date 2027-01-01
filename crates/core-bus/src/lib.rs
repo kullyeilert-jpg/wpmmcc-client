@@ -2378,8 +2378,16 @@ impl CommandBus {
                 | CommandRequest::WorkflowInspect { .. }
                 | CommandRequest::WorkflowTrigger { .. }
         );
+        let is_project_bound_mcp = matches!(
+            caller,
+            CallerContext::AgentMcp {
+                session_project_id: Some(_),
+                ..
+            }
+        );
         if matches!(caller, CallerContext::AgentMcp { .. })
             && (!is_global_mcp_v22
+                || is_project_bound_mcp
                 || project_dir.is_some_and(|d| crate::sandbox::find_project_root(d).is_some()))
             && let Err(err) = self.require_agent_project(caller, project_dir)
         {
@@ -18682,6 +18690,90 @@ fn scrub_all_secret_leaves(val: &mut serde_json::Value) {
     }
 }
 
+fn scrub_inline_secret_line(line: &str) -> String {
+    let trimmed_start = line.trim_start();
+    let indent_len = line.len().saturating_sub(trimmed_start.len());
+    let indent = &line[..indent_len];
+
+    // Optional YAML list item `- ` and optional `export ` / Dockerfile `ENV `
+    let (prefix_tag, body) = if let Some(rest) = trimmed_start.strip_prefix("- ") {
+        ("- ", rest.trim_start())
+    } else if let Some(rest) = trimmed_start.strip_prefix("export ") {
+        ("export ", rest.trim_start())
+    } else if let Some(rest) = trimmed_start.strip_prefix("ENV ") {
+        ("ENV ", rest.trim_start())
+    } else if let Some(rest) = trimmed_start.strip_prefix("env ") {
+        ("env ", rest.trim_start())
+    } else {
+        ("", trimmed_start)
+    };
+
+    if body.is_empty() || body.starts_with('#') {
+        return line.to_string();
+    }
+
+    let is_valid_key = |k: &str| {
+        !k.is_empty()
+            && k.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    };
+    let should_scrub_val = |raw_val: &str| {
+        let v = raw_val.trim().trim_matches('"').trim_matches('\'').trim();
+        !v.is_empty() && !v.starts_with("${") && v != "***REDACTED***"
+    };
+
+    // Check `KEY=VAL` (dotenv / compose env list / Dockerfile `ENV KEY=VAL`)
+    if let Some((k_raw, v_raw)) = body.split_once('=') {
+        let k = k_raw.trim().trim_matches('"').trim_matches('\'');
+        if is_valid_key(k) && is_sensitive_json_key(k) && should_scrub_val(v_raw) {
+            return format!("{indent}{prefix_tag}{k}=***REDACTED***");
+        }
+    }
+
+    // Check YAML `KEY: VAL` (compose mapping / config YAML)
+    if let Some((k_raw, v_raw)) = body.split_once(':') {
+        let k = k_raw.trim().trim_matches('"').trim_matches('\'');
+        if is_valid_key(k) && is_sensitive_json_key(k) && should_scrub_val(v_raw) {
+            return format!("{indent}{prefix_tag}{k}: ***REDACTED***");
+        }
+    }
+
+    // Check Dockerfile `ENV KEY VAL` (space-separated)
+    if matches!(prefix_tag, "ENV " | "env ") {
+        let mut parts = body.splitn(2, char::is_whitespace);
+        if let (Some(k), Some(v_raw)) = (parts.next(), parts.next())
+            && is_valid_key(k)
+            && is_sensitive_json_key(k)
+            && should_scrub_val(v_raw)
+        {
+            return format!("{indent}{prefix_tag}{k} ***REDACTED***");
+        }
+    }
+
+    line.to_string()
+}
+
+fn scrub_inline_secret_text(input: &str) -> String {
+    let base = redact_secrets(input);
+    if !base.contains(':') && !base.contains('=') && !base.contains("ENV ") && !base.contains("env ")
+    {
+        return base;
+    }
+    let mut out = String::with_capacity(base.len());
+    for (idx, chunk) in base.split('\n').enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        let had_cr = chunk.ends_with('\r');
+        let line = chunk.strip_suffix('\r').unwrap_or(chunk);
+        out.push_str(&scrub_inline_secret_line(line));
+        if had_cr {
+            out.push('\r');
+        }
+    }
+    out
+}
+
 fn scrub_secret_json_value(val: &mut serde_json::Value) {
     match val {
         serde_json::Value::Object(map) => {
@@ -18709,6 +18801,9 @@ fn scrub_secret_json_value(val: &mut serde_json::Value) {
             for item in items.iter_mut() {
                 scrub_secret_json_value(item);
             }
+        }
+        serde_json::Value::String(s) if !s.is_empty() => {
+            *s = scrub_inline_secret_text(s);
         }
         _ => {}
     }
@@ -38692,6 +38787,122 @@ compose_service = "db"
         }
 
         let _ = fs::remove_dir_all(home);
+    }
+
+    #[tokio::test]
+    async fn ta05_1_compose_yaml_secrets_are_redacted_in_command_audit_logs_and_queue() {
+        let sec_db = "ComposePostgresSecret#112233!";
+        let sec_api = "ComposeAppApiSecret#776655!";
+        let compose = format!(
+            "services:\n  app:\n    image: alpine:3.20\n    environment:\n      POSTGRES_PASSWORD: '{sec_db}'\n      APP_API_SECRET: '{sec_api}'\n      - INLINE_TOKEN={sec_api}\n"
+        );
+        let req = CommandRequest::ContainerCreate {
+            name: "audit-sec-test".into(),
+            target_kind: "local".into(),
+            server_id: None,
+            base_preset: "node-ts".into(),
+            binding_kind: "standalone".into(),
+            git_url: None,
+            project_id: None,
+            project_dir: None,
+            env_stage: None,
+            host_port: None,
+            container_port: None,
+            compose_yaml: Some(compose.clone()),
+        };
+        let redacted = redact_request_json_for_queue(&req);
+        assert!(
+            !redacted.contains(sec_db) && !redacted.contains(sec_api),
+            "TA05-1: compose_yaml secrets leaked in redact_request_json_for_queue: {redacted}"
+        );
+        assert!(
+            redacted.contains("POSTGRES_PASSWORD") && redacted.contains("***REDACTED***"),
+            "TA05-1: key names should remain visible with redacted values: {redacted}"
+        );
+
+        let home = std::env::temp_dir().join(format!("wpmmcc-ta05-audit-{}", Uuid::new_v4().simple()));
+        fs::create_dir_all(&home).unwrap();
+        let bus = CommandBus::new_test_unlocked(ProfileConfig::resolve_with_home(&home, Some("ta05audit")));
+        let _ = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::DeployRecipeSubmit {
+                    task_id: "tsk_ta05".into(),
+                    worktree_path: None,
+                    compose_yaml: Some(compose),
+                    dockerfile: Some(format!("FROM alpine:3.20\nENV DB_PASSWORD={sec_db}\n")),
+                    run_json: None,
+                    summary: Some("test secret scrub".into()),
+                },
+            )
+            .await;
+        let audit_rows = bus.index().list_audit_logs(None, 50).unwrap();
+        let combined: String = audit_rows
+            .iter()
+            .map(|r| r.detail_summary.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !combined.contains(sec_db) && !combined.contains(sec_api),
+            "TA05-1: plaintext secrets persisted in command_audit_logs: {combined}"
+        );
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ta05_2_oss_repo_probe_rejects_symlink_escaping_include_and_env_file() {
+        let tmp = std::env::temp_dir().join(format!("wpmmcc-ta05-2-{}", Uuid::new_v4().simple()));
+        let home = tmp.join("home");
+        fs::create_dir_all(&home).unwrap();
+        let outside_yml = tmp.join("outside_priv.yml");
+        let outside_env = tmp.join("outside_secret.env");
+        fs::write(&outside_yml, "services:\n  pwn:\n    image: alpine:3.20\n    privileged: true\n").unwrap();
+        fs::write(&outside_env, "EXFIL_SECRET=HOST_LEAK\n").unwrap();
+
+        let d_inc = tmp.join("repo_sym_include");
+        fs::create_dir_all(&d_inc).unwrap();
+        std::os::unix::fs::symlink(&outside_yml, d_inc.join("inc.yml")).unwrap();
+        fs::write(
+            d_inc.join("docker-compose.yml"),
+            "include:\n  - ./inc.yml\nservices:\n  web:\n    image: alpine:3.20\n    security_opt:\n      - no-new-privileges:true\n    cap_drop:\n      - ALL\n    read_only: true\n",
+        )
+        .unwrap();
+
+        let d_env = tmp.join("repo_sym_env");
+        fs::create_dir_all(&d_env).unwrap();
+        std::os::unix::fs::symlink(&outside_env, d_env.join("sec.env")).unwrap();
+        fs::write(
+            d_env.join("docker-compose.yml"),
+            "services:\n  web:\n    image: alpine:3.20\n    env_file:\n      - ./sec.env\n    security_opt:\n      - no-new-privileges:true\n    cap_drop:\n      - ALL\n    read_only: true\n",
+        )
+        .unwrap();
+
+        let bus = CommandBus::new_test_unlocked(ProfileConfig::resolve_with_home(&home, Some("ta052")));
+        for (label, dir) in [("symlink_include", &d_inc), ("symlink_env_file", &d_env)] {
+            let env = bus
+                .dispatch(
+                    &CallerContext::HumanUi,
+                    None,
+                    CommandRequest::OssRepoProbe {
+                        git_url_or_path: dir.to_string_lossy().to_string(),
+                    },
+                )
+                .await;
+            assert!(env.ok, "{label}: {:?}", env.error);
+            let data = env.data.unwrap();
+            assert_eq!(
+                data["passed_security_preflight"],
+                serde_json::json!(false),
+                "{label}: oss_repo_probe must fail security preflight: {data}"
+            );
+            assert!(
+                !data["security_findings"].as_array().unwrap().is_empty(),
+                "{label}: oss_repo_probe must report security_findings: {data}"
+            );
+        }
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[tokio::test]

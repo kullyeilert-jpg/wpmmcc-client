@@ -5589,8 +5589,19 @@ impl CommandBus {
     ) -> Result<(), CommandError> {
         if let Some(caller_dir) = caller_project_dir {
             let assigned_raw = assignment.project_dir.trim();
-            if assigned_raw.is_empty() {
-                return Ok(());
+            if assignment.scope_kind != "project" || assigned_raw.is_empty() {
+                return Err(CommandError {
+                    code: ErrorCode::AuthScopeViolation,
+                    message: format!(
+                        "禁止单项目上下文跨作用域{action_label}非项目任务 `{}`（scope_kind=`{}`，当前上下文 `{}`）",
+                        assignment.assignment_id,
+                        assignment.scope_kind,
+                        caller_dir.display()
+                    ),
+                    hint: "单项目绑定的 MCP 会话仅允许操作当前绑定项目内的任务。".into(),
+                    retryable: false,
+                    trace_id: None,
+                });
             }
             let assigned_dir = PathBuf::from(assigned_raw);
             let canon_caller =

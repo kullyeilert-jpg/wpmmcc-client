@@ -493,6 +493,54 @@ impl PersistentWorkflowScheduler {
         Ok(rec)
     }
 
+    /// Pause (`enabled = false`) all enabled schedules belonging to `workspace_id` and persist atomically
+    /// (`D19` / `REQ-03` rule 4 / `DEFECT-R2-04`: renewal restores capability without auto-restarting
+    /// stopped channel schedules until the user manually re-enables them).
+    pub fn disable_workspace_schedules(
+        &mut self,
+        workspace_id: &str,
+        now_utc: DateTime<Utc>,
+    ) -> Result<usize, String> {
+        let mut paused = 0usize;
+        let now_s = now_utc.to_rfc3339();
+        for sched in self.state.schedules.values_mut() {
+            if sched.workspace_id == workspace_id && sched.enabled {
+                sched.enabled = false;
+                sched.queued_slots.clear();
+                sched.updated_at = now_s.clone();
+                paused += 1;
+            }
+        }
+        if paused > 0 {
+            self.save()?;
+        }
+        Ok(paused)
+    }
+
+    /// Pause (`enabled = false`) a single schedule by ID and persist atomically.
+    pub fn disable_schedule(
+        &mut self,
+        schedule_id: &str,
+        now_utc: DateTime<Utc>,
+    ) -> Result<bool, String> {
+        let changed = if let Some(sched) = self.state.schedules.get_mut(schedule_id) {
+            if sched.enabled {
+                sched.enabled = false;
+                sched.queued_slots.clear();
+                sched.updated_at = now_utc.to_rfc3339();
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if changed {
+            self.save()?;
+        }
+        Ok(changed)
+    }
+
     /// Recover after Owner/machine restart (`REQ-44` #5): mark in-flight runs without exit receipt
     /// as `interrupted` (NEVER fake `succeeded`!) and evaluate missed slots per `MisfirePolicy`.
     pub fn recover_after_restart(

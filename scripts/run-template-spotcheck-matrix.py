@@ -2113,6 +2113,14 @@ class SpotCheckHarness:
                 upgrade_detail["live_cloud_template_id"] = tid
                 upgrade_detail["live_cloud_version"] = cloud_ver
                 upgrade_detail["live_cloud_is_v2_or_higher"] = parse_semver_tuple(cloud_ver) >= (2, 0, 0)
+                if self.require_live and not upgrade_detail["live_cloud_is_v2_or_higher"]:
+                    raise AssertionError(
+                        f"--require-live round2 requires live cloud template >= 2.0.0, got {tid}@{cloud_ver!r}"
+                    )
+            elif self.require_live:
+                raise AssertionError(
+                    "--require-live round2 requires at least one live published cloud .tplpkg on portal (got 0)"
+                )
 
         # Real TemplateUpgrade living-upgrade test (v1.0.0 -> v2.0.0) on native OS disk
         src_proj = self.work_dir / "r2-tpl-src"
@@ -2977,6 +2985,16 @@ class SpotCheckHarness:
             else:
                 raise ValueError(f"Unsupported round: {self.round_name}")
             self.shutdown_and_verify_zero_orphans()
+            if self.require_live:
+                skipped = [
+                    str(c.get("id") or c.get("name") or "<unknown>")
+                    for c in self.checks
+                    if c.get("status") == "skip"
+                ]
+                if skipped:
+                    raise RuntimeError(
+                        f"--require-live forbids skipped checks ({len(skipped)} skipped): {', '.join(skipped)}"
+                    )
             overall_ok = True
             self.log(
                 "PASS",

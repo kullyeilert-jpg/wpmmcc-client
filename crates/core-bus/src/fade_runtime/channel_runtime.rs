@@ -1676,6 +1676,88 @@ impl CommandBus {
         out.ok_or_else(|| fade_err(ErrorCode::InternalError, "更新运行绑定失败", ""))
     }
 
+    /// `D19` / `REQ-03` rule 4 / `DEFECT-R2-04`: When an Organization workspace enters
+    /// `ExpiredRestricted`, `RevokedLocked`, `DisconnectedLocked`, or `OfflineLeaseExpired`,
+    /// atomically pause (`enabled = false`) its scheduled workflows (`workflow-schedules.json`)
+    /// and scheduled backup plans (`backup-plans.json`) so subsequent license renewal restores
+    /// capability WITHOUT silently auto-restarting previously stopped channel jobs!
+    /// Never touches `"personal"` or unrelated active organization workspaces.
+    pub(crate) fn pause_expired_or_revoked_org_schedules(&self, reg: &PersistedFadeRegistry) {
+        let now = Utc::now();
+        let now_s = now.to_rfc3339();
+        let mut restricted_ws_ids: Vec<String> = Vec::new();
+        for ws in &reg.workspaces {
+            if ws.workspace_type != FadeWorkspaceType::Organization {
+                continue;
+            }
+            let workspace_restricted = matches!(
+                ws.connection_state,
+                FadeConnectionState::RevokedLocked
+                    | FadeConnectionState::DisconnectedLocked
+                    | FadeConnectionState::OfflineLeaseExpired
+            ) || ws.license_state == FadeLicenseState::ExpiredRestricted
+                || (ws.connection_state == FadeConnectionState::OfflineLeaseValid
+                    && (ws
+                        .offline_lease_expires_at
+                        .as_deref()
+                        .is_some_and(|exp| is_time_expired(exp, &now_s))
+                        || reg.offline_leases.get(&ws.workspace_id).is_none_or(|lease| {
+                            is_time_expired(&lease.payload.expires_at, &now_s)
+                        })));
+            if workspace_restricted {
+                restricted_ws_ids.push(ws.workspace_id.clone());
+            }
+        }
+        if restricted_ws_ids.is_empty() {
+            return;
+        }
+        // 1. Pause persistent workflow schedules for restricted organization workspaces.
+        let sched_path = self.workflow_schedules_path();
+        if sched_path.is_file()
+            && let Ok(mut scheduler) =
+                wpmmcc_workflow_engine::scheduler::PersistentWorkflowScheduler::load(sched_path)
+        {
+            for ws_id in &restricted_ws_ids {
+                if let Ok(paused) = scheduler.disable_workspace_schedules(ws_id, now)
+                    && paused > 0
+                {
+                    tracing::info!(
+                        workspace_id = %ws_id,
+                        paused_schedules = paused,
+                        "paused organization workflow schedules on restriction (D19)"
+                    );
+                }
+            }
+        }
+        // 2. Pause scheduled backup plans for restricted organization workspaces.
+        for ws_id in &restricted_ws_ids {
+            let Ok(store_dir) = self.v2_store_dir_for_ws(ws_id) else {
+                continue;
+            };
+            let plans_file = store_dir.join("backup-plans.json");
+            let Ok(mut plans) =
+                crate::v2_hub::read_json_vec::<wpmmcc_protocol::BackupPlanRecord>(&plans_file)
+            else {
+                continue;
+            };
+            let mut changed = false;
+            for plan in &mut plans {
+                if plan.enabled {
+                    plan.enabled = false;
+                    plan.updated_at = now_s.clone();
+                    changed = true;
+                }
+            }
+            if changed {
+                let _ = atomic_write_json(&plans_file, &plans);
+                tracing::info!(
+                    workspace_id = %ws_id,
+                    "paused organization backup plans on restriction (D19)"
+                );
+            }
+        }
+    }
+
     /// Sweep all local runtime bindings; called from policy sync and timer-driven commands.
     pub(crate) async fn sweep_local_runtime_bindings(
         &self,
@@ -1684,6 +1766,7 @@ impl CommandBus {
         let reg = self.load_fade_registry()?;
         let _ = self.refresh_working_copy_locks(&reg);
         let _ = self.reconcile_expired_or_revoked_runtime_caches(&reg);
+        self.pause_expired_or_revoked_org_schedules(&reg);
         let store = self.load_local_runtime_bindings()?;
         if allow_online_renew {
             for binding in &store.bindings {
