@@ -18,6 +18,7 @@ import {
 } from "lucide-react";
 import type { InstalledExtensionRecord, RunTargetDef_Serialize } from "../bindings";
 import { useI18n } from "../i18n";
+import { localizeAgentAdapterName } from "../utils/agentAdapters";
 import {
   dispatch,
   listAgentRuns,
@@ -87,7 +88,7 @@ export default function IssuesAgentsTab({
   initialAgentRuns,
   hideMountedExtensions = false,
 }: Props) {
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
   const show = (sec: IssuesAgentsSection) => !sections || sections.includes(sec);
   const showIssues = show("issues");
   const showAgents = show("agents");
@@ -734,7 +735,7 @@ export default function IssuesAgentsTab({
         <div className="flex items-center justify-between gap-2">
           <div className="min-w-0 flex-1">
             <div className="flex flex-wrap items-center gap-1.5 font-semibold text-slate-800">
-              <span>{adp.name}</span>
+              <span>{localizeAgentAdapterName(adp.id, adp.name, lang)}</span>
               {adp.recommended && (
                 <span className="inline-flex items-center gap-0.5 rounded bg-indigo-100 px-1.5 py-0.5 text-[10px] font-medium text-indigo-800">
                   <Sparkles className="h-2.5 w-2.5" /> {t("agentsBadgeRecommended")}

@@ -45,6 +45,7 @@ import VaultUnlockModal, {
 } from "../components/VaultUnlockModal";
 import WorkspaceSafetyTab from "../components/WorkspaceSafetyTab";
 import { useI18n } from "../i18n";
+import { localizeAgentAdapterName } from "../utils/agentAdapters";
 import {
   dispatch,
   pickDirectory,
@@ -1713,7 +1714,7 @@ export default function SettingsView({
                   ]
               ).map((a) => (
                 <option key={a.id} value={a.id}>
-                  {a.name} ({a.id})
+                  {localizeAgentAdapterName(a.id, a.name, locale)} ({a.id})
                 </option>
               ))}
             </select>

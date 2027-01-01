@@ -37,6 +37,7 @@ import TipBanner from "../shell/TipBanner";
 import { Badge, Button, Field, Panel, PanelHeader } from "../shell/primitives";
 import {
   isAgentAdapterInstalled,
+  localizeAgentAdapterName,
   normalizeAgentDetectionState,
   mergeRegisteredAgents,
 } from "../utils/agentAdapters";
@@ -1026,7 +1027,10 @@ export default function AgentsView({
     }
   };
 
-  const allTargetAgentChoices = useMemo(() => mergeRegisteredAgents(adapters), [adapters]);
+  const allTargetAgentChoices = useMemo(
+    () => mergeRegisteredAgents(adapters, lang),
+    [adapters, lang]
+  );
 
   // Unified 17-agent inventory merging `agent_inventory_list` + `agent_scan` + canonical 17 fallback
   const mergedInventory = useMemo(() => {
@@ -1049,14 +1053,7 @@ export default function AgentsView({
       const detected =
         canonicalStatus === "ready" || canonicalStatus === "installed_unconfigured";
       const rawName = inv?.name || scan?.display_name || scan?.name || choice.name;
-      const localizedName =
-        lang === "en"
-          ? choice.id === "trae"
-            ? "TRAE (CN / International)"
-            : choice.id === "qoder"
-              ? "Alibaba Qoder"
-              : rawName
-          : rawName;
+      const localizedName = localizeAgentAdapterName(choice.id, rawName, lang);
       return {
         id: choice.id,
         name: localizedName,

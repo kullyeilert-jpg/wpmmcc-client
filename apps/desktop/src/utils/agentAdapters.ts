@@ -82,23 +82,53 @@ export function isAgentAdapterInstalled(ag: Pick<AgentAdapterLike, "detected" | 
   return state === "ready" || state === "installed_unconfigured";
 }
 
+const FALLBACK_NAME_BY_ID = new Map(
+  ALL_REGISTERED_AGENTS_FALLBACK.map((item) => [item.id, item.name])
+);
+
+const CJK_RE = /[\u4e00-\u9fff]/;
+
+/**
+ * Localize canonical agent adapter display names so en-US UI controls and
+ * `<option>` dropdowns never leak raw CJK labels from `agent-adapters.json`.
+ */
+export function localizeAgentAdapterName(
+  id: string,
+  rawName: string,
+  lang?: "zh" | "en"
+): string {
+  const trimmed = rawName.trim() || id;
+  if (lang !== "en") return trimmed;
+  if (id === "trae") return "TRAE (CN / International)";
+  if (id === "qoder") return "Alibaba Qoder";
+  if (CJK_RE.test(trimmed)) {
+    return FALLBACK_NAME_BY_ID.get(id) ?? id;
+  }
+  return trimmed;
+}
+
 /**
  * Merge live `agent_scan` results with the canonical 17-agent fallback list so
  * selectors never shrink to a hardcoded 4- or 6-agent subset even when offline.
  */
 export function mergeRegisteredAgents(
-  scanned: readonly AgentAdapterLike[] | null | undefined
+  scanned: readonly AgentAdapterLike[] | null | undefined,
+  lang?: "zh" | "en"
 ): AgentAdapterChoice[] {
   const byId = new Map<string, AgentAdapterChoice>();
   for (const ag of scanned ?? []) {
     const id = String(ag.agent_id ?? ag.id ?? "").trim();
     if (!id || id === "wpmmcc-mock-agent" || byId.has(id)) continue;
-    const name = String(ag.display_name ?? ag.name ?? id).trim() || id;
+    const rawName = String(ag.display_name ?? ag.name ?? id).trim() || id;
+    const name = localizeAgentAdapterName(id, rawName, lang);
     byId.set(id, { id, name, region: ag.region ?? undefined });
   }
   for (const fallback of ALL_REGISTERED_AGENTS_FALLBACK) {
     if (!byId.has(fallback.id)) {
-      byId.set(fallback.id, fallback);
+      byId.set(fallback.id, {
+        ...fallback,
+        name: localizeAgentAdapterName(fallback.id, fallback.name, lang),
+      });
     }
   }
   return Array.from(byId.values());

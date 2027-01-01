@@ -12,6 +12,7 @@ import {
   X,
 } from "lucide-react";
 import { useI18n } from "../i18n";
+import { localizeAgentAdapterName } from "../utils/agentAdapters";
 import { dispatch, type AgentAdapterDto } from "../services/bridge";
 import ConfirmL3Modal from "./ConfirmL3Modal";
 
@@ -72,7 +73,7 @@ export default function DeployContinuationModal({
   onClose,
   onAppCreated,
 }: DeployContinuationModalProps) {
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
   const [adapters, setAdapters] = useState<AgentAdapterDto[]>([]);
   const [selectedAgent, setSelectedAgent] = useState<string>("claude");
   const [appName, setAppName] = useState<string>("");
@@ -477,7 +478,7 @@ export default function DeployContinuationModal({
                 >
                   {usableAdapters.map((a) => (
                     <option key={a.id} value={a.id}>
-                      {a.name} ({a.id})
+                      {localizeAgentAdapterName(a.id, a.name, lang)} ({a.id})
                     </option>
                   ))}
                 </select>

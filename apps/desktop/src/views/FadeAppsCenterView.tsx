@@ -2151,9 +2151,10 @@ export default function FadeAppsCenterView({
   const grantAgentChoices = useMemo(
     () =>
       mergeRegisteredAgents(
-        detectedAgents.map((a) => ({ id: a.id, name: a.label, detected: true }))
+        detectedAgents.map((a) => ({ id: a.id, name: a.label, detected: true })),
+        lang
       ),
-    [detectedAgents]
+    [detectedAgents, lang]
   );
 
   const loadGrantSubjectInventories = useCallback(async () => {

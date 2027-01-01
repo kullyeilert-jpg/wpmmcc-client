@@ -708,8 +708,8 @@ export default function TemplateDetailDrawer({
   }, [open, onClose]);
 
   const agentOptions = useMemo(
-    () => mergeRegisteredAgents(effectiveProbedAgents),
-    [effectiveProbedAgents]
+    () => mergeRegisteredAgents(effectiveProbedAgents, lang),
+    [effectiveProbedAgents, lang]
   );
   const installedAgentIds = useMemo(() => {
     const set = new Set<string>();

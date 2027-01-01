@@ -104,6 +104,8 @@ describe("Wave 2: AgentsView Detection Helper & Full 17-Agent Selector", () => {
             adapters: [
               { id: "claude-code", name: "Claude Code", status: "installed_not_connected" },
               { id: "gemini-cli", name: "Google Gemini CLI", status: "not_installed" },
+              { id: "trae", name: "TRAE (\u56fd\u5185\u7248 / \u56fd\u9645\u7248)", status: "not_installed", region: "cn" },
+              { id: "qoder", name: "\u963f\u91cc Qoder", status: "not_installed", region: "cn" },
             ],
           },
         } as never;
@@ -123,7 +125,16 @@ describe("Wave 2: AgentsView Detection Helper & Full 17-Agent Selector", () => {
     render(wrap(<AgentsView projectDir="" refreshToken={0} />, "en"));
 
     const select = await screen.findByTestId("agent-target-select");
-    expect(within(select).getAllByRole("option").length).toBeGreaterThanOrEqual(17);
+    const options = within(select).getAllByRole("option");
+    expect(options.length).toBeGreaterThanOrEqual(17);
+    // UX-DESK-03b: Agent selector <option> labels MUST contain zero CJK characters in EN mode
+    const optionCjk = options
+      .map((o) => o.textContent || "")
+      .join(" ")
+      .match(/[\u4e00-\u9fff]/g) ?? [];
+    expect(optionCjk, `UX-DESK-03b <option> CJK leak: ${optionCjk.join("")}`).toHaveLength(0);
+    expect(options.map((o) => o.textContent)).toContain("TRAE (CN / International)");
+    expect(options.map((o) => o.textContent)).toContain("Alibaba Qoder");
 
     const claudeCard = await screen.findByTestId("agent-adapter-card-claude-code");
     expect(claudeCard.textContent).toContain(MESSAGES.en.v2InstalledBadge);

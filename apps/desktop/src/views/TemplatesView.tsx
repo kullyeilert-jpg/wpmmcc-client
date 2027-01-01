@@ -2526,7 +2526,10 @@ export default function TemplatesView({
     );
   });
 
-  const agentOptionsList = useMemo(() => mergeRegisteredAgents(availableAgents), [availableAgents]);
+  const agentOptionsList = useMemo(
+    () => mergeRegisteredAgents(availableAgents, lang),
+    [availableAgents, lang]
+  );
   const sortedAgentOptionsList = useMemo(() => {
     return [...agentOptionsList].sort((a, b) => {
       const aInst = installedAgentIdSet.has(a.id) ? 0 : 1;
