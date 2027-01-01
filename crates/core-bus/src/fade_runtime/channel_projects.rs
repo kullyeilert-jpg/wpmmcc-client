@@ -5141,6 +5141,7 @@ mod tests {
         assert_eq!(preview1["total_uncompressed_bytes"], preview_uncompressed);
         let frozen_dir = bus.frozen_snapshot_dir();
         let frozen_archive_path = frozen_dir.join(format!("{snapshot_id}.tar.gz"));
+        #[cfg_attr(not(unix), allow(unused_variables))]
         let frozen_meta_path = frozen_dir.join(format!("{snapshot_id}.json"));
         assert_eq!(fs::metadata(&frozen_archive_path).unwrap().len(), preview_size);
         #[cfg(unix)]

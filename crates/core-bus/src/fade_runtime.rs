@@ -1931,6 +1931,7 @@ pub(crate) fn create_project_staging_dir(
         ".wpmmcc-{kind}-staging-{}",
         Uuid::new_v4().simple()
     ));
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     {

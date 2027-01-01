@@ -1193,6 +1193,7 @@ pub(crate) fn archive_tar_zst_directory_strict(
                 });
                 continue;
             }
+            #[cfg_attr(not(unix), allow(unused_variables))]
             let meta = fs::symlink_metadata(p).map_err(|e| {
                 err_io(format!("读取文件元数据失败（{rel_s}）: {e}"))
             })?;

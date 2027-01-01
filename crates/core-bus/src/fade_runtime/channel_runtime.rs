@@ -3043,6 +3043,7 @@ mod tests {
     }
 
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn runtime_candidates_bind_and_start_unshared_personal_container_separately() {
         use axum::{

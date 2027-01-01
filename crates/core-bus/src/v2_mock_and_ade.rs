@@ -3326,6 +3326,7 @@ impl CommandBus {
             let mut child = cmd
                 .spawn()
                 .map_err(|e| io_err(format!("启动外部 Agent `{agent_id}` 失败: {e}")))?;
+            #[cfg_attr(not(unix), allow(unused_variables))]
             let child_pid = child.id();
             let mut stdout_pipe = child.stdout.take();
             let mut stderr_pipe = child.stderr.take();
