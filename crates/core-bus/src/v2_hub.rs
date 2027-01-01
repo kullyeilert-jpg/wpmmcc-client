@@ -1899,13 +1899,16 @@ impl CommandBus {
                         )
                         .await;
                         let _ = fs::remove_dir_all(&local_compose_dir);
+                        let cleaned_stderr = crate::v2_mock_and_ade::strip_ansi_escapes(
+                            &String::from_utf8_lossy(&up_out.stderr),
+                        );
                         return Err(CommandError {
                             code: ErrorCode::EnvUnavailable,
                             message: format!(
-                                "本机 Compose 启动失败: {}",
-                                String::from_utf8_lossy(&up_out.stderr).trim()
+                                "Local Compose startup failed: {}",
+                                cleaned_stderr.trim()
                             ),
-                            hint: "请检查 Compose 配置与端口占用。".into(),
+                            hint: "Check Compose configuration and port bindings.".into(),
                             retryable: true,
                             trace_id: None,
                         });

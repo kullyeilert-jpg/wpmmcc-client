@@ -6964,8 +6964,9 @@ impl CommandBus {
     ) -> Result<wpmmcc_protocol::DeployContinuationTicket, CommandError> {
         let store_dir = self.v2_store_dir_pub()?;
         let extra_secrets = self.collect_integration_extra_secrets(&store_dir);
-        // MUST redact secrets BEFORE truncating to 64 KiB!
-        let redacted = redact_sensitive_log(raw_log, &extra_secrets);
+        // Strip raw terminal ANSI escape sequences and redact secrets BEFORE truncating to 64 KiB!
+        let cleaned_log = strip_ansi_escapes(raw_log);
+        let redacted = redact_sensitive_log(&cleaned_log, &extra_secrets);
         let truncated_log = truncate_redacted_64k(&redacted);
 
         let tid = format!("ttask_{}", &Uuid::new_v4().simple().to_string()[..10]);
@@ -7000,9 +7001,9 @@ impl CommandBus {
             stuck_step: stuck_step.to_string(),
             redacted_log_summary: truncated_log,
             acceptance_criteria: vec![
-                "通过 Compose SEC-001~006 最小权限安全审计".to_string(),
-                "容器成功启动并保持 running 状态".to_string(),
-                "HTTP/TCP 健康探活返回 200/就绪".to_string(),
+                "Pass Compose SEC-001~006 least-privilege security audit".to_string(),
+                "Container starts and stays in running state".to_string(),
+                "HTTP/TCP health probe returns 200 / ready".to_string(),
             ],
             repo_url: repo_url.to_string(),
             target_host_id: target_host_id.to_string(),
@@ -7261,6 +7262,61 @@ fn build_agent_command(bin_path: &Path) -> tokio::process::Command {
         return cmd;
     }
     tokio::process::Command::new(bin_path)
+}
+
+/// Strip terminal ANSI/VT100 escape sequences (CSI, OSC, and 2-byte ESC codes)
+/// so docker/podman CLI output never leaks raw control sequences into Desktop UI or logs.
+pub(crate) fn strip_ansi_escapes(input: &str) -> String {
+    if !input.contains('\x1b') {
+        return input.to_string();
+    }
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b {
+            i += 1;
+            if i >= bytes.len() {
+                break;
+            }
+            match bytes[i] {
+                // CSI sequence: ESC [ <params/intermediates> <final byte 0x40..=0x7E>
+                b'[' => {
+                    i += 1;
+                    while i < bytes.len() {
+                        let b = bytes[i];
+                        i += 1;
+                        if (0x40..=0x7e).contains(&b) {
+                            break;
+                        }
+                    }
+                }
+                // OSC sequence: ESC ] ... (BEL or ST `ESC \`)
+                b']' => {
+                    i += 1;
+                    while i < bytes.len() {
+                        if bytes[i] == 0x07 {
+                            i += 1;
+                            break;
+                        }
+                        if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                            i += 2;
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+                // Other 2-byte ESC sequence
+                _ => {
+                    i += 1;
+                }
+            }
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 #[cfg(test)]
@@ -8854,6 +8910,55 @@ mod tests {
         }
 
         srv.abort();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn ux_desk_05_continuation_ticket_strips_ansi_and_uses_en_safe_criteria() {
+        let tmp = std::env::temp_dir().join(format!(
+            "wpmmcc-ux-desk-05-{}",
+            Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+        let bus = CommandBus::new_test_unlocked(ProfileConfig::resolve_with_home(
+            &tmp,
+            Some("uxdesk05"),
+        ));
+
+        let ticket = bus
+            .capture_deploy_failure_continuation(
+                "https://github.com/example/demo.git",
+                "local",
+                Some("DemoApp"),
+                Some(18080),
+                vec!["container.create:validate:node-fullstack".into()],
+                "container.create.git_repo",
+                "ENV_UNAVAILABLE: Local Compose startup failed: \x1b[4m>>>> Executing external compose provider \"docker\"\x1b[0m\n\x1b[31mport already allocated\x1b[0m",
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert!(
+            !ticket.redacted_log_summary.contains('\x1b'),
+            "redacted_log_summary leaked raw ANSI escape sequence: {:?}",
+            ticket.redacted_log_summary
+        );
+        assert!(
+            ticket
+                .redacted_log_summary
+                .contains(">>>> Executing external compose provider \"docker\""),
+            "expected readable message preserved after ANSI stripping: {:?}",
+            ticket.redacted_log_summary
+        );
+        assert!(!ticket.acceptance_criteria.is_empty());
+        for item in &ticket.acceptance_criteria {
+            assert!(
+                !item.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)),
+                "acceptance_criteria leaked CJK into en-US modal: {item:?}"
+            );
+        }
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }
