@@ -89,6 +89,7 @@ interface Props {
   activeWorkspace?: FadeWorkspaceDto;
   workspaceAlerts?: readonly FadeWorkspaceAlertDto[];
   workspaceTaskCount?: number;
+  switchingWorkspace?: boolean;
   onSwitchWorkspace?: (workspaceId: string) => void;
   onOpenConnectOrgModal?: () => void;
   onDisconnectWorkspace?: (workspaceId: string, mode: "disconnect" | "leave_org") => void;
@@ -123,6 +124,7 @@ export default function TopBar({
   activeWorkspace,
   workspaceAlerts = [],
   workspaceTaskCount = 0,
+  switchingWorkspace = false,
   onSwitchWorkspace,
   onOpenConnectOrgModal,
   onDisconnectWorkspace,
@@ -279,6 +281,8 @@ export default function TopBar({
       <select
         data-testid="topbar-workspace-switcher"
         aria-label={t("topbarWorkspaceSwitcherAria")}
+        aria-busy={switchingWorkspace ? "true" : "false"}
+        data-switching={switchingWorkspace ? "true" : "false"}
         title={currentWsLabel}
         value={currentWs.workspace_id}
         onChange={(e) => onSwitchWorkspace?.(e.target.value)}

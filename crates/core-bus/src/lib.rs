@@ -7010,6 +7010,14 @@ impl CommandBus {
         overwrite: bool,
         started: Instant,
     ) -> CommandEnvelope<serde_json::Value> {
+        if dir.trim().is_empty() {
+            return CommandEnvelope::failure(
+                "project.init",
+                None,
+                invalid_params("目标项目目录不能为空"),
+                meta_elapsed(started),
+            );
+        }
         let trimmed_name = name.trim();
         if trimmed_name.is_empty() {
             return CommandEnvelope::failure(
@@ -7046,6 +7054,14 @@ impl CommandBus {
         overwrite: bool,
         started: Instant,
     ) -> CommandEnvelope<serde_json::Value> {
+        if dir.trim().is_empty() {
+            return CommandEnvelope::failure(
+                "project.smart_init",
+                None,
+                invalid_params("目标项目目录不能为空"),
+                meta_elapsed(started),
+            );
+        }
         let trimmed_name = input.project_name.trim();
         if trimmed_name.is_empty() {
             return CommandEnvelope::failure(
@@ -7135,7 +7151,7 @@ impl CommandBus {
                 return CommandEnvelope::failure(
                     command_id,
                     None,
-                    internal_err(&format!("检查目标项目目录状态失败: {e}")),
+                    project_init_io_err("检查目标项目目录状态失败", &target, &e),
                     meta_elapsed(started),
                 );
             }
@@ -7165,7 +7181,7 @@ impl CommandBus {
             return CommandEnvelope::failure(
                 command_id,
                 None,
-                internal_err(&format!("创建项目目录失败: {e}")),
+                project_init_io_err("创建项目目录失败", &target, &e),
                 meta_elapsed(started),
             );
         }
@@ -7227,7 +7243,7 @@ impl CommandBus {
                 return CommandEnvelope::failure(
                     command_id,
                     Some(project_id),
-                    internal_err(&format!("初始化子目录 {sub} 失败: {e}")),
+                    project_init_io_err(&format!("初始化子目录 {sub} 失败"), &target, &e),
                     meta_elapsed(started),
                 );
             }
@@ -7283,7 +7299,7 @@ impl CommandBus {
             return CommandEnvelope::failure(
                 command_id,
                 Some(project_id),
-                internal_err(&format!("写入 wpmmcc.json 失败: {e}")),
+                project_init_io_err("写入 wpmmcc.json 失败", &target, &e),
                 meta_elapsed(started),
             );
         }
@@ -7308,7 +7324,7 @@ impl CommandBus {
             return CommandEnvelope::failure(
                 command_id,
                 Some(project_id),
-                internal_err(&format!("写入 .wpmmcc-dev/.gitignore 失败: {e}")),
+                project_init_io_err("写入 .wpmmcc-dev/.gitignore 失败", &target, &e),
                 meta_elapsed(started),
             );
         }
@@ -23654,6 +23670,50 @@ fn invalid_params(msg: &str) -> CommandError {
     }
 }
 
+fn is_invalid_target_path_io_error(err: &std::io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        std::io::ErrorKind::PermissionDenied
+            | std::io::ErrorKind::NotFound
+            | std::io::ErrorKind::InvalidInput
+            | std::io::ErrorKind::AlreadyExists
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    if matches!(
+        err.raw_os_error(),
+        Some(
+            1  /* EPERM */
+            | 2 /* ENOENT */
+            | 13 /* EACCES */
+            | 17 /* EEXIST */
+            | 20 /* ENOTDIR */
+            | 21 /* EISDIR */
+            | 22 /* EINVAL */
+            | 30 /* EROFS */
+            | 36 /* ENAMETOOLONG */
+        )
+    ) {
+        return true;
+    }
+    false
+}
+
+fn project_init_io_err(action: &str, target: &Path, err: &std::io::Error) -> CommandError {
+    if is_invalid_target_path_io_error(err) {
+        return CommandError {
+            code: ErrorCode::InvalidParams,
+            message: format!("{action} (`{}`): {err}", target.display()),
+            hint: "目标项目路径无效、无写入权限或位于只读/受保护文件系统，请更换可写本地目录后重试。"
+                .to_string(),
+            retryable: false,
+            trace_id: None,
+        };
+    }
+    internal_err(&format!("{action}: {err}"))
+}
+
 fn internal_err(msg: &str) -> CommandError {
     CommandError {
         code: ErrorCode::InternalError,
@@ -39203,5 +39263,126 @@ compose_service = "db"
     #[cfg(unix)]
     fn is_nonroot_test_user() -> bool {
         std::env::var("USER").map(|u| u != "root").unwrap_or(true)
+    }
+
+    #[tokio::test]
+    async fn f1_project_init_invalid_or_unwritable_path_returns_invalid_params_without_masking_internal_io() {
+        let home = temp_dir("f1-proj-init");
+        let profile = ProfileConfig::resolve_with_home(&home, Some("f1"));
+        profile.ensure_dirs().unwrap();
+        let bus = CommandBus::new(profile);
+
+        // 1. Empty directory -> InvalidParams
+        let empty_res = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::ProjectInit {
+                    dir: "   ".into(),
+                    name: "F1 Empty".into(),
+                    profile: ProjectProfile::Web,
+                    overwrite: false,
+                },
+            )
+            .await;
+        assert!(!empty_res.ok);
+        assert_eq!(empty_res.error.as_ref().map(|e| e.code), Some(ErrorCode::InvalidParams));
+
+        // 2. Non-writable /proc path on Linux -> InvalidParams (never InternalError)
+        #[cfg(target_os = "linux")]
+        if Path::new("/proc/1").exists() {
+            let proc_res = bus
+                .dispatch(
+                    &CallerContext::HumanUi,
+                    None,
+                    CommandRequest::ProjectInit {
+                        dir: "/proc/1/fade_invalid_init_test".into(),
+                        name: "F1 Proc".into(),
+                        profile: ProjectProfile::Web,
+                        overwrite: false,
+                    },
+                )
+                .await;
+            assert!(!proc_res.ok);
+            assert_eq!(
+                proc_res.error.as_ref().map(|e| e.code),
+                Some(ErrorCode::InvalidParams),
+                "unexpected error for /proc/1 path: {:?}",
+                proc_res.error
+            );
+        }
+
+        // 3. 0555 unwritable directory -> InvalidParams (when non-root)
+        #[cfg(unix)]
+        if is_nonroot_test_user() {
+            use std::os::unix::fs::PermissionsExt;
+            let ro_dir = temp_dir("f1-ro-dir");
+            fs::create_dir_all(&ro_dir).unwrap();
+            fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555)).unwrap();
+            let ro_res = bus
+                .dispatch(
+                    &CallerContext::HumanUi,
+                    None,
+                    CommandRequest::ProjectInit {
+                        dir: ro_dir.to_string_lossy().to_string(),
+                        name: "F1 ReadOnly".into(),
+                        profile: ProjectProfile::Web,
+                        overwrite: false,
+                    },
+                )
+                .await;
+            let _ = fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o755));
+            let _ = fs::remove_dir_all(&ro_dir);
+            assert!(!ro_res.ok);
+            assert_eq!(
+                ro_res.error.as_ref().map(|e| e.code),
+                Some(ErrorCode::InvalidParams),
+                "unexpected error for 0555 dir: {:?}",
+                ro_res.error
+            );
+        }
+
+        // 4. Genuine internal I/O errors (e.g. hardware EIO / Other) must NOT be masked
+        let genuine_io = std::io::Error::new(std::io::ErrorKind::Other, "simulated bus i/o failure");
+        let mapped = project_init_io_err("写入失败", Path::new("/tmp/x"), &genuine_io);
+        assert_eq!(mapped.code, ErrorCode::InternalError);
+
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn f2_container_images_prune_unreachable_docker_returns_env_unavailable() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = temp_dir("f2-img-prune");
+        let profile = ProfileConfig::resolve_with_home(&home, Some("f2"));
+        profile.ensure_dirs().unwrap();
+
+        let fake_docker = profile.bin_dir.join("docker");
+        fs::write(
+            &fake_docker,
+            "#!/bin/sh\nif [ \"$1\" = \"context\" ]; then\n  echo \"unix:///var/run/docker.sock\"\n  exit 0\nfi\necho \"failed to connect to the docker API at unix:///var/run/docker.sock; is the daemon running\" >&2\nexit 1\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake_docker, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let bus = CommandBus::new(profile);
+        let res = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::ContainerImagesPrune { execute: false },
+            )
+            .await;
+        assert!(!res.ok);
+        let err = res.error.expect("expected error when docker daemon is unreachable");
+        assert_eq!(err.code, ErrorCode::EnvUnavailable, "got {:?}", err);
+        assert!(
+            err.hint.contains("Docker") || err.hint.contains("容器引擎"),
+            "expected Docker engine hint, got: {:?}",
+            err
+        );
+
+        let _ = fs::remove_dir_all(home);
     }
 }

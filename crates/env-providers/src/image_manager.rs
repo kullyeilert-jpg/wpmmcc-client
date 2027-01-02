@@ -1138,7 +1138,7 @@ pub async fn preview_and_prune_images_with_refs(
 
     let listed = list_docker_images_with_env(extra_bin_dirs, base_env).await;
     if !listed.engine_reachable {
-        return Err(EnvError::Exec(listed.summary));
+        return Err(EnvError::Unavailable(listed.summary));
     }
 
     let mut reclaimable_dangling = Vec::new();

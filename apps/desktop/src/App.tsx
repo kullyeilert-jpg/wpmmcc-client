@@ -581,8 +581,12 @@ export default function App() {
   const [loading, setLoading] = useState(false);
   const epochTrackerRef = useRef(new WorkspaceEpochTracker());
   const workspaceRequest = useRef(0);
+  const workspaceSwitchSeqRef = useRef(0);
+  const pendingSwitchSeqRef = useRef<number | null>(null);
+  const pendingSwitchTargetRef = useRef<string | null>(null);
   const currentWorkspaces = useRef<FadeWorkspaceDto[]>([]);
   const projectRequest = useRef(0);
+  const [workspaceSwitchSeq, setWorkspaceSwitchSeq] = useState(0);
   const [fadeWorkspaces, setFadeWorkspaces] = useState<FadeWorkspaceDto[]>(() => [
     createDefaultPersonalWorkspace(),
   ]);
@@ -985,9 +989,15 @@ export default function App() {
   };
 
   const loadFadeWorkspaceState = async () => {
+    if (pendingSwitchSeqRef.current !== null) return;
     const request = ++workspaceRequest.current;
+    const switchSeqAtStart = workspaceSwitchSeqRef.current;
     const initial = epochTrackerRef.current.capture();
-    const current = () => request === workspaceRequest.current && epochTrackerRef.current.accepts(initial);
+    const current = () =>
+      pendingSwitchSeqRef.current === null &&
+      request === workspaceRequest.current &&
+      switchSeqAtStart === workspaceSwitchSeqRef.current &&
+      epochTrackerRef.current.accepts(initial);
     try {
       const rep = await fetchFadeWorkspaces();
       if (!current()) return;
@@ -1000,42 +1010,87 @@ export default function App() {
         epochTrackerRef.current.switchTo(rep.active_workspace_id);
         setLocation((prev) => prev.kind === "project" ? { kind: "global", view: "projects" } : prev);
       }
+      const tok = epochTrackerRef.current.capture();
+      const [tasks] = await Promise.all([
+        fetchFadeTasks(tok.workspaceId).catch(() => []),
+        loadProjects(rep),
+        loadRunningServices().catch(() => null),
+      ]);
+      if (
+        pendingSwitchSeqRef.current !== null ||
+        request !== workspaceRequest.current ||
+        switchSeqAtStart !== workspaceSwitchSeqRef.current ||
+        !epochTrackerRef.current.accepts(tok)
+      ) {
+        return;
+      }
       setFadeWorkspaces(rep.workspaces);
       currentWorkspaces.current = rep.workspaces;
       setActiveWorkspaceId(rep.active_workspace_id);
       setFadeMemberGrants(rep.member_grants ?? {});
       setFadeAssetEnvelopes(rep.assets ?? []);
-      const tok = epochTrackerRef.current.capture();
-      const [tasks] = await Promise.all([
-        fetchFadeTasks(tok.workspaceId).catch(() => []),
-        loadProjects(rep),
-        loadRunningServices(),
-      ]);
-      if (request === workspaceRequest.current && epochTrackerRef.current.accepts(tok)) {
-        setFadeWorkspaceTaskCount(tasks.length);
-      }
+      setFadeWorkspaceTaskCount(tasks.length);
     } catch {
       if (current()) clearWorkspaceProjects();
     }
   };
 
   const handleSwitchFadeWorkspace = async (nextWorkspaceId: string) => {
-    const tok = epochTrackerRef.current.switchTo(nextWorkspaceId);
-    setActiveWorkspaceId(tok.workspaceId);
+    const normalizedTarget = nextWorkspaceId.trim() || PERSONAL_WORKSPACE_ID;
+    if (
+      pendingSwitchSeqRef.current !== null &&
+      pendingSwitchTargetRef.current === normalizedTarget
+    ) {
+      return;
+    }
+    if (
+      pendingSwitchSeqRef.current === null &&
+      normalizedTarget === epochTrackerRef.current.currentWorkspaceId
+    ) {
+      return;
+    }
+    const switchSeq = ++workspaceSwitchSeqRef.current;
+    pendingSwitchSeqRef.current = switchSeq;
+    pendingSwitchTargetRef.current = normalizedTarget;
+    workspaceRequest.current += 1;
+    projectRequest.current += 1;
+    searchRequestSeqRef.current += 1;
     clearWorkspaceProjects();
-    const targetWs = fadeWorkspaces.find((w) => w.workspace_id === tok.workspaceId);
-    if (!targetWs || targetWs.workspace_type !== "organization") {
-      if (location.kind === "global" && location.view === "channels") {
-        setChannelTab("directory");
+    setWorkspaceSwitchSeq(switchSeq);
+    try {
+      const res = await switchFadeWorkspace(normalizedTarget).catch(() => null);
+      if (switchSeq !== workspaceSwitchSeqRef.current) return;
+      pendingSwitchSeqRef.current = null;
+      pendingSwitchTargetRef.current = null;
+      if (!res?.ok) {
+        await loadFadeWorkspaceState();
+        return;
+      }
+      const tok = epochTrackerRef.current.switchTo(normalizedTarget);
+      clearWorkspaceProjects();
+      const targetWs = currentWorkspaces.current.find((w) => w.workspace_id === tok.workspaceId);
+      if (!targetWs || targetWs.workspace_type !== "organization") {
+        if (location.kind === "global" && location.view === "channels") {
+          setChannelTab("directory");
+        }
+      }
+      if (location.kind === "project") {
+        setLocation({ kind: "global", view: "projects" });
+      }
+      await loadFadeWorkspaceState();
+      if (switchSeq !== workspaceSwitchSeqRef.current || !epochTrackerRef.current.accepts(tok)) {
+        return;
+      }
+      setRefreshToken((n) => n + 1);
+    } finally {
+      if (switchSeq === workspaceSwitchSeqRef.current) {
+        if (pendingSwitchSeqRef.current === switchSeq) {
+          pendingSwitchSeqRef.current = null;
+          pendingSwitchTargetRef.current = null;
+        }
+        setWorkspaceSwitchSeq(0);
       }
     }
-    if (location.kind === "project") {
-      setLocation({ kind: "global", view: "projects" });
-    }
-    await switchFadeWorkspace(tok.workspaceId).catch(() => null);
-    if (!epochTrackerRef.current.accepts(tok)) return;
-    await loadFadeWorkspaceState();
-    setRefreshToken((n) => n + 1);
   };
 
   const normalizedConnectOrgUrl = connectOrgUrl.trim().replace(/\/+$/, "");
@@ -1206,13 +1261,22 @@ export default function App() {
   };
 
   const loadProjects = async (knownReport?: FadeWorkspaceListReportDto) => {
+    if (pendingSwitchSeqRef.current !== null) return;
     const request = ++projectRequest.current;
+    const switchSeqAtStart = workspaceSwitchSeqRef.current;
     const tok = epochTrackerRef.current.capture();
     const [res, report] = await Promise.all([
       dispatch(null, { command: "project_list" }).catch(() => null),
       knownReport ?? fetchFadeWorkspaces().catch(() => null),
     ]);
-    if (request !== projectRequest.current || !epochTrackerRef.current.accepts(tok)) return;
+    if (
+      pendingSwitchSeqRef.current !== null ||
+      request !== projectRequest.current ||
+      switchSeqAtStart !== workspaceSwitchSeqRef.current ||
+      !epochTrackerRef.current.accepts(tok)
+    ) {
+      return;
+    }
     const scopedReport = report?.active_workspace_id === tok.workspaceId ? report : null;
     const assets = scopedReport?.assets;
     const list = res?.ok ? (res.data as { projects?: IndexedProjectDto[] } | null)?.projects : null;
@@ -2332,6 +2396,7 @@ export default function App() {
             activeWorkspace={activeFadeWorkspace}
             workspaceAlerts={workspaceAlerts}
             workspaceTaskCount={fadeWorkspaceTaskCount}
+            switchingWorkspace={workspaceSwitchSeq !== 0}
             onSwitchWorkspace={(wsId) => void handleSwitchFadeWorkspace(wsId)}
             onOpenConnectOrgModal={() => {
               setConnectOrgError(null);
