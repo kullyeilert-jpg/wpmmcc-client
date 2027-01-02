@@ -4,6 +4,7 @@ import {
   ArrowRight,
   Clock3,
   FolderGit2,
+  FolderPlus,
   LayoutTemplate,
   ListChecks,
   PackageCheck,
@@ -48,6 +49,7 @@ interface Props {
   onOpenProject: (dir: string) => void;
   onOpenProjectDelivery?: (dir: string) => void;
   onProjectsChanged: () => void;
+  onOpenWizard?: () => void;
   onOpenTasks?: () => void;
   onOpenTemplates?: () => void;
   onOpenOssImport?: () => void;
@@ -72,6 +74,7 @@ export default function ProjectsListView({
   onOpenProject,
   onOpenProjectDelivery,
   onProjectsChanged,
+  onOpenWizard,
   onOpenTasks,
   onOpenTemplates,
   onOpenOssImport,
@@ -578,12 +581,69 @@ export default function ProjectsListView({
 
       {filteredRows.length === 0 && channelRows.length > 0 ? null : filteredRows.length === 0 ? (
         <Panel>
-          <div className="p-6" data-testid="projects-list-empty">
+          <div className="space-y-4 p-6" data-testid="projects-list-empty">
             <EmptyHint>
-              {statusCounts.all === 0
+              {statusCounts.all === 0 && statusFilter === "all" && !query.trim()
                 ? t("shellQuickJumpEmpty")
                 : t("projectsListFilterEmpty")}
             </EmptyHint>
+            {localProjects.length === 0 && statusFilter === "all" && !query.trim() ? (
+              <div
+                data-testid="projects-empty-ctas"
+                className="flex flex-wrap items-center justify-center gap-2"
+              >
+                {onOpenWizard && (
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    data-testid="projects-empty-new-project-btn"
+                    onClick={onOpenWizard}
+                  >
+                    <FolderPlus className="h-3.5 w-3.5" />
+                    <span>{t("shellNewProjectBtn")}</span>
+                  </Button>
+                )}
+                {onOpenTemplates && (
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    data-testid="projects-empty-from-template-btn"
+                    onClick={onOpenTemplates}
+                  >
+                    <LayoutTemplate className="h-3.5 w-3.5" />
+                    <span>{t("projectsSubTabTemplates")}</span>
+                  </Button>
+                )}
+                {onOpenOssImport && (
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    data-testid="projects-empty-import-oss-btn"
+                    onClick={onOpenOssImport}
+                  >
+                    <FolderGit2 className="h-3.5 w-3.5" />
+                    <span>{t("projectsSubTabOpenSource")}</span>
+                  </Button>
+                )}
+              </div>
+            ) : (
+              (statusFilter !== "all" || Boolean(query.trim())) && (
+                <div className="flex justify-center">
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    data-testid="projects-empty-reset-filter-btn"
+                    onClick={() => {
+                      setQuery("");
+                      setStatusFilter("all");
+                    }}
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" />
+                    <span>{t("projectStatusResetFilters")}</span>
+                  </Button>
+                </div>
+              )
+            )}
           </div>
         </Panel>
       ) : (
@@ -721,19 +781,21 @@ export default function ProjectsListView({
         </div>
       )}
 
-      <div className="flex justify-end">
-        <Button
-          size="sm"
-          variant="ghost"
-          onClick={() => {
-            setQuery("");
-            setStatusFilter("all");
-          }}
-        >
-          <RefreshCw className="h-3.5 w-3.5" />
-          <span>{t("projectStatusResetFilters")}</span>
-        </Button>
-      </div>
+      {(statusFilter !== "all" || Boolean(query.trim())) && (
+        <div className="flex justify-end">
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={() => {
+              setQuery("");
+              setStatusFilter("all");
+            }}
+          >
+            <RefreshCw className="h-3.5 w-3.5" />
+            <span>{t("projectStatusResetFilters")}</span>
+          </Button>
+        </div>
+      )}
     </div>
   );
 }

@@ -2756,20 +2756,49 @@ impl CommandBus {
         };
 
         let client = build_http_client().ok()?;
+        // DEFECT-W5-03: Preserve existing Cloudflare Tunnel ingress rules by merging with the
+        // current remote configuration before PUTting so adding a second route never wipes prior ones.
+        let mut merged_ingress: Vec<Value> = Vec::new();
+        if let Ok(existing_resp) = client
+            .get(&url)
+            .header("Authorization", format!("Bearer {token}"))
+            .send()
+            .await
+            && existing_resp.status().is_success()
+            && let Ok(existing_json) = existing_resp.json::<Value>().await
+            && let Some(rules) = existing_json
+                .pointer("/result/config/ingress")
+                .and_then(Value::as_array)
+        {
+            for rule in rules {
+                let Some(rule_host) = rule
+                    .get("hostname")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue; // drop previous catch-all; we re-append http_status:404 at the end
+                };
+                if rule_host.eq_ignore_ascii_case(hostname) {
+                    continue;
+                }
+                merged_ingress.push(rule.clone());
+            }
+        }
+        merged_ingress.push(json!({
+            "hostname": hostname,
+            "service": local_target_url,
+        }));
+        merged_ingress.push(json!({
+            "service": "http_status:404",
+        }));
+
         let resp = match client
             .put(&url)
             .header("Authorization", format!("Bearer {token}"))
             .json(&json!({
                 "config": {
-                    "ingress": [
-                        {
-                            "hostname": hostname,
-                            "service": local_target_url,
-                        },
-                        {
-                            "service": "http_status:404",
-                        }
-                    ]
+                    "ingress": merged_ingress
                 }
             }))
             .send()

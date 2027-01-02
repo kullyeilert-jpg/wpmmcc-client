@@ -7,6 +7,9 @@ import {
   shouldShowPersonalChannelFallbackNotice,
 } from "../../src/App";
 import AgentsView from "../../src/views/AgentsView";
+import ProjectsListView from "../../src/views/ProjectsListView";
+import GlobalSidePanel from "../../src/shell/GlobalSidePanel";
+import TopBar from "../../src/shell/TopBar";
 import * as bridge from "../../src/services/bridge";
 
 afterEach(() => {
@@ -110,5 +113,77 @@ describe("Milestone 4: Personal-Workspace Channel Fallback & Search Input Access
       const sessionSearch = await screen.findByTestId("agent-sessions-search-input");
       expect((sessionSearch.getAttribute("aria-label") ?? "").trim().length).toBeGreaterThan(0);
     }
+  });
+
+  it("UX-DESK-04: deduplicates default GlobalSidePanel menu, shows inline empty-state CTAs on ProjectsListView, and avoids Personal Workspace pill truncation", () => {
+    // 1. ProjectsListView empty state with no active filter shows inline primary CTAs and hides Reset Filter
+    const onOpenWizard = vi.fn();
+    const onOpenTemplates = vi.fn();
+    const onOpenOssImport = vi.fn();
+    render(
+      <I18nProvider initialLocale="en">
+        <ProjectsListView
+          projects={[]}
+          onOpenProject={vi.fn()}
+          onProjectsChanged={vi.fn()}
+          onOpenWizard={onOpenWizard}
+          onOpenTemplates={onOpenTemplates}
+          onOpenOssImport={onOpenOssImport}
+        />
+      </I18nProvider>
+    );
+    expect(screen.getByTestId("projects-empty-new-project-btn")).toBeTruthy();
+    expect(screen.getByTestId("projects-empty-from-template-btn")).toBeTruthy();
+    expect(screen.getByTestId("projects-empty-import-oss-btn")).toBeTruthy();
+    expect(screen.queryByTestId("projects-empty-reset-filter-btn")).toBeNull();
+
+    // Activating a status filter shows conditional Reset Filter button and hides zero-projects CTAs
+    fireEvent.click(screen.getByTestId("projects-status-filter-developing"));
+    expect(screen.getByTestId("projects-empty-reset-filter-btn")).toBeTruthy();
+    fireEvent.click(screen.getByTestId("projects-empty-reset-filter-btn"));
+    expect(screen.queryByTestId("projects-empty-reset-filter-btn")).toBeNull();
+    expect(screen.getByTestId("projects-empty-new-project-btn")).toBeTruthy();
+
+    // 2. GlobalSidePanel without onSelectGlobal omits redundant 2x3 MAIN MENU grid
+    cleanup();
+    render(
+      <I18nProvider initialLocale="en">
+        <GlobalSidePanel
+          activeGlobal="apps"
+          projects={[]}
+          activeProjectDir=""
+          onSelectProject={vi.fn()}
+          onOpenWizard={vi.fn()}
+          onAddExisting={vi.fn()}
+          onRefresh={vi.fn()}
+          onReindexProject={vi.fn()}
+          onDeleteProject={vi.fn()}
+        />
+      </I18nProvider>
+    );
+    expect(screen.queryByTestId("sidepanel-nav-menu")).toBeNull();
+
+    // 3. TopBar workspace switcher uses wide enough max-w and full tooltip so "Personal Workspace" does not truncate
+    cleanup();
+    render(
+      <I18nProvider initialLocale="en">
+        <TopBar
+          location={{ kind: "global", view: "projects" }}
+          activeProject={null}
+          projectDir=""
+          searchQuery=""
+          onSearchQueryChange={vi.fn()}
+          onSearch={vi.fn()}
+          onOpenTimeMachine={vi.fn()}
+          onNavigateProjectView={vi.fn()}
+          onOpenWizard={vi.fn()}
+          onRefreshDoctor={vi.fn()}
+          onOpenPalette={vi.fn()}
+        />
+      </I18nProvider>
+    );
+    const switcher = screen.getByTestId("topbar-workspace-switcher");
+    expect(switcher.className).not.toContain("max-w-[140px]");
+    expect(switcher.getAttribute("title")).toContain("Personal Workspace");
   });
 });

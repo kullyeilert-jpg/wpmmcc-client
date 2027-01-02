@@ -2265,7 +2265,6 @@ export default function App() {
               isOrgWorkspace={isOrgWorkspace}
               projects={workspaceProjects}
               activeProjectDir={projectDir}
-              onSelectGlobal={(view) => applyGlobalRoute(resolveGlobalNavTarget(view, null))}
               onSelectProject={(dir) => openProjectDir(dir, "overview")}
               onOpenWizard={() => setWizardOpen(true)}
               onAddExisting={() => void handleBrowseProject()}
@@ -2685,6 +2684,7 @@ export default function App() {
                 onOpenProject={(dir) => openProjectDir(dir, "overview")}
                 onOpenProjectDelivery={(dir) => openProjectDir(dir, "delivery")}
                 onProjectsChanged={() => void loadProjects()}
+                onOpenWizard={() => setWizardOpen(true)}
                 onOpenTasks={() => setProjectsSubTab("tasks")}
                 onOpenTemplates={() => {
                   setProjectsTemplatesMode("projectTemplates");

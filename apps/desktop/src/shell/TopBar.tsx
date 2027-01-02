@@ -264,6 +264,11 @@ export default function TopBar({
     }
   };
 
+  const currentWsLabel =
+    currentWs.workspace_id === PERSONAL_WORKSPACE_ID
+      ? t("fadeWsPersonalLabel")
+      : `${currentWs.display_name}${currentWs.active_member_login ? ` (${currentWs.active_member_login})` : ""}`;
+
   const renderWorkspaceSelector = () => (
     <div
       ref={workspaceBarRef}
@@ -274,10 +279,10 @@ export default function TopBar({
       <select
         data-testid="topbar-workspace-switcher"
         aria-label={t("topbarWorkspaceSwitcherAria")}
-        title={t("topbarWorkspaceSwitcherAria")}
+        title={currentWsLabel}
         value={currentWs.workspace_id}
         onChange={(e) => onSwitchWorkspace?.(e.target.value)}
-        className="max-w-[140px] truncate rounded-lg border border-ink-200 bg-ink-50 px-2 py-1 text-xs font-medium text-ink-900 focus:border-accent focus:bg-white focus:outline-none xl:max-w-[210px]"
+        className="max-w-[180px] truncate rounded-lg border border-ink-200 bg-ink-50 px-2 py-1 text-xs font-medium text-ink-900 focus:border-accent focus:bg-white focus:outline-none lg:max-w-[220px] xl:max-w-[260px]"
       >
         {resolvedWorkspaces.map((ws) => {
           const label =
