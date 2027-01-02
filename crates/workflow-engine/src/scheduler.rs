@@ -470,6 +470,17 @@ impl PersistentWorkflowScheduler {
         let tz = ScheduleTimezone::parse(timezone)?;
         let next_dt = next_fire_after_utc(&cron, &tz, now_utc)?;
         let prev = self.state.schedules.get(&schedule_id).cloned();
+        let next_run_at = match &prev {
+            Some(p)
+                if p.cron_expr == cron.raw
+                    && p.timezone == timezone.trim()
+                    && p.enabled == enabled
+                    && DateTime::parse_from_rfc3339(&p.next_run_at).is_ok() =>
+            {
+                p.next_run_at.clone()
+            }
+            _ => next_dt.to_rfc3339(),
+        };
         let rec = PersistentWorkflowSchedule {
             schedule_id: schedule_id.clone(),
             workspace_id,
@@ -481,7 +492,7 @@ impl PersistentWorkflowScheduler {
             misfire_policy,
             concurrency_policy,
             enabled,
-            next_run_at: next_dt.to_rfc3339(),
+            next_run_at,
             last_fired_slot: prev.as_ref().and_then(|p| p.last_fired_slot.clone()),
             active_run_ids: prev.as_ref().map(|p| p.active_run_ids.clone()).unwrap_or_default(),
             queued_slots: prev.as_ref().map(|p| p.queued_slots.clone()).unwrap_or_default(),
@@ -539,6 +550,42 @@ impl PersistentWorkflowScheduler {
             self.save()?;
         }
         Ok(changed)
+    }
+
+    /// Remove all schedules belonging to `(workspace_id, workflow_id)` and persist atomically.
+    pub fn remove_workflow_schedules(
+        &mut self,
+        workspace_id: &str,
+        workflow_id: &str,
+    ) -> Result<usize, String> {
+        let before = self.state.schedules.len();
+        self.state
+            .schedules
+            .retain(|_, s| !(s.workspace_id == workspace_id && s.workflow_id == workflow_id));
+        let removed = before.saturating_sub(self.state.schedules.len());
+        if removed > 0 {
+            self.save()?;
+        }
+        Ok(removed)
+    }
+
+    /// Remove schedules belonging to `(workspace_id, workflow_id)` whose `schedule_id` is NOT in `keep_ids`.
+    pub fn retain_workflow_schedules(
+        &mut self,
+        workspace_id: &str,
+        workflow_id: &str,
+        keep_ids: &[String],
+    ) -> Result<usize, String> {
+        let before = self.state.schedules.len();
+        self.state.schedules.retain(|sid, s| {
+            !(s.workspace_id == workspace_id && s.workflow_id == workflow_id)
+                || keep_ids.iter().any(|k| k == sid)
+        });
+        let removed = before.saturating_sub(self.state.schedules.len());
+        if removed > 0 {
+            self.save()?;
+        }
+        Ok(removed)
     }
 
     /// Recover after Owner/machine restart (`REQ-44` #5): mark in-flight runs without exit receipt

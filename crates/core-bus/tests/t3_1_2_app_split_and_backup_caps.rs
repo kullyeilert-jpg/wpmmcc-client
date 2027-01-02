@@ -319,6 +319,9 @@ async fn t3_1_2_and_7_app_action_split_enforced_and_workflow_app_backup_scope_re
                     delete_project: None,
                     is_emergency_recovery: None,
                     expected_plan_digest: None,
+                    env_updates: None,
+                    env_delete_keys: None,
+                    restart_after_env: None,
                 },
             )
             .await;

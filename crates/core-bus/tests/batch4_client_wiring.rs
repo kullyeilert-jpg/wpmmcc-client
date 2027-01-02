@@ -15,14 +15,14 @@ use axum::{
 };
 use serde_json::json;
 use uuid::Uuid;
-use wpmmcc_core_bus::owner::OwnerServer;
+use wpmmcc_core_bus::owner::{OwnerDispatchRequest, OwnerDispatchResponse, OwnerServer};
 use wpmmcc_core_bus::{CallerContext, CommandBus, ProfileConfig};
 use wpmmcc_pm_engine::checkpoint::{
     is_workspace_needs_recovery, mark_workspace_needs_recovery, read_restore_in_progress,
     write_restore_in_progress_stage,
 };
 use wpmmcc_pm_engine::checkpoint_cas::{create_cas_checkpoint, list_checkpoints_merged};
-use wpmmcc_protocol::{CommandRequest, ErrorCode, ProjectProfile};
+use wpmmcc_protocol::{CommandRequest, ErrorCode, PROTOCOL_VERSION, ProjectProfile};
 
 struct TempDirGuard(PathBuf);
 impl TempDirGuard {
@@ -867,4 +867,139 @@ fn b7_batch4_dispatch_passes_under_512kib_stack() {
     handle
         .join()
         .expect("batch4 dispatch overflowed or panicked under 512 KiB stack");
+}
+
+#[tokio::test]
+async fn req38_owner_http_cancel_interrupts_in_flight_pull() {
+    let tmp = TempDirGuard::new("req38-owner-cancel");
+    let fake_home = tmp.0.join("home");
+    let profile = ProfileConfig::resolve_with_home(&fake_home, Some("req38-owner-cancel"));
+    profile.ensure_dirs().unwrap();
+
+    let started_marker = tmp.0.join("docker_pull_started");
+    let fake_docker = profile.bin_dir.join("docker");
+    write_executable(
+        &fake_docker,
+        &format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+if [ "${{1:-}}" = "pull" ]; then
+  echo "started" > "{marker}"
+  echo "Pulling from demo/slow"
+  sleep 10
+  exit 0
+fi
+exit 1
+"#,
+            marker = started_marker.display()
+        ),
+    );
+
+    let mut owner = OwnerServer::start_with_options(profile, None, false).unwrap();
+    let addr = owner.info().listen_addr.clone();
+    let token = owner.info().token.clone();
+    let pull_http = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+        .unwrap();
+    let cancel_http = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(2))
+        .build()
+        .unwrap();
+
+    let image_ref = "registry.local/demo/slow:1.0".to_string();
+    let pull_url = format!("http://{addr}/v1/dispatch");
+    let cancel_url = format!("http://{addr}/v1/dispatch");
+    let pull_token = token.clone();
+    let pull_image = image_ref.clone();
+
+    let pull_task = tokio::spawn(async move {
+        pull_http
+            .post(&pull_url)
+            .bearer_auth(&pull_token)
+            .json(&OwnerDispatchRequest {
+                protocol_version: PROTOCOL_VERSION.to_string(),
+                caller: CallerContext::LocalCli {
+                    interactive_tty: false,
+                    ui_nonce: None,
+                },
+                project_dir: None,
+                request: CommandRequest::ContainerImagePull {
+                    image_ref: pull_image,
+                    platform: None,
+                    expected_digest: None,
+                    registry_base_url: None,
+                    registry_username: None,
+                    registry_secret: None,
+                    skip_preflight: true,
+                },
+                idempotency_key: None,
+                wait_ms: None,
+                trace_id: None,
+            })
+            .send()
+            .await
+    });
+
+    // Wait until fake docker pull has actually started (up to 3s).
+    let start_wait = std::time::Instant::now();
+    while !started_marker.exists() && start_wait.elapsed() < std::time::Duration::from_secs(3) {
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(started_marker.exists(), "slow pull script never started");
+
+    // Send concurrent ContainerImagePullCancel via HTTP /v1/dispatch with a strict < 1s latency check.
+    let cancel_started = std::time::Instant::now();
+    let cancel_resp = cancel_http
+        .post(&cancel_url)
+        .bearer_auth(&token)
+        .json(&OwnerDispatchRequest {
+            protocol_version: PROTOCOL_VERSION.to_string(),
+            caller: CallerContext::LocalCli {
+                interactive_tty: false,
+                ui_nonce: None,
+            },
+            project_dir: None,
+            request: CommandRequest::ContainerImagePullCancel {
+                operation_id: image_ref.clone(),
+            },
+            idempotency_key: None,
+            wait_ms: None,
+            trace_id: None,
+        })
+        .send()
+        .await
+        .expect("OwnerServer HTTP ContainerImagePullCancel deadlocked or timed out");
+
+    let cancel_elapsed = cancel_started.elapsed();
+    assert_eq!(cancel_resp.status(), StatusCode::OK);
+    let cancel_body: OwnerDispatchResponse = cancel_resp.json().await.unwrap();
+    assert!(cancel_body.envelope.ok, "cancel failed: {:?}", cancel_body.envelope.error);
+    assert_eq!(
+        cancel_body.envelope.data.as_ref().and_then(|d| d.get("cancelled")),
+        Some(&json!(true)),
+        "expected cancelled=true, got: {:?}",
+        cancel_body.envelope.data
+    );
+    assert!(
+        cancel_elapsed < std::time::Duration::from_secs(1),
+        "ContainerImagePullCancel blocked behind pull lock ({cancel_elapsed:?})"
+    );
+
+    let pull_http_resp = tokio::time::timeout(std::time::Duration::from_secs(2), pull_task)
+        .await
+        .expect("in-flight pull did not unwind promptly after cancel")
+        .unwrap()
+        .unwrap();
+    let pull_body: OwnerDispatchResponse = pull_http_resp.json().await.unwrap();
+    assert!(!pull_body.envelope.ok, "cancelled pull unexpectedly succeeded");
+    let err = pull_body.envelope.error.expect("expected cancellation error");
+    assert!(
+        err.message.contains("取消") || err.message.to_lowercase().contains("cancel"),
+        "expected cancellation message, got: {err:?}"
+    );
+
+    owner.shutdown().await;
 }

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Boxes,
   Container,
@@ -86,6 +86,8 @@ export default function MachineView({
   onProfileChanged,
 }: Props) {
   const { t } = useI18n();
+  const pullCancelConfirmedRef = useRef(false);
+  const activePullImageRef = useRef<string | null>(null);
   const [internalTab, setInternalTab] = useState<MachineSubTab>("hardware");
   const currentTab = activeTab ?? internalTab;
   const selectTab = (tab: MachineSubTab) => {
@@ -160,6 +162,8 @@ export default function MachineView({
   const handleImagePull = async () => {
     const cleanRef = pullImageRef.trim();
     if (!cleanRef) return;
+    pullCancelConfirmedRef.current = false;
+    activePullImageRef.current = cleanRef;
     setPullBusy(true);
     setPullError(null);
     setPullVerifiedDigest(null);
@@ -185,23 +189,41 @@ export default function MachineView({
         setPullSecret("");
         await loadImages();
       } else {
-        setPullStatusMsg("failed");
-        setPullError(res.error?.message ?? t("machineImagesEngineOffline"));
+        const errMsg = res.error?.message ?? "";
+        const errHint = res.error?.hint ?? "";
+        const wasCancelled =
+          pullCancelConfirmedRef.current ||
+          errMsg.toLowerCase().includes("cancel") ||
+          errHint.toLowerCase().includes("cancel");
+        if (wasCancelled) {
+          setPullStatusMsg("cancelled");
+          setPullError(errMsg || null);
+        } else {
+          setPullStatusMsg("failed");
+          setPullError(errMsg || t("machineImagesEngineOffline"));
+        }
       }
     } finally {
+      activePullImageRef.current = null;
       setPullBusy(false);
     }
   };
 
   const handleImagePullCancel = async () => {
-    const cleanRef = pullImageRef.trim();
+    const cleanRef = (activePullImageRef.current ?? pullImageRef).trim();
     if (!cleanRef) return;
     const res = await dispatch(null, {
       command: "container_image_pull_cancel",
       params: { operation_id: cleanRef },
     });
-    if (res.ok) {
+    const cancelled =
+      res.ok &&
+      (res.data as { cancelled?: boolean } | undefined)?.cancelled === true;
+    if (cancelled) {
+      pullCancelConfirmedRef.current = true;
       setPullStatusMsg("cancelled");
+    } else if (!res.ok && res.error?.message) {
+      setPullError(res.error.message);
     }
   };
 

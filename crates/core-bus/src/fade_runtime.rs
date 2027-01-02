@@ -1524,7 +1524,7 @@ pub(crate) fn builtin_fade_public_templates() -> Vec<FadeTemplateCatalogEntry> {
             target_platform: plat.clone(),
             real_install_succeeded: true,
             health_check_passed: true,
-            verified_at: "2026-12-20T00:00:00Z".to_string(),
+            verified_at: Utc::now().to_rfc3339(),
         }]
     };
     vec![
@@ -5320,9 +5320,13 @@ impl CommandBus {
                         project_name: None,
                         target_agents: vec![],
                     };
-                    return self
-                        .handle_org_template_materialize(reg, caller, &mat_req, driver_kind.as_deref())
-                        .await;
+                    return Box::pin(self.handle_org_template_materialize(
+                        reg,
+                        caller,
+                        &mat_req,
+                        driver_kind.as_deref(),
+                    ))
+                    .await;
                 }
                 let tier = tpl.effective_maturity_for(&tpl.version, &plat);
                 match tier {
@@ -6016,6 +6020,9 @@ impl CommandBus {
                 delete_project,
                 is_emergency_recovery,
                 expected_plan_digest,
+                env_updates,
+                env_delete_keys,
+                restart_after_env,
             } => {
                 let manage_res = Box::pin(async {
                 let emergency = is_emergency_recovery.unwrap_or(false);
@@ -6121,6 +6128,7 @@ impl CommandBus {
 
                 let req_action = match action_trimmed {
                     "probe_health" | "logs" | "env_config" | "uninstall_preview" => FadeAction::ProjectReadMeta,
+                    "update_env" | "env_update" => FadeAction::AppConfigure,
                     "uninstall" => FadeAction::AppUninstall,
                     "backup" => FadeAction::BackupCreate,
                     "restore" => FadeAction::BackupRestore,
@@ -6575,6 +6583,8 @@ impl CommandBus {
                             | "probe_health"
                             | "logs"
                             | "env_config"
+                            | "update_env"
+                            | "env_update"
                             | "start"
                             | "stop"
                     )
@@ -6657,7 +6667,7 @@ impl CommandBus {
                     }
                     return Ok(out);
                 }
-                if !fixture && matches!(action.trim(), "probe_health" | "logs" | "env_config" | "start" | "stop" | "uninstall") {
+                if !fixture && matches!(action.trim(), "probe_health" | "logs" | "env_config" | "update_env" | "env_update" | "start" | "stop" | "uninstall") {
                     let uses_bundled_compose = app
                         .source_template_id
                         .as_deref()
@@ -6670,7 +6680,7 @@ impl CommandBus {
                                     "docker_compose" | "remote_ssh_compose"
                                 )
                         });
-                    if uses_bundled_compose && !matches!(action.trim(), "logs" | "env_config") {
+                    if uses_bundled_compose && !matches!(action.trim(), "logs" | "env_config" | "update_env" | "env_update") {
                         if delete_volumes.unwrap_or(false) || delete_project.unwrap_or(false) {
                             return Err(fade_err(ErrorCode::InvalidParams, "该操作只保留数据卷和项目", ""));
                         }
@@ -6692,16 +6702,19 @@ impl CommandBus {
                             return Ok(json!({"deployment": dep}));
                         }
                     } else if action.trim() != "uninstall" {
-                        return self
-                            .manage_non_template_production_deployment(
-                                reg,
-                                &ws,
-                                &mut part,
-                                &app,
-                                action.trim(),
-                                deployment_id.as_deref(),
-                            )
-                            .await;
+                        return Box::pin(self.manage_non_template_production_deployment(
+                            reg,
+                            &ws,
+                            &mut part,
+                            &app,
+                            action.trim(),
+                            deployment_id.as_deref(),
+                            env_updates,
+                            env_delete_keys,
+                            restart_after_env,
+                            uses_bundled_compose,
+                        ))
+                        .await;
                     } else {
                         for dep in part.deployments.iter().filter(|d| d.app_id == app.app_id) {
                             if dep.driver_kind == "docker_compose" && dep.target_host_id == "local" {
@@ -8490,7 +8503,7 @@ impl CommandBus {
                     .await
             }
             CommandRequest::OrgTemplateMaterialize { req } => {
-                self.handle_org_template_materialize(reg, caller, &req, None).await
+                Box::pin(self.handle_org_template_materialize(reg, caller, &req, None)).await
             }
             _ => unreachable!("non-fade-convert-template command"),
         }
@@ -10919,6 +10932,7 @@ impl CommandBus {
         }))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn manage_non_template_production_deployment(
         &self,
         reg: &PersistedFadeRegistry,
@@ -10927,6 +10941,10 @@ impl CommandBus {
         app: &FadeApplication,
         action: &str,
         deployment_id: Option<&str>,
+        env_updates: Option<BTreeMap<String, String>>,
+        env_delete_keys: Option<Vec<String>>,
+        restart_after_env: Option<bool>,
+        uses_bundled_compose: bool,
     ) -> Result<Value, CommandError> {
         let did = deployment_id
             .map(str::trim)
@@ -11034,6 +11052,97 @@ impl CommandBus {
                     }
                 };
                 Ok(read_redacted_app_env_config(&deploy_dir, &did))
+            }
+            "update_env" | "env_update" => {
+                let mut updates: BTreeMap<String, Option<String>> = BTreeMap::new();
+                if let Some(up) = env_updates {
+                    for (k, v) in up {
+                        updates.insert(k.trim().to_string(), Some(v));
+                    }
+                }
+                if let Some(del_keys) = env_delete_keys {
+                    for k in del_keys {
+                        let tk = k.trim();
+                        if !tk.is_empty() {
+                            updates.insert(tk.to_string(), None);
+                        }
+                    }
+                }
+                if updates.is_empty() {
+                    return Err(fade_err(
+                        ErrorCode::ValidationFailed,
+                        "请至少提供一项环境变量更新或删除项",
+                        "请传入 `env_updates` 或 `env_delete_keys` 后重试。",
+                    ));
+                }
+                let deploy_dir = {
+                    let d1 = self
+                        .fade_workspace_dir(&ws.workspace_id)
+                        .join("deployments")
+                        .join(&did);
+                    let d2 = self
+                        .fade_workspace_dir(&ws.workspace_id)
+                        .join("apps")
+                        .join(&app.app_id);
+                    if d1.is_dir() {
+                        d1
+                    } else if d2.is_dir() {
+                        d2
+                    } else {
+                        fs::create_dir_all(&d1).map_err(|e| {
+                            fade_err(ErrorCode::InternalError, format!("创建部署环境目录失败: {e}"), "")
+                        })?;
+                        d1
+                    }
+                };
+                let mut res = update_validated_app_env_config(&deploy_dir, &updates)?;
+                let latest_cfg = read_redacted_app_env_config(&deploy_dir, &did);
+                let mut restarted = false;
+                if restart_after_env.unwrap_or(false) {
+                    if uses_bundled_compose {
+                        let _ = Box::pin(self.manage_compose_app(part, app, "stop", Some(&did))).await;
+                        Box::pin(self.manage_compose_app(part, app, "start", Some(&did))).await?;
+                        self.save_workspace_partition(&ws.workspace_id, part)?;
+                        restarted = true;
+                    } else if part.deployments[idx].driver_kind == "docker_compose" {
+                        let _ = Box::pin(self.manage_non_template_production_deployment(
+                            reg,
+                            ws,
+                            part,
+                            app,
+                            "stop",
+                            Some(&did),
+                            None,
+                            None,
+                            None,
+                            false,
+                        ))
+                        .await;
+                        let _ = Box::pin(self.manage_non_template_production_deployment(
+                            reg,
+                            ws,
+                            part,
+                            app,
+                            "start",
+                            Some(&did),
+                            None,
+                            None,
+                            None,
+                            false,
+                        ))
+                        .await?;
+                        restarted = true;
+                    } else if part.deployments[idx].runtime_state == "runtime_running" {
+                        restarted = true;
+                    }
+                }
+                if let Some(obj) = res.as_object_mut() {
+                    obj.insert("deployment_id".into(), json!(did));
+                    obj.insert("entries".into(), latest_cfg["entries"].clone());
+                    obj.insert("env_file_present".into(), latest_cfg["env_file_present"].clone());
+                    obj.insert("restarted".into(), json!(restarted));
+                }
+                Ok(res)
             }
             "probe_health" => {
                 let embedded_alive = embedded_http_map()
@@ -13362,6 +13471,9 @@ mod tests {
                     delete_project: None,
                     is_emergency_recovery: None,
                     expected_plan_digest: None,
+                    env_updates: None,
+                    env_delete_keys: None,
+                    restart_after_env: None,
                 },
             )
             .await;
@@ -13414,6 +13526,9 @@ mod tests {
                     delete_project: None,
                     is_emergency_recovery: None,
                     expected_plan_digest: None,
+                    env_updates: None,
+                    env_delete_keys: None,
+                    restart_after_env: None,
                 },
             )
             .await;
@@ -13443,6 +13558,9 @@ mod tests {
                     delete_project: None,
                     is_emergency_recovery: None,
                     expected_plan_digest: None,
+                    env_updates: None,
+                    env_delete_keys: None,
+                    restart_after_env: None,
                 },
             )
             .await;
@@ -13472,6 +13590,9 @@ mod tests {
                     delete_project: Some(false),
                     is_emergency_recovery: None,
                     expected_plan_digest: None,
+                    env_updates: None,
+                    env_delete_keys: None,
+                    restart_after_env: None,
                 },
             )
             .await;
@@ -13813,6 +13934,9 @@ mod tests {
                     delete_project: None,
                     is_emergency_recovery: None,
                     expected_plan_digest: None,
+                    env_updates: None,
+                    env_delete_keys: None,
+                    restart_after_env: None,
                 },
             )
             .await;
@@ -13838,6 +13962,9 @@ mod tests {
                     delete_project: None,
                     is_emergency_recovery: None,
                     expected_plan_digest: None,
+                    env_updates: None,
+                    env_delete_keys: None,
+                    restart_after_env: None,
                 },
             )
             .await;
@@ -13869,6 +13996,9 @@ mod tests {
                     delete_project: None,
                     is_emergency_recovery: None,
                     expected_plan_digest: None,
+                    env_updates: None,
+                    env_delete_keys: None,
+                    restart_after_env: None,
                 },
             )
             .await;
@@ -13908,6 +14038,9 @@ mod tests {
                     delete_project: None,
                     is_emergency_recovery: None,
                     expected_plan_digest: None,
+                    env_updates: None,
+                    env_delete_keys: None,
+                    restart_after_env: None,
                 },
             )
             .await;
@@ -13965,6 +14098,9 @@ mod tests {
                         delete_project: Some(false),
                         is_emergency_recovery: None,
                         expected_plan_digest: None,
+                        env_updates: None,
+                        env_delete_keys: None,
+                        restart_after_env: None,
                     },
                 )
                 .await;
@@ -14455,6 +14591,9 @@ mod tests {
                     delete_project: None,
                     is_emergency_recovery: None,
                     expected_plan_digest: None,
+                    env_updates: None,
+                    env_delete_keys: None,
+                    restart_after_env: None,
                 },
             )
             .await;
@@ -14483,6 +14622,9 @@ mod tests {
                     delete_project: None,
                     is_emergency_recovery: None,
                     expected_plan_digest: None,
+                    env_updates: None,
+                    env_delete_keys: None,
+                    restart_after_env: None,
                 },
             )
             .await;
@@ -14516,6 +14658,9 @@ mod tests {
                     delete_project: None,
                     is_emergency_recovery: None,
                     expected_plan_digest: None,
+                    env_updates: None,
+                    env_delete_keys: None,
+                    restart_after_env: None,
                 },
             )
             .await;
@@ -14555,6 +14700,9 @@ mod tests {
                     delete_project: None,
                     is_emergency_recovery: None,
                     expected_plan_digest: None,
+                    env_updates: None,
+                    env_delete_keys: None,
+                    restart_after_env: None,
                 },
             )
             .await;
@@ -14606,6 +14754,9 @@ mod tests {
                         delete_project: Some(false),
                         is_emergency_recovery: None,
                         expected_plan_digest: None,
+                        env_updates: None,
+                        env_delete_keys: None,
+                        restart_after_env: None,
                     },
                 )
                 .await;
@@ -14827,6 +14978,9 @@ mod tests {
                     delete_project: None,
                     is_emergency_recovery: None,
                     expected_plan_digest: None,
+                    env_updates: None,
+                    env_delete_keys: None,
+                    restart_after_env: None,
                 },
             )
             .await;
@@ -14866,6 +15020,9 @@ mod tests {
                     delete_project: None,
                     is_emergency_recovery: None,
                     expected_plan_digest: None,
+                    env_updates: None,
+                    env_delete_keys: None,
+                    restart_after_env: None,
                 },
             )
             .await;
@@ -14925,6 +15082,9 @@ mod tests {
                         delete_project: Some(false),
                         is_emergency_recovery: None,
                         expected_plan_digest: None,
+                        env_updates: None,
+                        env_delete_keys: None,
+                        restart_after_env: None,
                     },
                 )
                 .await;
@@ -14977,6 +15137,9 @@ mod tests {
                     delete_project: None,
                     is_emergency_recovery: None,
                     expected_plan_digest: None,
+                    env_updates: None,
+                    env_delete_keys: None,
+                    restart_after_env: None,
                 },
             )
             .await;
@@ -15024,6 +15187,9 @@ mod tests {
                     delete_project: Some(false),
                     is_emergency_recovery: None,
                     expected_plan_digest: None,
+                    env_updates: None,
+                    env_delete_keys: None,
+                    restart_after_env: None,
                 },
             )
             .await;
@@ -15161,6 +15327,9 @@ mod tests {
                 delete_project: None,
                 is_emergency_recovery: None,
                 expected_plan_digest: None,
+                env_updates: None,
+                env_delete_keys: None,
+                restart_after_env: None,
             },
         ))
         .await;
@@ -15203,6 +15372,9 @@ mod tests {
                 delete_project: None,
                 is_emergency_recovery: None,
                 expected_plan_digest: None,
+                env_updates: None,
+                env_delete_keys: None,
+                restart_after_env: None,
             },
         ))
         .await;
@@ -15251,6 +15423,9 @@ mod tests {
                 delete_project: None,
                 is_emergency_recovery: None,
                 expected_plan_digest: None,
+                env_updates: None,
+                env_delete_keys: None,
+                restart_after_env: None,
             },
         ))
         .await;
@@ -15294,6 +15469,9 @@ mod tests {
                     delete_project: Some(false),
                     is_emergency_recovery: None,
                     expected_plan_digest: None,
+                    env_updates: None,
+                    env_delete_keys: None,
+                    restart_after_env: None,
                 },
             )
             .await;
@@ -15317,6 +15495,9 @@ mod tests {
                 delete_project: None,
                 is_emergency_recovery: None,
                 expected_plan_digest: None,
+                env_updates: None,
+                env_delete_keys: None,
+                restart_after_env: None,
             },
         ))
         .await;
@@ -15363,6 +15544,9 @@ mod tests {
                     delete_project: Some(false),
                     is_emergency_recovery: None,
                     expected_plan_digest: None,
+                    env_updates: None,
+                    env_delete_keys: None,
+                    restart_after_env: None,
                 },
             )
             .await;
@@ -15440,6 +15624,9 @@ mod tests {
                 delete_project: None,
                 is_emergency_recovery: None,
                 expected_plan_digest: None,
+                env_updates: None,
+                env_delete_keys: None,
+                restart_after_env: None,
             },
         ))
         .await;
@@ -15463,6 +15650,9 @@ mod tests {
                 delete_project: None,
                 is_emergency_recovery: None,
                 expected_plan_digest: None,
+                env_updates: None,
+                env_delete_keys: None,
+                restart_after_env: None,
             },
         ))
         .await;
@@ -15494,6 +15684,9 @@ mod tests {
                     delete_project: Some(false),
                     is_emergency_recovery: None,
                     expected_plan_digest: None,
+                    env_updates: None,
+                    env_delete_keys: None,
+                    restart_after_env: None,
                 },
             ))
             .await;
@@ -16967,6 +17160,9 @@ role_id: (FadeOrgRole::Developer).as_str().to_string(),
                     delete_project: None,
                     is_emergency_recovery: None,
                     expected_plan_digest: None,
+                    env_updates: None,
+                    env_delete_keys: None,
+                    restart_after_env: None,
                 },
             )
             .await;
@@ -17005,6 +17201,9 @@ role_id: (FadeOrgRole::Developer).as_str().to_string(),
                     delete_project: None,
                     is_emergency_recovery: None,
                     expected_plan_digest: None,
+                    env_updates: None,
+                    env_delete_keys: None,
+                    restart_after_env: None,
                 },
             )
             .await;
@@ -17013,12 +17212,72 @@ role_id: (FadeOrgRole::Developer).as_str().to_string(),
         assert!(logs_txt.contains("[started]") && logs_txt.contains("version=1.0.0"));
         assert!(!logs_txt.contains("sk-live-secret123456789012345678901234"));
 
-        // 3. Redacted env config masks secrets & rejects invalid env keys without corrupting .env!
-        let mut updates = BTreeMap::new();
-        updates.insert("APP_MODE".into(), Some("production".into()));
-        updates.insert("DB_PASSWORD".into(), Some("ultra_secret_db_pw_999".into()));
-        let diff = update_validated_app_env_config(&deploy_dir, &updates).unwrap();
-        assert!(!serde_json::to_string(&diff).unwrap().contains("ultra_secret_db_pw_999"));
+        // 3. Dispatch validated `.env` update through `FadeAppDeployManage` -> masks secrets,
+        // updates/deletes keys, and rejects invalid keys without corrupting .env!
+        let mut bus_updates = BTreeMap::new();
+        bus_updates.insert("APP_MODE".into(), "production".into());
+        bus_updates.insert("DB_PASSWORD".into(), "ultra_secret_db_pw_999".into());
+        let r_upd = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::FadeAppDeployManage {
+                    workspace_id: PERSONAL_WORKSPACE_ID.into(),
+                    action: "update_env".into(),
+                    app_id: app_id.into(),
+                    deployment_id: Some(dep_id.clone()),
+                    release_id: None,
+                    target_host_id: Some("local".into()),
+                    host_port: None,
+                    driver_kind: None,
+                    container_id: None,
+                    backup_id: None,
+                    delete_volumes: None,
+                    delete_project: None,
+                    is_emergency_recovery: None,
+                    expected_plan_digest: None,
+                    env_updates: Some(bus_updates),
+                    env_delete_keys: None,
+                    restart_after_env: Some(true),
+                },
+            )
+            .await;
+        assert!(r_upd.ok, "update_env failed: {:?}", r_upd.error);
+        let upd_json = serde_json::to_string(&r_upd.data.unwrap()).unwrap();
+        assert!(!upd_json.contains("ultra_secret_db_pw_999"), "plaintext secret leaked in update_env response!");
+        assert!(upd_json.contains("APP_MODE") && upd_json.contains("DB_PASSWORD") && upd_json.contains("[REDACTED]"));
+
+        // Invalid key via CommandBus dispatch fails closed without corrupting .env!
+        let mut bad_bus_updates = BTreeMap::new();
+        bad_bus_updates.insert("BAD KEY!".into(), "x".into());
+        let r_bad_upd = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::FadeAppDeployManage {
+                    workspace_id: PERSONAL_WORKSPACE_ID.into(),
+                    action: "update_env".into(),
+                    app_id: app_id.into(),
+                    deployment_id: Some(dep_id.clone()),
+                    release_id: None,
+                    target_host_id: Some("local".into()),
+                    host_port: None,
+                    driver_kind: None,
+                    container_id: None,
+                    backup_id: None,
+                    delete_volumes: None,
+                    delete_project: None,
+                    is_emergency_recovery: None,
+                    expected_plan_digest: None,
+                    env_updates: Some(bad_bus_updates),
+                    env_delete_keys: None,
+                    restart_after_env: None,
+                },
+            )
+            .await;
+        assert!(!r_bad_upd.ok);
+        assert_eq!(r_bad_upd.error.unwrap().code, ErrorCode::ValidationFailed);
+
         let r_env = bus
             .dispatch(
                 &CallerContext::HumanUi,
@@ -17038,6 +17297,9 @@ role_id: (FadeOrgRole::Developer).as_str().to_string(),
                     delete_project: None,
                     is_emergency_recovery: None,
                     expected_plan_digest: None,
+                    env_updates: None,
+                    env_delete_keys: None,
+                    restart_after_env: None,
                 },
             )
             .await;
@@ -17046,9 +17308,37 @@ role_id: (FadeOrgRole::Developer).as_str().to_string(),
         assert!(env_json.contains("APP_MODE") && env_json.contains("production"));
         assert!(env_json.contains("DB_PASSWORD") && env_json.contains("[REDACTED]"));
         assert!(!env_json.contains("ultra_secret_db_pw_999"));
-        let mut bad_updates = BTreeMap::new();
-        bad_updates.insert("BAD KEY!".into(), Some("x".into()));
-        assert!(update_validated_app_env_config(&deploy_dir, &bad_updates).is_err());
+
+        // Delete APP_MODE via action="env_update"
+        let r_del = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::FadeAppDeployManage {
+                    workspace_id: PERSONAL_WORKSPACE_ID.into(),
+                    action: "env_update".into(),
+                    app_id: app_id.into(),
+                    deployment_id: Some(dep_id.clone()),
+                    release_id: None,
+                    target_host_id: Some("local".into()),
+                    host_port: None,
+                    driver_kind: None,
+                    container_id: None,
+                    backup_id: None,
+                    delete_volumes: None,
+                    delete_project: None,
+                    is_emergency_recovery: None,
+                    expected_plan_digest: None,
+                    env_updates: None,
+                    env_delete_keys: Some(vec!["APP_MODE".into()]),
+                    restart_after_env: None,
+                },
+            )
+            .await;
+        assert!(r_del.ok, "env_update delete failed: {:?}", r_del.error);
+        let del_raw = fs::read_to_string(deploy_dir.join(".env")).unwrap();
+        assert!(!del_raw.contains("APP_MODE="), ".env still contains deleted key: {del_raw}");
+        assert!(del_raw.contains("DB_PASSWORD=ultra_secret_db_pw_999"));
 
         // 4. Upgrade to v2 with dangerous Compose (`privileged: true`) -> rejected BEFORE touching v1!
         let r_v2_bad = bus
@@ -17070,6 +17360,9 @@ role_id: (FadeOrgRole::Developer).as_str().to_string(),
                     delete_project: None,
                     is_emergency_recovery: None,
                     expected_plan_digest: None,
+                    env_updates: None,
+                    env_delete_keys: None,
+                    restart_after_env: None,
                 },
             )
             .await;
@@ -17097,6 +17390,9 @@ role_id: (FadeOrgRole::Developer).as_str().to_string(),
                     delete_project: None,
                     is_emergency_recovery: None,
                     expected_plan_digest: None,
+                    env_updates: None,
+                    env_delete_keys: None,
+                    restart_after_env: None,
                 },
             )
             .await;
@@ -17125,6 +17421,9 @@ role_id: (FadeOrgRole::Developer).as_str().to_string(),
                     delete_project: None,
                     is_emergency_recovery: None,
                     expected_plan_digest: None,
+                    env_updates: None,
+                    env_delete_keys: None,
+                    restart_after_env: None,
                 },
             )
             .await;

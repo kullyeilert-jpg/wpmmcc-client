@@ -2816,6 +2816,7 @@ impl CommandBus {
         hostname: &str,
         local_target_url: &str,
     ) -> Option<String> {
+        let trace_id = crate::trace_ctx::current_trace_id().unwrap_or_default();
         let _ = self.ensure_mock_suite_hydrated().await;
         let integrations_file = self.v2_store_dir_pub().ok()?.join("integrations-vault.json");
         let store = self.load_integrations_store_pub(&integrations_file).ok()?;
@@ -2831,6 +2832,7 @@ impl CommandBus {
         };
         if token.is_empty() || account_id.is_empty() || tunnel_id.is_empty() {
             tracing::warn!(
+                trace_id = %trace_id,
                 has_token = !token.is_empty(),
                 has_account_id = !account_id.is_empty(),
                 has_tunnel_id = !tunnel_id.is_empty(),
@@ -2895,6 +2897,7 @@ impl CommandBus {
             Ok(r) => r,
             Err(e) => {
                 tracing::warn!(
+                    trace_id = %trace_id,
                     endpoint = %url,
                     error = %e,
                     "Cloudflare Tunnel remote configuration fetch failed (fail-closed)"
@@ -2911,6 +2914,7 @@ impl CommandBus {
                 Ok(v) => v,
                 Err(e) => {
                     tracing::warn!(
+                        trace_id = %trace_id,
                         endpoint = %url,
                         error = %e,
                         "Cloudflare Tunnel remote configuration JSON parse failed (fail-closed)"
@@ -2920,6 +2924,7 @@ impl CommandBus {
             };
             if existing_json.get("success").and_then(Value::as_bool) != Some(true) {
                 tracing::warn!(
+                    trace_id = %trace_id,
                     endpoint = %url,
                     "Cloudflare Tunnel remote configuration returned success!=true (fail-closed)"
                 );
@@ -2949,6 +2954,7 @@ impl CommandBus {
                         }
                         Some(_) => {
                             tracing::warn!(
+                                trace_id = %trace_id,
                                 endpoint = %url,
                                 "Cloudflare Tunnel remote configuration had non-array config.ingress (fail-closed)"
                             );
@@ -2957,6 +2963,7 @@ impl CommandBus {
                     },
                     Some(_) => {
                         tracing::warn!(
+                            trace_id = %trace_id,
                             endpoint = %url,
                             "Cloudflare Tunnel remote configuration had non-object result.config (fail-closed)"
                         );
@@ -2965,6 +2972,7 @@ impl CommandBus {
                 },
                 Some(_) => {
                     tracing::warn!(
+                        trace_id = %trace_id,
                         endpoint = %url,
                         "Cloudflare Tunnel remote configuration had non-object result (fail-closed)"
                     );
@@ -2973,6 +2981,7 @@ impl CommandBus {
             }
         } else {
             tracing::warn!(
+                trace_id = %trace_id,
                 endpoint = %url,
                 status = existing_status.as_u16(),
                 "Cloudflare Tunnel remote configuration fetch returned non-2xx status (fail-closed)"
@@ -3001,6 +3010,7 @@ impl CommandBus {
             Ok(r) => r,
             Err(e) => {
                 tracing::warn!(
+                    trace_id = %trace_id,
                     endpoint = %url,
                     error = %e,
                     "Cloudflare Tunnel remote sync request failed (fail-closed)"
@@ -3019,6 +3029,7 @@ impl CommandBus {
                 Some("active_cf_tunnel_synced".to_string())
             } else {
                 tracing::warn!(
+                    trace_id = %trace_id,
                     endpoint = %url,
                     "Cloudflare Tunnel remote sync returned success=false (fail-closed)"
                 );
@@ -3026,6 +3037,7 @@ impl CommandBus {
             }
         } else {
             tracing::warn!(
+                trace_id = %trace_id,
                 endpoint = %url,
                 status = resp.status().as_u16(),
                 "Cloudflare Tunnel remote sync returned non-2xx status (fail-closed)"

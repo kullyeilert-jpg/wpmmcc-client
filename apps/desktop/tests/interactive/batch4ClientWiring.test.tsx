@@ -3,6 +3,7 @@ import { describe, it, expect, vi, afterEach, beforeEach } from "vitest";
 import { render, screen, cleanup, fireEvent, waitFor } from "@testing-library/react";
 import { I18nProvider } from "../../src/i18n";
 import AgentsView from "../../src/views/AgentsView";
+import FadeAppsCenterView from "../../src/views/FadeAppsCenterView";
 import MachineView from "../../src/views/MachineView";
 import WorkflowsView from "../../src/views/WorkflowsView";
 import { createDefaultPersonalWorkspace } from "../../src/controllers/fadeWorkspaceController";
@@ -400,6 +401,7 @@ describe("Batch 4 Client Wiring & UX02", () => {
     const calls: Call[] = [];
     let releaseSlowPull: (() => void) | null = null;
     let pullAttempt = 0;
+    let cancelAttempt = 0;
 
     vi.spyOn(bridge, "dispatch").mockImplementation(async (_dir, req) => {
       const { command, params } = req as unknown as {
@@ -445,7 +447,7 @@ describe("Batch 4 Client Wiring & UX02", () => {
             project_id: null,
             data: null,
             advisory_warnings: [],
-            error: { code: "CANCELLED", message: "Cancelled", hint: "", retryable: false },
+            error: { code: "INTERNAL_ERROR", message: "Cancelled", hint: "", retryable: false },
             meta: { duration_ms: 5 },
           } as never;
         }
@@ -457,6 +459,10 @@ describe("Batch 4 Client Wiring & UX02", () => {
         });
       }
       if (command === "container_image_pull_cancel") {
+        cancelAttempt += 1;
+        if (cancelAttempt === 1) {
+          return ok({ ok: true, operation_id: params?.operation_id, cancelled: false });
+        }
         releaseSlowPull?.();
         return ok({ ok: true, operation_id: params?.operation_id, cancelled: true });
       }
@@ -491,19 +497,33 @@ describe("Batch 4 Client Wiring & UX02", () => {
 
     expect(await screen.findByTestId("machine-pull-preflight-result")).toBeTruthy();
 
-    // First pull -> cancel while active
+    // First pull -> cancel returning cancelled=false MUST NOT mark status as cancelled
     fireEvent.click(screen.getByTestId("machine-pull-start-btn"));
     const cancelBtn = await screen.findByTestId("machine-pull-cancel-btn");
     fireEvent.click(cancelBtn);
 
     await waitFor(() => {
       expect(
-        calls.some(
+        calls.filter((c) => c.command === "container_image_pull_cancel").length
+      ).toBe(1);
+    });
+    expect(screen.getByTestId("machine-image-pull-panel").textContent).toContain("Pull status: pulling");
+    expect(screen.getByTestId("machine-image-pull-panel").textContent).not.toContain("Pull status: cancelled");
+
+    // Second cancel returning cancelled=true transitions status to cancelled
+    fireEvent.click(cancelBtn);
+
+    await waitFor(() => {
+      expect(
+        calls.filter(
           (c) =>
             c.command === "container_image_pull_cancel" &&
             c.params.operation_id === "registry.example.com/team/app:1.0"
-        )
-      ).toBe(true);
+        ).length
+      ).toBe(2);
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("machine-image-pull-panel").textContent).toContain("Pull status: cancelled");
     });
 
     // Second pull -> completes & clears secret field
@@ -778,5 +798,157 @@ describe("Batch 4 Client Wiring & UX02", () => {
     expect(screen.getByTestId("agent-software-pkg-badge").textContent).toContain(
       "@anthropic-ai/claude-code"
     );
+  });
+
+  it("REQ-41: FadeAppsCenterView renders per-deployment redacted logs and validated .env editor", async () => {
+    const calls: Call[] = [];
+    vi.spyOn(bridge, "dispatch").mockImplementation(async (_dir, req) => {
+      const { command, params } = req as unknown as {
+        command: string;
+        params?: Record<string, unknown>;
+      };
+      calls.push({ command, params: params ?? {} });
+      if (command === "fade_app_list") {
+        return ok({
+          workspace_id: "personal",
+          applications: [
+            {
+              app_id: "fapp_demo",
+              name: "Demo App",
+              app_type: "direct_app",
+              origin_kind: "official_template",
+              active_release_id: "rel_1",
+              has_source_code: false,
+              license_spdx: "MIT",
+              license_allows_modification: false,
+              envelope: {
+                asset_id: "fapp_demo",
+                display_name: "Demo App",
+              },
+            },
+          ],
+          releases: [
+            {
+              release_id: "rel_1",
+              app_id: "fapp_demo",
+              version: "1.0.0",
+              default_port: 18080,
+            },
+          ],
+          deployments: [
+            {
+              deployment_id: "dep_demo_1",
+              app_id: "fapp_demo",
+              release_id: "rel_1",
+              target_host_id: "local",
+              host_port: 18080,
+              driver_kind: "docker_compose",
+              runtime_state: "runtime_running",
+              business_health_state: "business_healthy",
+              attached_volume_ids: [],
+            },
+          ],
+          backups: [],
+          retained_app_data: [],
+        });
+      }
+      if (command === "fade_app_deploy_manage") {
+        const act = params?.action;
+        if (act === "logs") {
+          return ok({
+            ok: true,
+            deployment_id: "dep_demo_1",
+            source: "container_logs",
+            logs: "[started] API_KEY=[REDACTED] ready",
+            fetched_at: "2027-01-02T09:00:00Z",
+          });
+        }
+        if (act === "env_config") {
+          return ok({
+            ok: true,
+            deployment_id: "dep_demo_1",
+            env_file_present: true,
+            entries: [
+              { key: "APP_MODE", value: "staging", is_secret: false, is_set: true },
+              { key: "DB_PASSWORD", value: "[REDACTED]", is_secret: true, is_set: true },
+              { key: "OLD_KEY", value: "legacy", is_secret: false, is_set: true },
+            ],
+          });
+        }
+        if (act === "update_env") {
+          return ok({
+            ok: true,
+            deployment_id: "dep_demo_1",
+            restarted: true,
+            diff: [
+              { key: "APP_MODE", change: "updated", is_secret: false, display_value: "production" },
+              { key: "API_TOKEN", change: "added", is_secret: true, display_value: "[REDACTED]" },
+              { key: "OLD_KEY", change: "removed", is_secret: false },
+            ],
+            entries: [
+              { key: "APP_MODE", value: "production", is_secret: false, is_set: true },
+              { key: "API_TOKEN", value: "[REDACTED]", is_secret: true, is_set: true },
+              { key: "DB_PASSWORD", value: "[REDACTED]", is_secret: true, is_set: true },
+            ],
+          });
+        }
+      }
+      return ok({ containers: [], templates: [], items: [], adapters: [], tools: [], grants: [] });
+    });
+
+    render(
+      <I18nProvider initialLocale="en">
+        <FadeAppsCenterView
+          activeWorkspace={createDefaultPersonalWorkspace() as never}
+          refreshToken={0}
+          onProjectsChanged={vi.fn()}
+          onOpenProjectDir={vi.fn()}
+        />
+      </I18nProvider>
+    );
+
+    const logsBtn = await screen.findByTestId("fade-app-logs-btn-dep_demo_1");
+    fireEvent.click(logsBtn);
+    const logsPanel = await screen.findByTestId("fade-app-logs-panel");
+    expect(logsPanel.textContent).toContain("[REDACTED]");
+
+    fireEvent.click(screen.getByTestId("fade-app-env-btn-dep_demo_1"));
+    const envPanel = await screen.findByTestId("fade-app-env-panel");
+    expect(envPanel.textContent).toContain("DB_PASSWORD");
+    expect(envPanel.textContent).toContain("[REDACTED]");
+
+    fireEvent.click(screen.getByTestId("fade-app-env-del-OLD_KEY"));
+    fireEvent.change(screen.getByTestId("fade-app-env-key-input"), {
+      target: { value: "APP_MODE" },
+    });
+    fireEvent.change(screen.getByTestId("fade-app-env-val-input"), {
+      target: { value: "production" },
+    });
+    fireEvent.click(screen.getByTestId("fade-app-env-stage-btn"));
+
+    fireEvent.change(screen.getByTestId("fade-app-env-key-input"), {
+      target: { value: "API_TOKEN" },
+    });
+    fireEvent.change(screen.getByTestId("fade-app-env-val-input"), {
+      target: { value: "secret_tok_value_999" },
+    });
+    fireEvent.click(screen.getByTestId("fade-app-env-restart-checkbox"));
+    fireEvent.click(screen.getByTestId("fade-app-env-save-btn"));
+
+    const diffBanner = await screen.findByTestId("fade-app-env-diff-banner");
+    expect(diffBanner.textContent).toContain("APP_MODE:updated=production");
+    expect(diffBanner.textContent).toContain("API_TOKEN:added=[REDACTED]");
+    expect(diffBanner.textContent).not.toContain("secret_tok_value_999");
+
+    const updCall = calls.find(
+      (c) => c.command === "fade_app_deploy_manage" && c.params.action === "update_env"
+    );
+    expect(updCall).toBeTruthy();
+    expect(updCall?.params.env_updates).toEqual({
+      APP_MODE: "production",
+      API_TOKEN: "secret_tok_value_999",
+    });
+    expect(updCall?.params.env_delete_keys).toEqual(["OLD_KEY"]);
+    expect(updCall?.params.restart_after_env).toBe(true);
   });
 });

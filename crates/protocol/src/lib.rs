@@ -5463,6 +5463,12 @@ pub enum CommandRequest {
         delete_project: Option<bool>,
         #[serde(default)]
         is_emergency_recovery: Option<bool>,
+        #[serde(default)]
+        env_updates: Option<BTreeMap<String, String>>,
+        #[serde(default)]
+        env_delete_keys: Option<Vec<String>>,
+        #[serde(default)]
+        restart_after_env: Option<bool>,
     },
     FadeAppConvertToProject {
         workspace_id: String,
@@ -8500,6 +8506,7 @@ mod tests {
                 target_host_id: Some("registered-stage".into()), deployment_id: None,
                 release_id: None, host_port: None, driver_kind: None, container_id: None, expected_plan_digest: None, backup_id: None,
                 delete_volumes: None, delete_project: None, is_emergency_recovery: None,
+                env_updates: None, env_delete_keys: None, restart_after_env: None,
             };
             assert_eq!(request.permission_level(), PermissionLevel::L3HumanOnly);
         }
@@ -9496,6 +9503,9 @@ mod tests {
                 delete_volumes: None,
                 delete_project: None,
                 is_emergency_recovery: None,
+                env_updates: None,
+                env_delete_keys: None,
+                restart_after_env: None,
             },
             CommandRequest::FadeAppConvertToProject {
                 workspace_id: "personal".into(),

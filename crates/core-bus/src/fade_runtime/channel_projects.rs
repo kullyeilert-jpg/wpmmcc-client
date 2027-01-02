@@ -1923,8 +1923,10 @@ impl CommandBus {
             | CommandRequest::FadeContainerLeaveChannel { .. }
             | CommandRequest::FadeChannelContainersList { .. }
             | CommandRequest::FadeChannelContainerSetStatus { .. } => {
-                crate::fade_runtime::channel_runtime::handle_runtime_command(self, reg, caller, request)
-                    .await
+                Box::pin(crate::fade_runtime::channel_runtime::handle_runtime_command(
+                    self, reg, caller, request,
+                ))
+                .await
             }
             _ => Err(fade_err(ErrorCode::InternalError, "非频道项目命令被误路由", "")),
         }

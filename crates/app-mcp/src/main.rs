@@ -1088,8 +1088,27 @@ fn build_self_check_report(profile_name: &str) -> serde_json::Value {
     })
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
+    const STACK_SIZE: usize = 8 * 1024 * 1024;
+    let thread = std::thread::Builder::new()
+        .name("wpmmcc-dev-mcp-main".into())
+        .stack_size(STACK_SIZE)
+        .spawn(|| {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .thread_stack_size(STACK_SIZE)
+                .build()
+                .map_err(|e| anyhow::anyhow!("failed to build tokio runtime: {e}"))?;
+            rt.block_on(async_main())
+        })
+        .map_err(|e| anyhow::anyhow!("failed to spawn wpmmcc-dev-mcp-main thread: {e}"))?;
+    match thread.join() {
+        Ok(res) => res,
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
+}
+
+async fn async_main() -> anyhow::Result<()> {
     let cli = McpCli::parse();
     let profile_cfg = ProfileConfig::resolve(cli.profile.as_deref());
 

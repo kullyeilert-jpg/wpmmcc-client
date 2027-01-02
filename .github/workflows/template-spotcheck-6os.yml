@@ -4,11 +4,12 @@ name: 6-OS Representative Template Spot-Check
   workflow_dispatch:
     inputs:
       round:
-        description: "Representative template spot-check round (round1, round2, round3)"
+        description: "Representative template spot-check round (all, round1, round2, round3)"
         type: choice
         required: true
-        default: "round1"
+        default: "all"
         options:
+          - all
           - round1
           - round2
           - round3
@@ -53,6 +54,7 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
+      RUST_MIN_STACK: "8388608"
       PYTHONUTF8: "1"
       PYTHONUNBUFFERED: "1"
       WPMMCC_SECRET_BACKEND: file
@@ -146,20 +148,26 @@ jobs:
             EXTRA_ARGS+=(--require-live)
           fi
 
-          echo "[INFO] Launching template spot-check (${{ inputs.round }} / ${{ matrix.label }}) via ${PYTHON_CMD[*]}"
-          "${PYTHON_CMD[@]}" -B scripts/run-template-spotcheck-matrix.py \
-            --round "${{ inputs.round }}" \
-            --platform-label "${{ matrix.label }}" \
-            --report-path "spotcheck-report-${{ inputs.round }}-${{ matrix.label }}.json" \
-            --observe-path "spotcheck-observe-${{ inputs.round }}-${{ matrix.label }}.json" \
-            "${EXTRA_ARGS[@]}"
+          ROUNDS=("${{ inputs.round }}")
+          if [ "${{ inputs.round }}" = "all" ]; then
+            ROUNDS=(round1 round2 round3)
+          fi
+          for round_name in "${ROUNDS[@]}"; do
+            echo "[INFO] Launching template spot-check ($round_name / ${{ matrix.label }}) via ${PYTHON_CMD[*]}"
+            "${PYTHON_CMD[@]}" -B scripts/run-template-spotcheck-matrix.py \
+              --round "$round_name" \
+              --platform-label "${{ matrix.label }}" \
+              --report-path "spotcheck-report-${round_name}-${{ matrix.label }}.json" \
+              --observe-path "spotcheck-observe-${round_name}-${{ matrix.label }}.json" \
+              "${EXTRA_ARGS[@]}"
+          done
 
       - name: Upload redacted spot-check report artifact
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: spotcheck-report-${{ inputs.round }}-${{ matrix.label }}
-          path: spotcheck-report-${{ inputs.round }}-${{ matrix.label }}.json
+          path: spotcheck-report-*-${{ matrix.label }}.json
           if-no-files-found: warn
           retention-days: 14
 
@@ -168,6 +176,6 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: spotcheck-observe-${{ inputs.round }}-${{ matrix.label }}
-          path: spotcheck-observe-${{ inputs.round }}-${{ matrix.label }}.json
+          path: spotcheck-observe-*-${{ matrix.label }}.json
           if-no-files-found: warn
           retention-days: 14

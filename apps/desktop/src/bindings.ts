@@ -1685,6 +1685,9 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 	delete_volumes?: boolean | null,
 	delete_project?: boolean | null,
 	is_emergency_recovery?: boolean | null,
+	env_updates?: { [key in string]: string } | null,
+	env_delete_keys?: string[] | null,
+	restart_after_env?: boolean | null,
 } } | { command: "fade_app_convert_to_project"; params: {
 	workspace_id: string,
 	app_id: string,
@@ -3192,6 +3195,9 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 	delete_volumes: boolean | null,
 	delete_project: boolean | null,
 	is_emergency_recovery: boolean | null,
+	env_updates: { [key in string]: string } | null,
+	env_delete_keys: string[] | null,
+	restart_after_env: boolean | null,
 } } | { command: "fade_app_convert_to_project"; params: {
 	workspace_id: string,
 	app_id: string,

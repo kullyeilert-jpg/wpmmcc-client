@@ -44,12 +44,14 @@ pub mod trace_ctx {
         CURRENT_TRACE_ID.try_with(Clone::clone).ok()
     }
 
-    /// Run `fut` with `trace_id` bound in task-local storage.
+    /// Run `fut` with `trace_id` bound in task-local storage and an active tracing span (`CR-05`).
     pub async fn with_trace_id<F, T>(trace_id: String, fut: F) -> T
     where
         F: Future<Output = T>,
     {
-        CURRENT_TRACE_ID.scope(trace_id, fut).await
+        use tracing::Instrument;
+        let span = tracing::info_span!("req", trace_id = %trace_id);
+        CURRENT_TRACE_ID.scope(trace_id, fut).instrument(span).await
     }
 
     /// Normalize an optional incoming trace id, generating a fresh one if absent or malformed.
@@ -2232,6 +2234,15 @@ impl CommandBus {
                 CommandRequest::ManageOperation { operation_id, .. } => {
                     format!("op_ctrl:{}", operation_id.trim())
                 }
+                CommandRequest::ContainerImagePull { image_ref, .. } => {
+                    format!("img_pull:{}", image_ref.trim())
+                }
+                CommandRequest::ContainerImagePullCancel { operation_id } => {
+                    format!("img_pull_ctrl:{}", operation_id.trim())
+                }
+                CommandRequest::WorkflowRunCancel { run_id, .. } => {
+                    format!("wf_run_ctrl:{}", run_id.trim())
+                }
                 CommandRequest::EnvControl { .. }
                 | CommandRequest::TestRun { .. }
                 | CommandRequest::WorktreeCreate { .. }
@@ -4293,26 +4304,25 @@ impl CommandBus {
                 upstream_url,
                 org_id,
             } => {
-                return match self
-                    .handle_template_cloud_publish(
-                        api_base_url.as_deref(),
-                        template_path,
-                        validation_bundle_path.as_deref(),
-                        target_template_id.as_deref(),
-                        slug.as_deref(),
-                        name.as_deref(),
-                        version.as_deref(),
-                        description.as_deref(),
-                        primary_category.as_deref(),
-                        category.as_deref(),
-                        visibility.as_deref(),
-                        changelog.as_deref(),
-                        tags,
-                        license.as_deref(),
-                        upstream_url.as_deref(),
-                        org_id.as_deref(),
-                    )
-                    .await
+                return match Box::pin(self.handle_template_cloud_publish(
+                    api_base_url.as_deref(),
+                    template_path,
+                    validation_bundle_path.as_deref(),
+                    target_template_id.as_deref(),
+                    slug.as_deref(),
+                    name.as_deref(),
+                    version.as_deref(),
+                    description.as_deref(),
+                    primary_category.as_deref(),
+                    category.as_deref(),
+                    visibility.as_deref(),
+                    changelog.as_deref(),
+                    tags,
+                    license.as_deref(),
+                    upstream_url.as_deref(),
+                    org_id.as_deref(),
+                ))
+                .await
                 {
                     Ok(rep) => ok_json(command_id, None, &rep, vec![], started),
                     Err(e) => CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
@@ -4880,6 +4890,47 @@ impl CommandBus {
                 skip_preflight,
             } => {
                 let cred = build_registry_cred(registry_username.as_deref(), registry_secret.as_deref());
+                let op_key = operation_id
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| format!("pull_{}", Uuid::new_v4().simple()));
+                let local_cancel_registered = cancel_rx.is_none();
+                let effective_cancel_rx = match cancel_rx {
+                    Some(rx) => Some(rx),
+                    None => Some(self.register_cancellation(&op_key)),
+                };
+                self.record_image_pull_state(
+                    &op_key,
+                    image_ref,
+                    serde_json::json!({
+                        "operation_id": op_key,
+                        "image": image_ref,
+                        "status": "pulling",
+                        "events_count": 0,
+                        "latest_event": serde_json::Value::Null,
+                    }),
+                );
+                if effective_cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+                    if local_cancel_registered {
+                        self.unregister_cancellation(&op_key);
+                    }
+                    self.record_image_pull_state(
+                        &op_key,
+                        image_ref,
+                        serde_json::json!({
+                            "operation_id": op_key,
+                            "image": image_ref,
+                            "status": "cancelled",
+                            "error": "拉取任务在预检前已取消",
+                        }),
+                    );
+                    return CommandEnvelope::failure(
+                        command_id,
+                        None,
+                        cancelled_cmd_err("拉取任务在预检前已取消"),
+                        meta_elapsed(started),
+                    );
+                }
+
                 let mut eff_digest = expected_digest
                     .as_deref()
                     .map(str::trim)
@@ -4895,9 +4946,47 @@ impl CommandBus {
                         storage_path: Some(self.profile.data_dir.clone()),
                         ..Default::default()
                     };
-                    match wpmmcc_env_providers::image_manager::preflight_image_pull(&pf_req).await {
+                    let pf_res = if let Some(mut crx) = effective_cancel_rx.clone() {
+                        tokio::select! {
+                            r = wpmmcc_env_providers::image_manager::preflight_image_pull(&pf_req) => Some(r),
+                            _ = async {
+                                while !*crx.borrow() {
+                                    if crx.changed().await.is_err() {
+                                        std::future::pending::<()>().await;
+                                    }
+                                }
+                            } => None,
+                        }
+                    } else {
+                        Some(wpmmcc_env_providers::image_manager::preflight_image_pull(&pf_req).await)
+                    };
+                    let Some(pf_out) = pf_res else {
+                        if local_cancel_registered {
+                            self.unregister_cancellation(&op_key);
+                        }
+                        self.record_image_pull_state(
+                            &op_key,
+                            image_ref,
+                            serde_json::json!({
+                                "operation_id": op_key,
+                                "image": image_ref,
+                                "status": "cancelled",
+                                "error": "拉取任务在预检阶段已取消",
+                            }),
+                        );
+                        return CommandEnvelope::failure(
+                            command_id,
+                            None,
+                            cancelled_cmd_err("拉取任务在预检阶段已取消"),
+                            meta_elapsed(started),
+                        );
+                    };
+                    match pf_out {
                         Ok(pf) => {
                             if !pf.ok {
+                                if local_cancel_registered {
+                                    self.unregister_cancellation(&op_key);
+                                }
                                 let code = match pf.failure_code.as_deref() {
                                     Some(fc)
                                         if fc.contains("rate_limited")
@@ -4937,6 +5026,9 @@ impl CommandBus {
                             }
                         }
                         Err(err) => {
+                            if local_cancel_registered {
+                                self.unregister_cancellation(&op_key);
+                            }
                             return CommandEnvelope::failure(
                                 command_id,
                                 None,
@@ -4961,6 +5053,9 @@ impl CommandBus {
                             )
                         })
                 else {
+                    if local_cancel_registered {
+                        self.unregister_cancellation(&op_key);
+                    }
                     return CommandEnvelope::failure(
                         command_id,
                         None,
@@ -4975,25 +5070,27 @@ impl CommandBus {
                     );
                 };
 
-                let op_key = operation_id
-                    .map(ToString::to_string)
-                    .unwrap_or_else(|| format!("pull_{}", Uuid::new_v4().simple()));
-                let local_cancel_registered = cancel_rx.is_none();
-                let effective_cancel_rx = match cancel_rx {
-                    Some(rx) => Some(rx),
-                    None => Some(self.register_cancellation(&op_key)),
-                };
-                self.record_image_pull_state(
-                    &op_key,
-                    image_ref,
-                    serde_json::json!({
-                        "operation_id": op_key,
-                        "image": image_ref,
-                        "status": "pulling",
-                        "events_count": 0,
-                        "latest_event": serde_json::Value::Null,
-                    }),
-                );
+                if effective_cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+                    if local_cancel_registered {
+                        self.unregister_cancellation(&op_key);
+                    }
+                    self.record_image_pull_state(
+                        &op_key,
+                        image_ref,
+                        serde_json::json!({
+                            "operation_id": op_key,
+                            "image": image_ref,
+                            "status": "cancelled",
+                            "error": "拉取任务在启动前已取消",
+                        }),
+                    );
+                    return CommandEnvelope::failure(
+                        command_id,
+                        None,
+                        cancelled_cmd_err("拉取任务在启动前已取消"),
+                        meta_elapsed(started),
+                    );
+                }
 
                 let ctx = wpmmcc_env_providers::EnvContext {
                     project_id: "global-image-pull".to_string(),
@@ -24038,9 +24135,9 @@ fn build_registry_cred(
 
 fn cancelled_cmd_err(msg: &str) -> CommandError {
     CommandError {
-        code: ErrorCode::InternalError,
+        code: ErrorCode::EnvUnavailable,
         message: msg.to_string(),
-        hint: "操作已被用户主动取消。".to_string(),
+        hint: "操作已被用户主动取消 (cancelled)。".to_string(),
         retryable: false,
         trace_id: None,
     }
@@ -39926,6 +40023,26 @@ compose_service = "db"
                         )
                         .await;
                     assert!(wf_res.ok, "WorkflowList failed under 512 KiB stack: {:?}", wf_res.error);
+
+                    // ProjectDispatch check under 512 KiB stack
+                    let proj_dir = bus_clone.profile.data_dir.join("b7-proj");
+                    let init_res = bus_clone
+                        .dispatch(
+                            &caller,
+                            None,
+                            CommandRequest::ProjectInit {
+                                dir: proj_dir.to_string_lossy().to_string(),
+                                name: "b7-proj".into(),
+                                profile: ProjectProfile::Web,
+                                overwrite: false,
+                            },
+                        )
+                        .await;
+                    assert!(init_res.ok, "ProjectInit failed under 512 KiB stack: {:?}", init_res.error);
+                    let dep_hist = bus_clone
+                        .dispatch(&caller, Some(&proj_dir), CommandRequest::DeployHistoryList)
+                        .await;
+                    assert!(dep_hist.ok, "DeployHistoryList failed under 512 KiB stack: {:?}", dep_hist.error);
                 });
             })
             .expect("spawn 512 KiB stack thread");

@@ -1530,7 +1530,12 @@ async fn handle_dispatch_inner(
 
     let is_pure_read = payload.request.permission_level() == PermissionLevel::L0Read
         && payload.request.descriptor().idempotency_mode == IdempotencyMode::PureRead;
-    let is_manage_op = matches!(payload.request, CommandRequest::ManageOperation { .. });
+    let is_manage_op = matches!(
+        payload.request,
+        CommandRequest::ManageOperation { .. }
+            | CommandRequest::ContainerImagePullCancel { .. }
+            | CommandRequest::WorkflowRunCancel { .. }
+    );
     let project_exclusive = matches!(command_id, "vcs.checkpoint.restore" | "project.delete");
     let project_drain_key = match &payload.request {
         CommandRequest::ProjectDelete { project_id, .. } => project_id.trim().to_string(),

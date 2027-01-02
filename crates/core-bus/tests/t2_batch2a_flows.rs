@@ -238,6 +238,9 @@ async fn t2_5_deploy_plan_digest_conflict_and_disabled_container_fail_without_au
                 delete_project: None,
                 is_emergency_recovery: None,
                 expected_plan_digest: None,
+                env_updates: None,
+                env_delete_keys: None,
+                restart_after_env: None,
             },
         )
         .await;
@@ -267,6 +270,9 @@ async fn t2_5_deploy_plan_digest_conflict_and_disabled_container_fail_without_au
                 delete_project: None,
                 is_emergency_recovery: None,
                 expected_plan_digest: Some("stale_digest_mismatch".into()),
+                env_updates: None,
+                env_delete_keys: None,
+                restart_after_env: None,
             },
         )
         .await;
@@ -293,6 +299,9 @@ async fn t2_5_deploy_plan_digest_conflict_and_disabled_container_fail_without_au
                 delete_project: None,
                 is_emergency_recovery: None,
                 expected_plan_digest: None,
+                env_updates: None,
+                env_delete_keys: None,
+                restart_after_env: None,
             },
         )
         .await;
@@ -322,6 +331,9 @@ async fn t2_5_deploy_plan_digest_conflict_and_disabled_container_fail_without_au
                 delete_project: None,
                 is_emergency_recovery: None,
                 expected_plan_digest: Some(digest.clone()),
+                env_updates: None,
+                env_delete_keys: None,
+                restart_after_env: None,
             },
         )
         .await;
@@ -352,6 +364,9 @@ async fn t2_5_deploy_plan_digest_conflict_and_disabled_container_fail_without_au
                     delete_project: None,
                     is_emergency_recovery: None,
                     expected_plan_digest: None,
+                    env_updates: None,
+                    env_delete_keys: None,
+                    restart_after_env: None,
                 },
             )
             .await;

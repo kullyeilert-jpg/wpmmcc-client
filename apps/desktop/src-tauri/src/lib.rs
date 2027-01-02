@@ -1837,23 +1837,44 @@ async fn dispatch_command_inner(
             Ok(env) => {
                 if !env.ok
                     && let Some(ref err) = env.error
-                    && matches!(err.code, ErrorCode::OwnerUnavailable | ErrorCode::InternalError)
                     && let Some(logger) = shell_logger
                 {
-                    let tid = err
-                        .trace_id
-                        .clone()
-                        .or_else(|| env.meta.trace_id.clone())
-                        .or_else(wpmmcc_core_bus::trace_ctx::current_trace_id)
-                        .unwrap_or_default();
-                    logger.log_line(
-                        "ERROR",
-                        "ipc",
-                        &format!(
-                            "command `{command_id}` trace={tid} failed [{:?}]: {}",
-                            err.code, err.message
-                        ),
-                    );
+                    let is_user_cancel = !err.retryable
+                        && (err.hint.to_ascii_lowercase().contains("cancel")
+                            || err.message.contains("取消")
+                            || err.message.to_ascii_lowercase().contains("cancel"));
+                    if is_user_cancel {
+                        let tid = err
+                            .trace_id
+                            .clone()
+                            .or_else(|| env.meta.trace_id.clone())
+                            .or_else(wpmmcc_core_bus::trace_ctx::current_trace_id)
+                            .unwrap_or_default();
+                        logger.log_line(
+                            "WARN",
+                            "ipc",
+                            &format!(
+                                "command `{command_id}` trace={tid} cancelled [{:?}]: {}",
+                                err.code, err.message
+                            ),
+                        );
+                    } else if matches!(err.code, ErrorCode::OwnerUnavailable | ErrorCode::InternalError)
+                    {
+                        let tid = err
+                            .trace_id
+                            .clone()
+                            .or_else(|| env.meta.trace_id.clone())
+                            .or_else(wpmmcc_core_bus::trace_ctx::current_trace_id)
+                            .unwrap_or_default();
+                        logger.log_line(
+                            "ERROR",
+                            "ipc",
+                            &format!(
+                                "command `{command_id}` trace={tid} failed [{:?}]: {}",
+                                err.code, err.message
+                            ),
+                        );
+                    }
                 }
                 if is_hw_migrate
                     && env.ok
@@ -6003,13 +6024,42 @@ pub fn run_with_options(profile: Option<&str>, ui_e2e_report: Option<&str>) {
     let ui_secret = generate_ui_secret();
     let owner = OwnerManager::new(profile_cfg, ui_secret);
 
-    if let Err(err) = tauri::async_runtime::block_on(owner.connect_initial()) {
-        let msg = format!(
-            "Desktop 无法连接或启动 runtime owner [{:?}]：{}",
-            err.code, err.message
-        );
-        shell_logger.log_line("ERROR", "startup", &msg);
-        eprintln!("错误：{msg}");
+    let _tauri_rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(8 * 1024 * 1024)
+        .build()
+    {
+        Ok(rt) => {
+            tauri::async_runtime::set(rt.handle().clone());
+            Some(rt)
+        }
+        Err(err) => {
+            let msg = format!("无法初始化 8 MiB Tokio 异步运行时: {err}");
+            shell_logger.log_line("ERROR", "startup", &msg);
+            None
+        }
+    };
+
+    let owner_connect = owner.clone();
+    let connect_res = std::thread::Builder::new()
+        .name("wpmmcc-owner-connect".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || tauri::async_runtime::block_on(owner_connect.connect_initial()))
+        .ok()
+        .and_then(|h| h.join().ok());
+    match connect_res {
+        Some(Ok(_)) => {}
+        Some(Err(err)) => {
+            let msg = format!(
+                "Desktop 无法连接或启动 runtime owner [{:?}]：{}",
+                err.code, err.message
+            );
+            shell_logger.log_line("ERROR", "startup", &msg);
+            eprintln!("错误：{msg}");
+        }
+        None => {
+            shell_logger.log_line("ERROR", "startup", "Desktop owner connect worker exited abnormally");
+        }
     }
 
     #[cfg(not(any(test, debug_assertions, feature = "ui-e2e")))]
@@ -6271,7 +6321,11 @@ pub fn run_with_options(profile: Option<&str>, ui_e2e_report: Option<&str>) {
                 task.abort();
             }
             let owner = app_handle.state::<AppState>().owner.clone();
-            tauri::async_runtime::block_on(owner.shutdown_if_spawned_and_idle());
+            let _ = std::thread::Builder::new()
+                .name("wpmmcc-owner-shutdown".into())
+                .stack_size(8 * 1024 * 1024)
+                .spawn(move || tauri::async_runtime::block_on(owner.shutdown_if_spawned_and_idle()))
+                .and_then(|h| h.join().map_err(|_| std::io::Error::other("shutdown panicked")));
         }
     });
 }

@@ -63,6 +63,45 @@ enum Commands {
         #[arg(long)]
         request_json: String,
     },
+    /// Manage an application deployment lifecycle, logs, or validated `.env` updates (`REQ-41`).
+    FadeAppDeployManage {
+        #[arg(long)]
+        workspace_id: String,
+        #[arg(long)]
+        action: String,
+        #[arg(long)]
+        app_id: String,
+        #[arg(long)]
+        deployment_id: Option<String>,
+        #[arg(long)]
+        release_id: Option<String>,
+        #[arg(long)]
+        target_host_id: Option<String>,
+        #[arg(long)]
+        host_port: Option<u16>,
+        #[arg(long)]
+        driver_kind: Option<String>,
+        #[arg(long)]
+        container_id: Option<String>,
+        #[arg(long)]
+        expected_plan_digest: Option<String>,
+        #[arg(long)]
+        backup_id: Option<String>,
+        #[arg(long, default_value_t = false)]
+        delete_volumes: bool,
+        #[arg(long, default_value_t = false)]
+        delete_project: bool,
+        #[arg(long, default_value_t = false)]
+        is_emergency_recovery: bool,
+        /// Env assignment in `KEY=VALUE` form (repeatable).
+        #[arg(long = "env-update")]
+        env_updates: Vec<String>,
+        /// Env key to delete from `.env` (repeatable).
+        #[arg(long = "env-delete")]
+        env_delete_keys: Vec<String>,
+        #[arg(long, default_value_t = false)]
+        restart_after_env: bool,
+    },
     /// Race candidate download/package mirrors concurrently.
     MirrorTest {
         #[arg(long, default_value = "auto")]
@@ -3961,6 +4000,77 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
                 ));
             }
             parsed
+        }
+        Commands::FadeAppDeployManage {
+            workspace_id,
+            action,
+            app_id,
+            deployment_id,
+            release_id,
+            target_host_id,
+            host_port,
+            driver_kind,
+            container_id,
+            expected_plan_digest,
+            backup_id,
+            delete_volumes,
+            delete_project,
+            is_emergency_recovery,
+            env_updates,
+            env_delete_keys,
+            restart_after_env,
+        } => {
+            let parsed_env_updates = if env_updates.is_empty() {
+                None
+            } else {
+                let mut map = std::collections::BTreeMap::new();
+                for pair in env_updates {
+                    let Some((k, v)) = pair.split_once('=') else {
+                        return Err((
+                            "fade.app.deploy_manage",
+                            CommandError {
+                                code: ErrorCode::InvalidParams,
+                                message: format!(
+                                    "Invalid `--env-update` value `{pair}` (expected `KEY=VALUE`)"
+                                ),
+                                hint: "请使用 `--env-update KEY=VALUE` 格式传入环境变量。".to_string(),
+                                retryable: false,
+                                trace_id: None,
+                            },
+                        ));
+                    };
+                    map.insert(k.trim().to_string(), v.to_string());
+                }
+                Some(map)
+            };
+            let parsed_env_deletes = if env_delete_keys.is_empty() {
+                None
+            } else {
+                Some(env_delete_keys)
+            };
+            CommandRequest::FadeAppDeployManage {
+                workspace_id,
+                action,
+                app_id,
+                deployment_id,
+                release_id,
+                target_host_id,
+                host_port,
+                driver_kind,
+                container_id,
+                expected_plan_digest,
+                backup_id,
+                delete_volumes: if delete_volumes { Some(true) } else { None },
+                delete_project: if delete_project { Some(true) } else { None },
+                is_emergency_recovery: if is_emergency_recovery {
+                    Some(true)
+                } else {
+                    None
+                },
+                env_updates: parsed_env_updates,
+                env_delete_keys: parsed_env_deletes,
+                restart_after_env: if restart_after_env { Some(true) } else { None },
+            }
         }
         Commands::MirrorTest { preset } => CommandRequest::MirrorRace { preset },
         Commands::MirrorPreset { action } => match action {
@@ -9765,6 +9875,39 @@ mod tests {
                 allow_deregister_only: true,
                 ..
             } if agent_id == "claude-code"
+        ));
+
+        let env_up = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "fade-app-deploy-manage",
+            "--workspace-id",
+            "personal",
+            "--action",
+            "update_env",
+            "--app-id",
+            "app_1",
+            "--deployment-id",
+            "dep_1",
+            "--env-update",
+            "APP_MODE=production",
+            "--env-delete",
+            "LEGACY_FLAG",
+            "--restart-after-env",
+        ])
+        .unwrap();
+        assert!(matches!(
+            build_command_request(env_up.command).unwrap(),
+            CommandRequest::FadeAppDeployManage {
+                ref action,
+                ref app_id,
+                env_updates: Some(ref ups),
+                env_delete_keys: Some(ref dels),
+                restart_after_env: Some(true),
+                ..
+            } if action == "update_env"
+                && app_id == "app_1"
+                && ups.get("APP_MODE").map(String::as_str) == Some("production")
+                && dels == &vec!["LEGACY_FLAG".to_string()]
         ));
     }
 }

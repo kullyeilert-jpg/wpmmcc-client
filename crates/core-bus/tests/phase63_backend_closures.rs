@@ -229,6 +229,9 @@ async fn c01_deploy_continuation_confirm_app_materializes_compose_deployment_and
                 delete_project: None,
                 is_emergency_recovery: None,
                 expected_plan_digest: None,
+                env_updates: None,
+                env_delete_keys: None,
+                restart_after_env: None,
             },
         )
         .await;
@@ -378,6 +381,9 @@ async fn c02_type4_project_output_deploy_lifecycle_real_targz_export_and_workflo
                 delete_project: None,
                 is_emergency_recovery: None,
                 expected_plan_digest: None,
+                env_updates: None,
+                env_delete_keys: None,
+                restart_after_env: None,
             },
         )
         .await;
@@ -406,6 +412,9 @@ async fn c02_type4_project_output_deploy_lifecycle_real_targz_export_and_workflo
                 delete_project: None,
                 is_emergency_recovery: None,
                 expected_plan_digest: None,
+                env_updates: None,
+                env_delete_keys: None,
+                restart_after_env: None,
             },
         )
         .await;
@@ -629,6 +638,9 @@ async fn c02_type4_project_output_deploy_lifecycle_real_targz_export_and_workflo
                     delete_project: None,
                     is_emergency_recovery: None,
                     expected_plan_digest: None,
+                    env_updates: None,
+                    env_delete_keys: None,
+                    restart_after_env: None,
                 },
             )
             .await;
@@ -2423,6 +2435,9 @@ async fn o01_o03_o04_org_utf8_templates_materialize_autosync_git_proxy_escrow_ba
                 delete_project: None,
                 is_emergency_recovery: None,
                 expected_plan_digest: None,
+                env_updates: None,
+                env_delete_keys: None,
+                restart_after_env: None,
             },
         )
         .await;

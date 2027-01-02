@@ -1698,6 +1698,174 @@ fn build_tokio_agent_command(bin_path: &Path) -> tokio::process::Command {
     tokio::process::Command::new(bin_path)
 }
 
+struct ExtractedCronSpec {
+    schedule_id: String,
+    cron_expr: String,
+    timezone: String,
+    misfire_policy: wpmmcc_workflow_engine::scheduler::MisfirePolicy,
+    concurrency_policy: wpmmcc_workflow_engine::scheduler::ConcurrencyPolicy,
+    enabled: bool,
+}
+
+fn sanitize_sched_id_part(raw: &str) -> String {
+    let clean: String = raw
+        .trim()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+        .collect();
+    if clean.is_empty() {
+        "cron".to_string()
+    } else {
+        clean
+    }
+}
+
+fn parse_misfire_policy(cfg: &Value) -> wpmmcc_workflow_engine::scheduler::MisfirePolicy {
+    match cfg
+        .get("misfire_policy")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("skip") => wpmmcc_workflow_engine::scheduler::MisfirePolicy::Skip,
+        _ => wpmmcc_workflow_engine::scheduler::MisfirePolicy::CatchupOnce,
+    }
+}
+
+fn parse_concurrency_policy(cfg: &Value) -> wpmmcc_workflow_engine::scheduler::ConcurrencyPolicy {
+    match cfg
+        .get("concurrency_policy")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("skip") => wpmmcc_workflow_engine::scheduler::ConcurrencyPolicy::Skip,
+        Some("reject") => wpmmcc_workflow_engine::scheduler::ConcurrencyPolicy::Reject,
+        _ => wpmmcc_workflow_engine::scheduler::ConcurrencyPolicy::Queue,
+    }
+}
+
+fn extract_and_validate_cron_schedules(
+    wf: &WorkflowDefinition,
+) -> Result<Vec<ExtractedCronSpec>, CommandError> {
+    use wpmmcc_workflow_engine::scheduler::{CronSchedule, ScheduleTimezone};
+
+    let mut specs = Vec::new();
+    let trigger_crons: Vec<&wpmmcc_protocol::WorkflowTriggerSpec> = wf
+        .triggers
+        .iter()
+        .filter(|t| t.kind == WorkflowNodeKind::TriggerCron)
+        .collect();
+
+    if !trigger_crons.is_empty() {
+        for t in trigger_crons {
+            let expr = t
+                .cron_expr
+                .as_deref()
+                .or_else(|| t.config.get("cron_expr").and_then(Value::as_str))
+                .or_else(|| t.config.get("cron").and_then(Value::as_str))
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let tz = t
+                .config
+                .get("timezone")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("UTC")
+                .to_string();
+            if t.enabled {
+                CronSchedule::parse(&expr).map_err(|e| {
+                    wf_err(
+                        ErrorCode::ValidationFailed,
+                        format!("Cron 表达式无效 (`{expr}`): {e}"),
+                        "请填写标准的 5 段 Cron 表达式（例如 `*/5 * * * *`）。",
+                    )
+                })?;
+                ScheduleTimezone::parse(&tz).map_err(|e| {
+                    wf_err(
+                        ErrorCode::ValidationFailed,
+                        format!("调度时区无效 (`{tz}`): {e}"),
+                        "请使用 `UTC`、`Local` 或有效的 `IANA`/偏移时区。",
+                    )
+                })?;
+            }
+            specs.push(ExtractedCronSpec {
+                schedule_id: format!(
+                    "sched_{}_{}_{}",
+                    sanitize_sched_id_part(&wf.workspace_id),
+                    sanitize_sched_id_part(&wf.workflow_id),
+                    sanitize_sched_id_part(&t.trigger_id),
+                ),
+                cron_expr: expr,
+                timezone: tz,
+                misfire_policy: parse_misfire_policy(&t.config),
+                concurrency_policy: parse_concurrency_policy(&t.config),
+                enabled: t.enabled,
+            });
+        }
+    } else {
+        for n in wf
+            .nodes
+            .iter()
+            .filter(|n| n.kind == WorkflowNodeKind::TriggerCron)
+        {
+            let enabled = n
+                .config
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let expr = n
+                .config
+                .get("cron_expr")
+                .or_else(|| n.config.get("cron"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let tz = n
+                .config
+                .get("timezone")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("UTC")
+                .to_string();
+            if enabled {
+                CronSchedule::parse(&expr).map_err(|e| {
+                    wf_err(
+                        ErrorCode::ValidationFailed,
+                        format!("Cron 表达式无效 (`{expr}`): {e}"),
+                        "请填写标准的 5 段 Cron 表达式（例如 `*/5 * * * *`）。",
+                    )
+                })?;
+                ScheduleTimezone::parse(&tz).map_err(|e| {
+                    wf_err(
+                        ErrorCode::ValidationFailed,
+                        format!("调度时区无效 (`{tz}`): {e}"),
+                        "请使用 `UTC`、`Local` 或有效的 `IANA`/偏移时区。",
+                    )
+                })?;
+            }
+            specs.push(ExtractedCronSpec {
+                schedule_id: format!(
+                    "sched_{}_{}_{}",
+                    sanitize_sched_id_part(&wf.workspace_id),
+                    sanitize_sched_id_part(&wf.workflow_id),
+                    sanitize_sched_id_part(&n.node_id),
+                ),
+                cron_expr: expr,
+                timezone: tz,
+                misfire_policy: parse_misfire_policy(&n.config),
+                concurrency_policy: parse_concurrency_policy(&n.config),
+                enabled,
+            });
+        }
+    }
+    Ok(specs)
+}
+
 impl CommandBus {
     /// Resolve installed or built-in skill `(skill_name, skill_markdown)` for workflow `Skill` nodes (`C-02.3`).
     pub(crate) fn lookup_installed_skill_markdown(
@@ -2551,9 +2719,10 @@ impl CommandBus {
                     let _ = self.load_workflow_definition(&ws_id, &wf.workflow_id)?;
                 }
 
-                // Validate DAG acyclicity and SSRF safety BEFORE writing to disk.
+                // Validate DAG acyclicity, SSRF safety, and cron schedules BEFORE writing to disk.
                 validate_workflow_dag(&wf).map_err(engine_err_to_cmd)?;
                 validate_workflow_urls(&wf).map_err(engine_err_to_cmd)?;
+                let cron_specs = extract_and_validate_cron_schedules(&wf)?;
 
                 // F05: Persist immutable revision snapshot BEFORE updating live definition file.
                 let (snap, rev_file) = self.record_workflow_revision_on_save(&ws_id, &wf)?;
@@ -2561,6 +2730,12 @@ impl CommandBus {
                 atomic_write_json_with_options(&path, &wf, &atomic_opts_0600()).map_err(|e| {
                     wf_err(ErrorCode::InternalError, format!("写入工作流文件失败: {e}"), "")
                 })?;
+                self.sync_workflow_cron_schedules_on_save(
+                    &ws_id,
+                    &wf.workflow_id,
+                    &snap.revision_id,
+                    &cron_specs,
+                )?;
                 Ok(json!({
                     "workflow": wf,
                     "definition_sha256": snap.definition_sha256,
@@ -2616,6 +2791,7 @@ impl CommandBus {
                         )
                     })?;
                 }
+                self.remove_workflow_cron_schedules_on_delete(&ws_id, workflow_id)?;
                 Ok(json!({
                     "deleted": true,
                     "workflow_id": workflow_id,
@@ -4769,6 +4945,66 @@ impl CommandBus {
         self.profile.data_dir.join("workflow-schedules.json")
     }
 
+    fn sync_workflow_cron_schedules_on_save(
+        &self,
+        ws_id: &str,
+        workflow_id: &str,
+        revision_id: &str,
+        specs: &[ExtractedCronSpec],
+    ) -> Result<(), CommandError> {
+        let store_path = self.workflow_schedules_path();
+        if specs.is_empty() && !store_path.is_file() {
+            return Ok(());
+        }
+        let now = Utc::now();
+        let mut sched =
+            wpmmcc_workflow_engine::scheduler::PersistentWorkflowScheduler::load(store_path)
+                .map_err(|e| wf_err(ErrorCode::InternalError, e, ""))?;
+        let mut active_ids = Vec::new();
+        for spec in specs {
+            if spec.enabled {
+                sched
+                    .upsert_schedule(
+                        spec.schedule_id.clone(),
+                        ws_id.to_string(),
+                        String::new(),
+                        workflow_id.to_string(),
+                        revision_id.to_string(),
+                        &spec.cron_expr,
+                        &spec.timezone,
+                        spec.misfire_policy,
+                        spec.concurrency_policy,
+                        true,
+                        now,
+                    )
+                    .map_err(|e| wf_err(ErrorCode::ValidationFailed, e, ""))?;
+                active_ids.push(spec.schedule_id.clone());
+            }
+        }
+        sched
+            .retain_workflow_schedules(ws_id, workflow_id, &active_ids)
+            .map_err(|e| wf_err(ErrorCode::InternalError, e, ""))?;
+        Ok(())
+    }
+
+    fn remove_workflow_cron_schedules_on_delete(
+        &self,
+        ws_id: &str,
+        workflow_id: &str,
+    ) -> Result<(), CommandError> {
+        let store_path = self.workflow_schedules_path();
+        if !store_path.is_file() {
+            return Ok(());
+        }
+        let mut sched =
+            wpmmcc_workflow_engine::scheduler::PersistentWorkflowScheduler::load(store_path)
+                .map_err(|e| wf_err(ErrorCode::InternalError, e, ""))?;
+        sched
+            .remove_workflow_schedules(ws_id, workflow_id)
+            .map_err(|e| wf_err(ErrorCode::InternalError, e, ""))?;
+        Ok(())
+    }
+
     /// Evaluate and execute all due persistent workflow schedules (`REQ-44`).
     /// On Owner startup (`is_startup_recovery = true`), interrupted runs are reconciled honestly
     /// without fabricating fake success, and downtime misfires follow each schedule's policy.
@@ -5946,6 +6182,234 @@ role_id: (FadeOrgRole::Operator).as_str().to_string(),
             !reloaded_after_renew.get_schedule("sch_org_exp").unwrap().enabled,
             "D19: license renewal must NOT auto-restart previously paused org schedule"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn req44_workflow_save_syncs_cron_schedule_idempotent_restart_and_delete() {
+        use wpmmcc_workflow_engine::scheduler::{
+            CronSchedule, PersistentWorkflowScheduler, ScheduleTimezone, next_fire_after_utc,
+        };
+
+        let (bus, dir) = test_bus("req44-save-sync");
+        let caller = human_caller();
+
+        // 1. Invalid cron expression in enabled TriggerCron fails closed BEFORE writing anything!
+        let mut bad_def = simple_def(
+            "wf_bad_cron",
+            vec![WorkflowNode {
+                node_id: "trig".into(),
+                kind: WorkflowNodeKind::TriggerCron,
+                label: "bad cron".into(),
+                position_x: 0.0,
+                position_y: 0.0,
+                config: json!({ "cron_expr": "not a valid cron" }),
+                timeout_secs: None,
+                retry_count: 0,
+            }],
+            vec![],
+        );
+        bad_def.triggers = vec![WorkflowTriggerSpec {
+            trigger_id: "trg_bad".into(),
+            kind: WorkflowNodeKind::TriggerCron,
+            enabled: true,
+            cron_expr: Some("not a valid cron".into()),
+            webhook_path: None,
+            config: json!({}),
+        }];
+        let bad_res = bus
+            .dispatch(&caller, None, CommandRequest::WorkflowSave { definition: bad_def })
+            .await;
+        assert!(!bad_res.ok);
+        assert_eq!(bad_res.error.unwrap().code, ErrorCode::ValidationFailed);
+        assert!(!bus.workflow_schedules_path().exists());
+
+        // 2. Save valid `TriggerCron` workflow -> automatically creates schedule in workflow-schedules.json!
+        let mut wf = simple_def(
+            "wf_req44_auto",
+            vec![
+                WorkflowNode {
+                    node_id: "trig".into(),
+                    kind: WorkflowNodeKind::TriggerCron,
+                    label: "every minute".into(),
+                    position_x: 0.0,
+                    position_y: 0.0,
+                    config: json!({ "cron_expr": "* * * * *", "timezone": "UTC" }),
+                    timeout_secs: None,
+                    retry_count: 0,
+                },
+                WorkflowNode {
+                    node_id: "cond".into(),
+                    kind: WorkflowNodeKind::Condition,
+                    label: "ok".into(),
+                    position_x: 120.0,
+                    position_y: 0.0,
+                    config: json!({ "expression": "true" }),
+                    timeout_secs: None,
+                    retry_count: 0,
+                },
+            ],
+            vec![WorkflowEdge {
+                edge_id: "e1".into(),
+                source: "trig".into(),
+                target: "cond".into(),
+                source_handle: None,
+                condition_expr: None,
+            }],
+        );
+        wf.triggers = vec![WorkflowTriggerSpec {
+            trigger_id: "trg_1".into(),
+            kind: WorkflowNodeKind::TriggerCron,
+            enabled: true,
+            cron_expr: Some("* * * * *".into()),
+            webhook_path: None,
+            config: json!({ "timezone": "UTC" }),
+        }];
+        let save1 = bus
+            .dispatch(&caller, None, CommandRequest::WorkflowSave { definition: wf.clone() })
+            .await;
+        assert!(save1.ok, "save failed: {:?}", save1.error);
+
+        let sched1 = PersistentWorkflowScheduler::load(bus.workflow_schedules_path()).unwrap();
+        let all1 = sched1.list_schedules();
+        assert_eq!(all1.len(), 1, "expected 1 persisted schedule, got {all1:?}");
+        assert_eq!(all1[0].workflow_id, "wf_req44_auto");
+        assert_eq!(all1[0].cron_expr, "* * * * *");
+        let due_slot = chrono::DateTime::parse_from_rfc3339(&all1[0].next_run_at)
+            .unwrap()
+            .with_timezone(&Utc);
+        let sched_id = all1[0].schedule_id.clone();
+        drop(sched1);
+
+        // 3. Execute at due_slot -> runs once and persists last_fired_slot.
+        let ran1 = bus.run_due_scheduled_workflows(due_slot, false).await.unwrap();
+        assert_eq!(ran1, 1);
+
+        // 4. Re-save unchanged workflow & simulate DOUBLE Owner restart within same minute -> NO double-fire!
+        let save2 = bus
+            .dispatch(&caller, None, CommandRequest::WorkflowSave { definition: wf.clone() })
+            .await;
+        assert!(save2.ok);
+        let sched_after_resave =
+            PersistentWorkflowScheduler::load(bus.workflow_schedules_path()).unwrap();
+        let rec_after_resave = sched_after_resave.get_schedule(&sched_id).unwrap();
+        assert_eq!(
+            rec_after_resave.last_fired_slot.as_deref(),
+            Some(due_slot.to_rfc3339().as_str())
+        );
+        drop(sched_after_resave);
+
+        let same_minute_restart = due_slot + chrono::Duration::seconds(15);
+        assert_eq!(
+            bus.run_due_scheduled_workflows(same_minute_restart, true)
+                .await
+                .unwrap(),
+            0,
+            "first restart within same slot must not double-fire"
+        );
+        assert_eq!(
+            bus.run_due_scheduled_workflows(due_slot + chrono::Duration::seconds(30), true)
+                .await
+                .unwrap(),
+            0,
+            "second restart within same slot must not double-fire"
+        );
+
+        // Next minute slot fires cleanly!
+        let next_due = next_fire_after_utc(
+            &CronSchedule::parse("* * * * *").unwrap(),
+            &ScheduleTimezone::parse("UTC").unwrap(),
+            due_slot,
+        )
+        .unwrap();
+        assert_eq!(bus.run_due_scheduled_workflows(next_due, false).await.unwrap(), 1);
+        assert_eq!(
+            bus.index()
+                .list_workflow_runs(PERSONAL_WORKSPACE_ID, Some("wf_req44_auto"), 10)
+                .unwrap()
+                .len(),
+            2
+        );
+
+        // 5. Disable TriggerCron and save -> schedule pruned from workflow-schedules.json!
+        wf.triggers[0].enabled = false;
+        assert!(
+            bus.dispatch(&caller, None, CommandRequest::WorkflowSave { definition: wf.clone() })
+                .await
+                .ok
+        );
+        let sched_disabled =
+            PersistentWorkflowScheduler::load(bus.workflow_schedules_path()).unwrap();
+        assert!(
+            sched_disabled.list_schedules().is_empty(),
+            "disabling trigger_cron must prune schedule"
+        );
+        drop(sched_disabled);
+
+        // 6. Re-enable TriggerCron, then WorkflowDelete -> schedule created then removed cleanly!
+        wf.triggers[0].enabled = true;
+        assert!(
+            bus.dispatch(&caller, None, CommandRequest::WorkflowSave { definition: wf })
+                .await
+                .ok
+        );
+        assert_eq!(
+            PersistentWorkflowScheduler::load(bus.workflow_schedules_path())
+                .unwrap()
+                .list_schedules()
+                .len(),
+            1
+        );
+        let del = bus
+            .dispatch(
+                &caller,
+                None,
+                CommandRequest::WorkflowDelete {
+                    workflow_id: "wf_req44_auto".into(),
+                    workspace_id: Some(PERSONAL_WORKSPACE_ID.into()),
+                },
+            )
+            .await;
+        assert!(del.ok, "delete failed: {:?}", del.error);
+        assert!(
+            PersistentWorkflowScheduler::load(bus.workflow_schedules_path())
+                .unwrap()
+                .list_schedules()
+                .is_empty(),
+            "WorkflowDelete must delete workflow schedule"
+        );
+
+        // 7. Revoked Org workflow save fails closed with AuthScopeViolation and pauses org schedules.
+        let mut reg = bus.load_fade_registry().unwrap();
+        let ws_rev: wpmmcc_protocol::FadeWorkspace = serde_json::from_value(serde_json::json!({
+            "workspace_id": "org_rev_cron",
+            "workspace_type": "organization",
+            "display_name": "Revoked Org",
+            "organization_id": "org_rev",
+            "org_instance_id": "oinst_rev",
+            "org_server_url": "http://127.0.0.1:9999",
+            "active_member_id": "mem_1",
+            "active_member_login": "owner",
+            "active_role_id": "owner",
+            "active_role_name": "Owner",
+            "device_id": "dev_1",
+            "connection_state": "revoked_locked",
+            "license_state": "active",
+            "offline_allowed": false,
+            "policy_version": 1,
+            "updated_at": Utc::now().to_rfc3339(),
+        }))
+        .unwrap();
+        reg.workspaces.push(ws_rev);
+        bus.save_fade_registry(&reg).unwrap();
+        let mut org_wf = simple_def("wf_org_rev", vec![], vec![]);
+        org_wf.workspace_id = "org_rev_cron".into();
+        let org_save = bus
+            .dispatch(&caller, None, CommandRequest::WorkflowSave { definition: org_wf })
+            .await;
+        assert!(!org_save.ok);
+        assert_eq!(org_save.error.unwrap().code, ErrorCode::AuthScopeViolation);
 
         let _ = fs::remove_dir_all(&dir);
     }

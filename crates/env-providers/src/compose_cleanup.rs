@@ -473,7 +473,7 @@ pub async fn list_docker_images_with_env(
         "docker",
         &bin,
         &exec_env,
-        &["image", "ls", "--no-trunc", "--format", "{{json .}}"],
+        &["image", "ls", "-a", "--no-trunc", "--format", "{{json .}}"],
         10,
     )
     .await
@@ -876,6 +876,90 @@ exit 0
 
         let remote_listed = list_docker_images_with_env(&[], &remote_env).await;
         assert!(!remote_listed.engine_reachable);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn req38_list_docker_images_passes_all_flag_and_counts_dangling_layers() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("wpmmcc-img-ls-all-{}", std::process::id()));
+        let bin = dir.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let args_log = dir.join("docker_args.log");
+        let docker_bin = bin.join("docker");
+        fs::write(
+            &docker_bin,
+            format!(
+                r#"#!/bin/sh
+echo "$*" >> "{}"
+if [ "$1" = "version" ]; then
+  echo "unix:///var/run/docker.sock"
+  exit 0
+fi
+if [ "$1" = "image" ] && [ "$2" = "ls" ]; then
+  has_all=0
+  for a in "$@"; do
+    if [ "$a" = "-a" ] || [ "$a" = "--all" ]; then
+      has_all=1
+    fi
+  done
+  echo '{{"Repository":"alpine","Tag":"3.20","ID":"sha256:named1","Size":"10MB","CreatedSince":"2 days ago"}}'
+  if [ "$has_all" -eq 1 ]; then
+    echo '{{"Repository":"<none>","Tag":"<none>","ID":"sha256:dangling1","Size":"12MB","CreatedSince":"1 hour ago"}}'
+  fi
+  exit 0
+fi
+if [ "$1" = "image" ] && [ "$2" = "prune" ]; then
+  echo "Deleted: sha256:dangling1"
+  echo "Total reclaimed space: 12MB"
+  exit 0
+fi
+exit 0
+"#,
+                args_log.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&docker_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut env_map = BTreeMap::new();
+        env_map.insert("PATH".to_string(), bin.to_string_lossy().to_string());
+        env_map.insert(
+            "DOCKER_HOST".to_string(),
+            "unix:///var/run/docker.sock".to_string(),
+        );
+
+        let listed = list_docker_images_with_env(&[], &env_map).await;
+        assert!(listed.engine_reachable);
+        assert_eq!(listed.images.len(), 2);
+        assert_eq!(listed.dangling_count, 1);
+        assert!(listed.dangling_size_bytes > 0);
+
+        let dry = prune_dangling_docker_images_with_env(&[], &env_map, false)
+            .await
+            .unwrap();
+        assert!(!dry.executed);
+        assert_eq!(dry.deleted_count, 1);
+        assert_eq!(dry.reclaimed_bytes, listed.dangling_size_bytes);
+
+        let live = prune_dangling_docker_images_with_env(&[], &env_map, true)
+            .await
+            .unwrap();
+        assert!(live.executed);
+        assert_eq!(live.deleted_count, 1);
+
+        let logged = fs::read_to_string(&args_log).unwrap();
+        let ls_lines: Vec<&str> = logged.lines().filter(|l| l.starts_with("image ls")).collect();
+        assert!(!ls_lines.is_empty());
+        assert!(
+            ls_lines.iter().all(|l| l.contains(" -a ")),
+            "expected `-a` in `docker image ls`: {ls_lines:?}"
+        );
+        let prune_lines: Vec<&str> = logged.lines().filter(|l| l.starts_with("image prune")).collect();
+        assert_eq!(prune_lines, vec!["image prune -f"]);
 
         let _ = fs::remove_dir_all(dir);
     }

@@ -3371,6 +3371,20 @@ class SpotCheckHarness:
             if self.portal_pubkey
             else None
         )
+        candidate_product_tree = os.environ.get("WPMMCC_CANDIDATE_PRODUCT_TREE") or None
+        if not candidate_product_tree:
+            try:
+                candidate_product_tree = (
+                    subprocess.check_output(
+                        ["git", "rev-parse", "HEAD:./"],
+                        cwd=str(Path(__file__).resolve().parents[1]),
+                        text=True,
+                        stderr=subprocess.DEVNULL,
+                    ).strip()
+                    or None
+                )
+            except Exception:
+                candidate_product_tree = None
         observe = {
             "schema": "wpmmcc.spotcheck_observe.v1",
             "ok": overall_ok,
@@ -3385,6 +3399,7 @@ class SpotCheckHarness:
                 else "disabled",
                 "workflow_run_id": os.environ.get("GITHUB_RUN_ID"),
                 "git_sha": os.environ.get("GITHUB_SHA"),
+                "candidate_product_tree": candidate_product_tree,
                 "binary_sha256s": {
                     "desktop": self._sha256_file(self.desktop_bin),
                     "cli": self._sha256_file(self.cli_bin),

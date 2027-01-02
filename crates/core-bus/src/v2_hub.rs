@@ -2233,6 +2233,9 @@ impl CommandBus {
                         delete_project: None,
                         is_emergency_recovery: None,
                         expected_plan_digest: None,
+                        env_updates: None,
+                        env_delete_keys: None,
+                        restart_after_env: None,
                     },
                 ))
                 .await?;
@@ -2255,6 +2258,9 @@ impl CommandBus {
                     delete_project: None,
                     is_emergency_recovery: None,
                     expected_plan_digest: None,
+                    env_updates: None,
+                    env_delete_keys: None,
+                    restart_after_env: None,
                 },
             ))
             .await?;

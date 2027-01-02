@@ -2643,9 +2643,10 @@ export default function AgentsView({
 
                 <div className="flex flex-wrap items-center gap-2">
                   {(() => {
-                    const selectedParentDir = softwareSelectedBinaryPath
-                      .trim()
-                      .replace(/[\\/][^\\/]+$/, "");
+                    const trimmedSelectedPath = softwareSelectedBinaryPath.trim();
+                    const selectedParentDir = /[\\/]/.test(trimmedSelectedPath)
+                      ? trimmedSelectedPath.replace(/[\\/][^\\/]+$/, "")
+                      : "";
                     const effectiveTargetBinDir =
                       softwareTargetBinDir.trim() || selectedParentDir || null;
                     return (

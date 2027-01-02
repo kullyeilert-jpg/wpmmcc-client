@@ -722,6 +722,17 @@ export default function FadeAppsCenterView({
     fetchedAt: string;
     logs: string;
   } | null>(null);
+  const [appEnvEditor, setAppEnvEditor] = useState<{
+    appId: string;
+    deploymentId: string;
+    entries: Array<{ key: string; value: string; is_secret: boolean; is_set: boolean }>;
+    newKey: string;
+    newValue: string;
+    pendingUpdates: Record<string, string>;
+    pendingDeletes: string[];
+    restartAfterEnv: boolean;
+    lastDiffSummary: string | null;
+  } | null>(null);
   const [noticeBanner, setNoticeBanner] = useState<ActionReceiptBanner | null>(null);
   const [pendingRisk, setPendingRisk] = useState<PendingRiskAction | null>(null);
   const [busy, setBusy] = useState(false);
@@ -1331,6 +1342,9 @@ export default function FadeAppsCenterView({
       deploymentId?: string | null;
       releaseId?: string | null;
       backupId?: string | null;
+      envUpdates?: Record<string, string> | null;
+      envDeleteKeys?: string[] | null;
+      restartAfterEnv?: boolean | null;
     }
   ) => {
     const restoring = action === "restore";
@@ -1354,6 +1368,11 @@ export default function FadeAppsCenterView({
           delete_volumes: false,
           delete_project: false,
           is_emergency_recovery: false,
+          ...(opts?.envUpdates ? { env_updates: opts.envUpdates } : {}),
+          ...(opts?.envDeleteKeys ? { env_delete_keys: opts.envDeleteKeys } : {}),
+          ...(typeof opts?.restartAfterEnv === "boolean"
+            ? { restart_after_env: opts.restartAfterEnv }
+            : {}),
         },
       });
       if (!res.ok) {
@@ -1375,6 +1394,51 @@ export default function FadeAppsCenterView({
           fetchedAt: logData.fetched_at ?? new Date().toISOString(),
           logs: logData.logs ?? "",
         });
+      } else if (action === "env_config" && res.data && typeof res.data === "object") {
+        const cfg = res.data as {
+          deployment_id?: string;
+          entries?: Array<{ key: string; value: string; is_secret: boolean; is_set: boolean }>;
+        };
+        setAppEnvEditor({
+          appId,
+          deploymentId: cfg.deployment_id ?? dep?.deployment_id ?? opts?.deploymentId ?? "-",
+          entries: Array.isArray(cfg.entries) ? cfg.entries : [],
+          newKey: "",
+          newValue: "",
+          pendingUpdates: {},
+          pendingDeletes: [],
+          restartAfterEnv: false,
+          lastDiffSummary: null,
+        });
+      } else if (
+        (action === "update_env" || action === "env_update") &&
+        res.data &&
+        typeof res.data === "object"
+      ) {
+        const upd = res.data as {
+          deployment_id?: string;
+          entries?: Array<{ key: string; value: string; is_secret: boolean; is_set: boolean }>;
+          diff?: Array<{ key: string; change: string; display_value?: string }>;
+        };
+        const diffSummary = Array.isArray(upd.diff)
+          ? upd.diff
+              .map((d) =>
+                d.display_value !== undefined ? `${d.key}:${d.change}=${d.display_value}` : `${d.key}:${d.change}`
+              )
+              .join(", ")
+          : null;
+        setAppEnvEditor((prev) => ({
+          appId,
+          deploymentId:
+            upd.deployment_id ?? dep?.deployment_id ?? opts?.deploymentId ?? prev?.deploymentId ?? "-",
+          entries: Array.isArray(upd.entries) ? upd.entries : prev?.entries ?? [],
+          newKey: "",
+          newValue: "",
+          pendingUpdates: {},
+          pendingDeletes: [],
+          restartAfterEnv: false,
+          lastDiffSummary: diffSummary,
+        }));
       } else if (action === "uninstall_preview" && res.data && typeof res.data === "object") {
         const preview = (res.data as { uninstall_preview?: FadeAppUninstallPreviewDto })
           .uninstall_preview;
@@ -1416,6 +1480,9 @@ export default function FadeAppsCenterView({
       deploymentId?: string | null;
       releaseId?: string | null;
       backupId?: string | null;
+      envUpdates?: Record<string, string> | null;
+      envDeleteKeys?: string[] | null;
+      restartAfterEnv?: boolean | null;
     }
   ) => {
     const appObj = apps.find((a) => a.app_id === appId);
@@ -1432,7 +1499,7 @@ export default function FadeAppsCenterView({
 
     if (
       !restoring &&
-      !["probe_health", "logs", "env_config", "uninstall_preview", "uninstall"].includes(action) &&
+      !["probe_health", "logs", "env_config", "update_env", "env_update", "uninstall_preview", "uninstall"].includes(action) &&
       allAppDeps.length > 1 &&
       !dep
     ) {
@@ -1455,7 +1522,7 @@ export default function FadeAppsCenterView({
       setErrorBanner(t("fadeAppsRestoreInvalid"));
       return;
     }
-    if (!["probe_health", "logs", "env_config", "uninstall_preview", "uninstall"].includes(action)) {
+    if (!["probe_health", "logs", "env_config", "update_env", "env_update", "uninstall_preview", "uninstall"].includes(action)) {
       if (!host || !port) {
         showHumanError({
           code: "INVALID_PARAMS",
@@ -3567,6 +3634,180 @@ export default function FadeAppsCenterView({
         </Panel>
       )}
 
+      {appEnvEditor && (
+        <Panel
+          data-testid="fade-app-env-panel"
+          className="space-y-3 border border-ink-200 bg-white p-4 text-xs text-ink-900"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-semibold">
+              {t("fadeAppEnvPanelTitle")} · {appEnvEditor.deploymentId}
+            </span>
+            <Button
+              size="sm"
+              variant="secondary"
+              data-testid="fade-app-env-close-btn"
+              onClick={() => setAppEnvEditor(null)}
+            >
+              <span>{t("fadeAppEnvCloseBtn")}</span>
+            </Button>
+          </div>
+          {appEnvEditor.entries.length === 0 ? (
+            <div className="text-ink-500">{t("fadeAppEnvEmpty")}</div>
+          ) : (
+            <div className="space-y-1">
+              {appEnvEditor.entries.map((entry) => {
+                const markedDelete = appEnvEditor.pendingDeletes.includes(entry.key);
+                const stagedValue = appEnvEditor.pendingUpdates[entry.key];
+                return (
+                  <div
+                    key={entry.key}
+                    data-testid={`fade-app-env-row-${entry.key}`}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-ink-100 bg-ink-50 px-2.5 py-1.5 font-mono text-[11px]"
+                  >
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-semibold text-ink-900">{entry.key}</span>
+                      <span>=</span>
+                      <span className={markedDelete ? "line-through text-rose-600" : "text-ink-700"}>
+                        {stagedValue !== undefined
+                          ? entry.is_secret
+                            ? "[REDACTED]"
+                            : stagedValue
+                          : entry.value}
+                      </span>
+                      {entry.is_secret && (
+                        <Badge tone="warn">{t("fadeAppEnvSecretBadge")}</Badge>
+                      )}
+                    </div>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      data-testid={`fade-app-env-del-${entry.key}`}
+                      onClick={() =>
+                        setAppEnvEditor((prev) => {
+                          if (!prev) return prev;
+                          const exists = prev.pendingDeletes.includes(entry.key);
+                          return {
+                            ...prev,
+                            pendingDeletes: exists
+                              ? prev.pendingDeletes.filter((k) => k !== entry.key)
+                              : [...prev.pendingDeletes, entry.key],
+                          };
+                        })
+                      }
+                    >
+                      <span>
+                        {markedDelete ? t("fadeAppEnvUndoDeleteBtn") : t("fadeAppEnvDeleteKeyBtn")}
+                      </span>
+                    </Button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+          <div className="grid gap-2 md:grid-cols-[1fr_1fr_auto]">
+            <input
+              data-testid="fade-app-env-key-input"
+              value={appEnvEditor.newKey}
+              onChange={(e) =>
+                setAppEnvEditor((prev) => (prev ? { ...prev, newKey: e.target.value } : prev))
+              }
+              placeholder={t("fadeAppEnvKeyPlaceholder")}
+              className="rounded-lg border border-ink-200 px-2.5 py-1.5 font-mono text-xs"
+            />
+            <input
+              data-testid="fade-app-env-val-input"
+              value={appEnvEditor.newValue}
+              onChange={(e) =>
+                setAppEnvEditor((prev) => (prev ? { ...prev, newValue: e.target.value } : prev))
+              }
+              placeholder={t("fadeAppEnvValPlaceholder")}
+              className="rounded-lg border border-ink-200 px-2.5 py-1.5 font-mono text-xs"
+            />
+            <Button
+              size="sm"
+              variant="secondary"
+              data-testid="fade-app-env-stage-btn"
+              disabled={!appEnvEditor.newKey.trim()}
+              onClick={() =>
+                setAppEnvEditor((prev) => {
+                  if (!prev) return prev;
+                  const k = prev.newKey.trim();
+                  if (!k) return prev;
+                  return {
+                    ...prev,
+                    newKey: "",
+                    newValue: "",
+                    pendingUpdates: { ...prev.pendingUpdates, [k]: prev.newValue },
+                    pendingDeletes: prev.pendingDeletes.filter((d) => d !== k),
+                  };
+                })
+              }
+            >
+              <span>{t("fadeAppEnvStageBtn")}</span>
+            </Button>
+          </div>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <label className="inline-flex items-center gap-2 text-ink-700">
+              <input
+                type="checkbox"
+                data-testid="fade-app-env-restart-checkbox"
+                checked={appEnvEditor.restartAfterEnv}
+                onChange={(e) =>
+                  setAppEnvEditor((prev) =>
+                    prev ? { ...prev, restartAfterEnv: e.target.checked } : prev
+                  )
+                }
+              />
+              <span>{t("fadeAppEnvRestartCheckbox")}</span>
+            </label>
+            <div className="flex items-center gap-2">
+              <span className="text-[11px] text-ink-500">
+                {t("fadeAppEnvPendingCount", {
+                  updates: Object.keys(appEnvEditor.pendingUpdates).length,
+                  deletes: appEnvEditor.pendingDeletes.length,
+                })}
+              </span>
+              <Button
+                size="sm"
+                variant="primary"
+                data-testid="fade-app-env-save-btn"
+                disabled={
+                  busy ||
+                  (!appEnvEditor.newKey.trim() &&
+                    Object.keys(appEnvEditor.pendingUpdates).length === 0 &&
+                    appEnvEditor.pendingDeletes.length === 0)
+                }
+                onClick={() => {
+                  const updates = { ...appEnvEditor.pendingUpdates };
+                  const inlineKey = appEnvEditor.newKey.trim();
+                  if (inlineKey) {
+                    updates[inlineKey] = appEnvEditor.newValue;
+                  }
+                  const delKeys = appEnvEditor.pendingDeletes;
+                  void handleDeployAction("update_env", appEnvEditor.appId, {
+                    deploymentId: appEnvEditor.deploymentId,
+                    envUpdates: Object.keys(updates).length > 0 ? updates : null,
+                    envDeleteKeys: delKeys.length > 0 ? delKeys : null,
+                    restartAfterEnv: appEnvEditor.restartAfterEnv,
+                  });
+                }}
+              >
+                <span>{t("fadeAppEnvSaveBtn")}</span>
+              </Button>
+            </div>
+          </div>
+          {appEnvEditor.lastDiffSummary && (
+            <div
+              data-testid="fade-app-env-diff-banner"
+              className="rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1.5 font-mono text-[11px] text-emerald-900"
+            >
+              {t("fadeAppEnvSavedDiffLabel")} {appEnvEditor.lastDiffSummary}
+            </div>
+          )}
+        </Panel>
+      )}
+
       {uninstallPreview && (
         <div
           data-testid="fade-apps-uninstall-preview"
@@ -4432,6 +4673,32 @@ export default function FadeAppsCenterView({
                               >
                                 <Activity className="h-3 w-3" />
                                 <span>{t("fadeAppsProbeBtn")}</span>
+                              </Button>
+                              <Button
+                                size="sm"
+                                variant="secondary"
+                                data-testid={`fade-app-logs-btn-${dep.deployment_id}`}
+                                disabled={busy}
+                                onClick={() =>
+                                  void handleDeployAction("logs", app.app_id, {
+                                    deploymentId: dep.deployment_id,
+                                  })
+                                }
+                              >
+                                <span>{t("fadeAppLogsBtn")}</span>
+                              </Button>
+                              <Button
+                                size="sm"
+                                variant="secondary"
+                                data-testid={`fade-app-env-btn-${dep.deployment_id}`}
+                                disabled={busy}
+                                onClick={() =>
+                                  void handleDeployAction("env_config", app.app_id, {
+                                    deploymentId: dep.deployment_id,
+                                  })
+                                }
+                              >
+                                <span>{t("fadeAppEnvBtn")}</span>
                               </Button>
                               {moreOpsExpanded && (
                                 <>

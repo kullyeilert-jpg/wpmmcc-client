@@ -234,21 +234,65 @@ pub fn is_valid_env_var_key(key: &str) -> bool {
     chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-/// Safely format a single `.env` value so Docker Compose `--env-file` and dotenv parsers treat `$`,
-/// `#`, quotes, backslashes, and whitespace literally without `${HOST_VAR}` interpolation or comment truncation.
+/// Safely format a single `.env` value using double-quoted `compose-go/dotenv` literals (`"..."`)
+/// escaping `\ -> \\`, `" -> \"`, and `$ -> \$` so Compose and dotenv parsers treat `$`, `#`, quotes,
+/// backslashes, and whitespace literally without `${HOST_VAR}` interpolation or comment truncation.
 pub fn quote_dotenv_value(raw: &str) -> String {
     let clean: String = raw
         .chars()
         .filter(|c| !matches!(*c, '\r' | '\n' | '\0'))
         .collect();
-    let needs_single_quotes = clean.chars().any(|c| {
+    let needs_quotes = clean.chars().any(|c| {
         matches!(c, '$' | '"' | '\'' | '#' | '\\' | ';' | '`') || c.is_whitespace()
     });
-    if !needs_single_quotes {
+    if !needs_quotes {
         return clean;
     }
-    let escaped = clean.replace('\\', "\\\\").replace('\'', "\\'");
-    format!("'{escaped}'")
+    let escaped = clean
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('$', "\\$");
+    format!("\"{escaped}\"")
+}
+
+/// Build the remote shell command that snapshots `path` to `path.prev` with `0600` permissions
+/// before any `.env` overwrite.
+fn build_env_snapshot_command(env_path: &str) -> String {
+    let prev_path = format!("{env_path}.prev");
+    format!(
+        "if [ -f {0} ]; then cp -f {0} {1} && chmod 600 {1}; fi",
+        shell_single_quote(env_path),
+        shell_single_quote(&prev_path)
+    )
+}
+
+/// Build the rollback `docker compose ... up -d` command including `shared/.wpmmcc.override.env`
+/// whenever the override file exists on the remote host.
+fn build_rollback_compose_command(
+    target_rel_dir: &str,
+    proj_ns: &str,
+    compose_rel: &str,
+    active_env_path: &str,
+    override_env_path: &str,
+    symlink_target: Option<&str>,
+) -> String {
+    let link_prefix = match symlink_target {
+        Some(cur_link) => format!(
+            "ln -sfn {} {} && ",
+            shell_single_quote(target_rel_dir),
+            shell_single_quote(cur_link)
+        ),
+        None => String::new(),
+    };
+    format!(
+        "if [ -d {0} ]; then {link_prefix}cd {0} && OV_FLAG=''; if [ -f {4} ]; then OV_FLAG=\"--env-file {5}\"; fi && docker compose -p {1} -f {2} --env-file {3} $OV_FLAG up -d; fi",
+        shell_single_quote(target_rel_dir),
+        shell_single_quote(proj_ns),
+        shell_single_quote(compose_rel),
+        shell_single_quote(active_env_path),
+        shell_single_quote(override_env_path),
+        override_env_path.replace('\\', "\\\\").replace('"', "\\\""),
+    )
 }
 
 /// Format sorted `KEY=VALUE` lines with strict key validation (`^[A-Za-z_][A-Za-z0-9_]*$`) and
@@ -347,9 +391,12 @@ impl RemoteTargetDriver for DirectSshContainerDriver {
         );
         let _ = sess.exec_redacted(&chmod_cmd, Some(ctx.auth)).await?;
 
-        // Preserve existing production .env unless missing or explicitly overwritten
+        // Preserve existing production .env unless missing or explicitly overwritten;
+        // always snapshot `.env.prev` before overwriting `shared/.env`.
         let env_exists = sess.sftp_exists(&active_env_path).await?;
         if !env_exists || !slice.preserve_remote_env {
+            let snap_cmd = build_env_snapshot_command(&active_env_path);
+            let _ = sess.exec_redacted(&snap_cmd, Some(ctx.auth)).await?;
             let init_cmd = format!(
                 "cd {} && if [ -f deploy/init-env.sh ]; then chmod +x deploy/init-env.sh && sh deploy/init-env.sh && mv -f .env {}; elif [ -f .env.prod.example ]; then cp .env.prod.example {}; fi && if [ -f {} ]; then chmod 600 {}; fi",
                 shell_single_quote(&release_dir),
@@ -379,6 +426,8 @@ impl RemoteTargetDriver for DirectSshContainerDriver {
 
         // Inject least-privilege sharded cross-node env overrides alongside shared .env
         if !slice.sharded_env.is_empty() {
+            let ov_snap_cmd = build_env_snapshot_command(&override_env_path);
+            let _ = sess.exec_redacted(&ov_snap_cmd, Some(ctx.auth)).await?;
             let ov_content = format_env_lines(&slice.sharded_env);
             sess.sftp_write_file(&override_env_path, ov_content.as_bytes())
                 .await?;
@@ -523,12 +572,13 @@ impl RemoteTargetDriver for DirectSshContainerDriver {
                 let prev_ver = String::from_utf8_lossy(&prev_bytes).trim().to_string();
                 if !prev_ver.is_empty() && prev_ver != slice.release_id {
                     let prev_dir = format!("{base_dir}/releases/{prev_ver}");
-                    let rb_cmd = format!(
-                        "if [ -d {0} ]; then cd {0} && docker compose -p {1} -f {2} --env-file {3} up -d; fi",
-                        shell_single_quote(&prev_dir),
-                        shell_single_quote(&proj_ns),
-                        shell_single_quote(compose_rel),
-                        shell_single_quote(&active_env_path),
+                    let rb_cmd = build_rollback_compose_command(
+                        &prev_dir,
+                        &proj_ns,
+                        compose_rel,
+                        &active_env_path,
+                        &override_env_path,
+                        None,
                     );
                     let rb_out = sess.exec_redacted(&rb_cmd, Some(ctx.auth)).await;
                     if rb_out.is_ok_and(|o| o.exit_code == 0) {
@@ -677,14 +727,16 @@ impl RemoteTargetDriver for DirectSshContainerDriver {
         };
         let target_rel_dir = format!("{base_dir}/releases/{target_ver}");
         let active_env = format!("{base_dir}/shared/.env");
+        let override_env = format!("{base_dir}/shared/.wpmmcc.override.env");
+        let current_link = format!("{base_dir}/current");
         let proj_ns = format!("wpmmcc-{}", slice.deploy_slug);
-        let cmd = format!(
-            "cd {} && ln -sfn {} {} && docker compose -p {} -f deploy/docker-compose.prod.yml --env-file {} up -d",
-            shell_single_quote(&target_rel_dir),
-            shell_single_quote(&target_rel_dir),
-            shell_single_quote(&format!("{base_dir}/current")),
-            shell_single_quote(&proj_ns),
-            shell_single_quote(&active_env),
+        let cmd = build_rollback_compose_command(
+            &target_rel_dir,
+            &proj_ns,
+            "deploy/docker-compose.prod.yml",
+            &active_env,
+            &override_env,
+            Some(&current_link),
         );
         let out = sess.exec_redacted(&cmd, Some(ctx.auth)).await?;
         if out.exit_code == 0 {
@@ -712,7 +764,10 @@ impl RemoteTargetDriver for DirectSshContainerDriver {
 
 #[cfg(test)]
 mod tests {
-    use super::{format_env_lines, is_valid_env_var_key, quote_dotenv_value};
+    use super::{
+        build_env_snapshot_command, build_rollback_compose_command, format_env_lines,
+        is_valid_env_var_key, quote_dotenv_value,
+    };
     use std::collections::BTreeMap;
 
     #[test]
@@ -729,21 +784,55 @@ mod tests {
         vars.insert("PUBLIC_URL".into(), "https://app.example.com:8443".into());
         vars.insert("DB_PASS".into(), "p@ss${HOST_SECRET}#not_a_comment".into());
         vars.insert("WITH_QUOTES".into(), "a 'single' and \"double\" val".into());
+        vars.insert("WITH_SLASH".into(), "c:\\path\\to\\file".into());
         vars.insert("INJECT=EVIL".into(), "ignored".into());
         vars.insert("9INVALID".into(), "ignored".into());
 
         let out = format_env_lines(&vars);
         assert!(out.contains("PUBLIC_URL=https://app.example.com:8443\n"), "{out}");
         assert!(
-            out.contains("DB_PASS='p@ss${HOST_SECRET}#not_a_comment'\n"),
-            "must single-quote $ and # to block Compose interpolation/comment truncation: {out}"
+            out.contains("DB_PASS=\"p@ss\\${HOST_SECRET}#not_a_comment\"\n"),
+            "must double-quote & escape $ per compose-go/dotenv spec: {out}"
         );
         assert!(
-            out.contains("WITH_QUOTES='a \\'single\\' and \"double\" val'\n"),
-            "must escape single quotes inside single-quoted dotenv literal: {out}"
+            out.contains("WITH_QUOTES=\"a 'single' and \\\"double\\\" val\"\n"),
+            "must escape double quotes inside double-quoted dotenv literal: {out}"
+        );
+        assert!(
+            out.contains("WITH_SLASH=\"c:\\\\path\\\\to\\\\file\"\n"),
+            "must escape backslashes inside double-quoted dotenv literal: {out}"
         );
         assert!(!out.contains("INJECT"), "invalid key must be rejected: {out}");
         assert!(!out.contains("9INVALID"), "numeric-leading key must be rejected: {out}");
         assert_eq!(quote_dotenv_value("line1\nEVIL=1\r"), "line1EVIL=1");
+    }
+
+    #[test]
+    fn cr06_env_snapshot_and_rollback_preserve_override_env_flag() {
+        let snap = build_env_snapshot_command("/opt/wpmmcc/demo/shared/.env");
+        assert!(snap.contains("shared/.env.prev"), "{snap}");
+        assert!(snap.contains("chmod 600"), "{snap}");
+
+        let auto_rb = build_rollback_compose_command(
+            "/opt/wpmmcc/demo/releases/v1",
+            "wpmmcc-demo",
+            "deploy/docker-compose.prod.yml",
+            "/opt/wpmmcc/demo/shared/.env",
+            "/opt/wpmmcc/demo/shared/.wpmmcc.override.env",
+            None,
+        );
+        assert!(auto_rb.contains("--env-file /opt/wpmmcc/demo/shared/.wpmmcc.override.env"), "{auto_rb}");
+        assert!(!auto_rb.contains("ln -sfn"), "{auto_rb}");
+
+        let manual_rb = build_rollback_compose_command(
+            "/opt/wpmmcc/demo/releases/v1",
+            "wpmmcc-demo",
+            "deploy/docker-compose.prod.yml",
+            "/opt/wpmmcc/demo/shared/.env",
+            "/opt/wpmmcc/demo/shared/.wpmmcc.override.env",
+            Some("/opt/wpmmcc/demo/current"),
+        );
+        assert!(manual_rb.contains("ln -sfn '/opt/wpmmcc/demo/releases/v1' '/opt/wpmmcc/demo/current'"), "{manual_rb}");
+        assert!(manual_rb.contains("--env-file /opt/wpmmcc/demo/shared/.wpmmcc.override.env"), "{manual_rb}");
     }
 }

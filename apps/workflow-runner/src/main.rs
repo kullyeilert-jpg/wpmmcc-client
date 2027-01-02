@@ -1489,8 +1489,26 @@ fn build_router(state: RunnerState) -> Router {
         .with_state(state)
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    const STACK_SIZE: usize = 8 * 1024 * 1024;
+    let thread = std::thread::Builder::new()
+        .name("wpmmcc-wf-runner-main".into())
+        .stack_size(STACK_SIZE)
+        .spawn(|| {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .thread_stack_size(STACK_SIZE)
+                .build()?;
+            rt.block_on(async_main())
+        })
+        .map_err(|_| "failed to spawn wpmmcc-wf-runner-main thread")?;
+    match thread.join() {
+        Ok(res) => res,
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
+}
+
+async fn async_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
