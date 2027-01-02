@@ -2331,6 +2331,42 @@ impl CommandBus {
         req: &CommandRequest,
     ) -> Result<Value, CommandError> {
         match req {
+            CommandRequest::WorkflowList { .. }
+            | CommandRequest::WorkflowGet { .. }
+            | CommandRequest::WorkflowInspect { .. }
+            | CommandRequest::WorkflowSave { .. }
+            | CommandRequest::WorkflowDelete { .. } => self.handle_workflow_crud(caller, req).await,
+            CommandRequest::WorkflowTrigger { .. } => {
+                self.handle_workflow_trigger(caller, req).await
+            }
+            CommandRequest::WorkflowRunStatus { .. }
+            | CommandRequest::WorkflowRunCancel { .. } => {
+                self.handle_workflow_run_control(caller, req).await
+            }
+            CommandRequest::WorkflowRunnerDeploy { .. }
+            | CommandRequest::ByoModelConfigList { .. }
+            | CommandRequest::ByoModelConfigUpsert { .. }
+            | CommandRequest::ByoModelConfigDelete { .. }
+            | CommandRequest::ByoModelConfigTest { .. } => {
+                self.handle_workflow_runner_and_byo(caller, req).await
+            }
+            _ => Err(wf_err(
+                ErrorCode::InvalidParams,
+                "unsupported workflow command",
+                "",
+            )),
+        }
+    }
+
+    #[inline(never)]
+    fn handle_workflow_crud<'a>(
+        &'a self,
+        caller: &'a CallerContext,
+        req: &'a CommandRequest,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, CommandError>> + Send + 'a>>
+    {
+        Box::pin(async move {
+        match req {
             CommandRequest::WorkflowList {
                 workspace_id,
                 limit,
@@ -2586,7 +2622,20 @@ impl CommandBus {
                     "workspace_id": ws_id,
                 }))
             }
+            _ => unreachable!(),
+        }
+        })
+    }
 
+    #[inline(never)]
+    fn handle_workflow_trigger<'a>(
+        &'a self,
+        caller: &'a CallerContext,
+        req: &'a CommandRequest,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, CommandError>> + Send + 'a>>
+    {
+        Box::pin(async move {
+        match req {
             CommandRequest::WorkflowTrigger {
                 workflow_id,
                 workspace_id,
@@ -3142,7 +3191,20 @@ impl CommandBus {
                     }
                 }
             }
+            _ => unreachable!(),
+        }
+        })
+    }
 
+    #[inline(never)]
+    fn handle_workflow_run_control<'a>(
+        &'a self,
+        caller: &'a CallerContext,
+        req: &'a CommandRequest,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, CommandError>> + Send + 'a>>
+    {
+        Box::pin(async move {
+        match req {
             CommandRequest::WorkflowRunStatus {
                 run_id,
                 workspace_id,
@@ -3494,7 +3556,20 @@ impl CommandBus {
                     }
                 }
             }
+            _ => unreachable!(),
+        }
+        })
+    }
 
+    #[inline(never)]
+    fn handle_workflow_runner_and_byo<'a>(
+        &'a self,
+        caller: &'a CallerContext,
+        req: &'a CommandRequest,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, CommandError>> + Send + 'a>>
+    {
+        Box::pin(async move {
+        match req {
             CommandRequest::WorkflowRunnerDeploy { req } => {
                 let (_reg, ws_id) = self
                     .authorize_workflow_ws_any(
@@ -3536,12 +3611,9 @@ impl CommandBus {
                     .await
             }
 
-            _ => Err(wf_err(
-                ErrorCode::InvalidParams,
-                "unsupported workflow command",
-                "",
-            )),
+            _ => unreachable!(),
         }
+        })
     }
 
     async fn upsert_byo_model_config(

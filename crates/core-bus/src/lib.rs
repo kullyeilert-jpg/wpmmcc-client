@@ -2563,3015 +2563,40 @@ impl CommandBus {
         }
 
         // Global commands that do not require an existing project directory.
-        match &req {
-            CommandRequest::HwDoctor => {
-                let report = self.collect_hardware_report_fresh();
-                let mut warnings = Vec::new();
-                if let Some(err_msg) = self.last_staging_error() {
-                    warnings.push(AdvisoryWarning {
-                        code: "SIDECAR_STAGING_FAILED".to_string(),
-                        message: format!("内置 sidecar 二进制落位失败：{err_msg}"),
-                    });
-                }
-                return ok_json(command_id, None, &report, warnings, started);
-            }
-            CommandRequest::MirrorRace { preset } => {
-                let mirrors_override = self.profile.mirrors_override_path();
-                let res =
-                    wpmmcc_runtime_mgr::race_default_mirrors(preset, Some(&mirrors_override)).await;
-                let active_preset = self.profile.effective_mirror_preset();
-                self.refresh_mirror_managed_configs(&active_preset);
-                return ok_json(command_id, None, &res, vec![], started);
-            }
-            CommandRequest::AgentScan => {
-                let list = self.handle_agent_scan(project_dir).await;
-                return ok_json(command_id, None, &list, vec![], started);
-            }
-            CommandRequest::AgentInstall { agent_id, scope } => {
-                return match self
-                    .handle_agent_install(project_dir, agent_id, scope)
-                    .await
-                {
-                    Ok(status) => ok_json(command_id, None, &status, vec![], started),
-                    Err(msg) => CommandEnvelope::failure(
-                        command_id,
-                        None,
-                        invalid_params(&msg),
-                        meta_elapsed(started),
-                    ),
-                };
-            }
-            CommandRequest::AgentUninstall { agent_id, scope } => {
-                let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
-                let adapters_override = self.profile.resolve_registry_asset("agent-adapters.json");
-                let resolved_proj = project_dir.and_then(sandbox::find_project_root);
-                let _ = fs::create_dir_all(self.membership_backups_dir());
-                let _ = fs::create_dir_all(self.membership_plugins_dir());
-                return match wpmmcc_agent_adapters::uninstall_adapter_scoped(
-                    &home,
-                    resolved_proj.as_deref().or(project_dir),
-                    &self.membership_backups_dir(),
-                    agent_id,
-                    scope,
-                    Some(&adapters_override),
-                ) {
-                    Ok(status) => ok_json(command_id, None, &status, vec![], started),
-                    Err(msg) => CommandEnvelope::failure(
-                        command_id,
-                        None,
-                        invalid_params(&msg),
-                        meta_elapsed(started),
-                    ),
-                };
-            }
-            CommandRequest::ProjectInit {
-                dir,
-                name,
-                profile,
-                overwrite,
-            } => {
-                return self.handle_project_init(dir, name, *profile, *overwrite, started);
-            }
-            CommandRequest::ProjectResolveDestination {
-                workspace_id,
-                display_name,
-                profile,
-                base_dir,
-            } => {
-                return match self.handle_project_resolve_destination(
-                    workspace_id.as_deref(),
-                    display_name,
-                    profile.unwrap_or(ProjectProfile::Web),
-                    base_dir.as_deref(),
-                ) {
-                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
-                    Err(e) => CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
-                };
-            }
-            CommandRequest::ProjectList => {
-                if let Some(ref msg) = self.storage_init_error {
-                    return CommandEnvelope::failure(
-                        command_id,
-                        None,
-                        CommandError {
-                            code: ErrorCode::InternalError,
-                            message: format!(
-                                "只读保护：本地数据库初始化或迁移失败，已拒绝返回空内存项目列表：{msg}"
-                            ),
-                            hint: "请检查 index.sqlite / control.sqlite 权限、完整性与迁移备份后重启应用。"
-                                .to_string(),
-                            retryable: false,
-                            trace_id: None,
-                        },
-                        meta_elapsed(started),
-                    );
-                }
-                return match self
-                    .visible_projects(caller)
-                    .and_then(|projects| self.enrich_project_list(projects))
-                {
-                    Ok(projects) => {
-                        ok_json(command_id, None, &serde_json::json!({ "projects": projects }), vec![], started)
-                    }
-                    Err(e) => CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
-                };
-            }
-            CommandRequest::ProjectOrphanVolumesList => {
-                return match wpmmcc_pm_engine::orphan_volumes::list_orphan_volume_tombstones(&self.profile.data_dir) {
-                    Ok(list) => ok_json(command_id, None, &serde_json::json!({ "tombstones": list }), vec![], started),
-                    Err(e) => CommandEnvelope::failure(command_id, None, pm_err_to_cmd_err(e), meta_elapsed(started)),
-                };
-            }
-            CommandRequest::ProjectOrphanVolumeClear { tombstone_id } => {
-                return match wpmmcc_pm_engine::orphan_volumes::remove_orphan_volume_tombstone(
-                    &self.profile.data_dir,
-                    tombstone_id,
-                ) {
-                    Ok(true) => {
-                        self.emit("project.orphan_volumes.cleared", None, tombstone_id);
-                        ok_json(
-                            command_id,
-                            None,
-                            &serde_json::json!({ "ok": true, "tombstone_id": tombstone_id }),
-                            vec![],
-                            started,
-                        )
-                    }
-                    Ok(false) => CommandEnvelope::failure(
-                        command_id,
-                        None,
-                        CommandError {
-                            code: ErrorCode::ProjectNotFound,
-                            message: format!("未找到孤儿卷墓碑 `{tombstone_id}`"),
-                            hint: "先执行 projects orphan-volumes 查看列表。".to_string(),
-                            retryable: false,
-                            trace_id: None,
-                        },
-                        meta_elapsed(started),
-                    ),
-                    Err(e) => CommandEnvelope::failure(
-                        command_id,
-                        None,
-                        pm_err_to_cmd_err(e),
-                        meta_elapsed(started),
-                    ),
-                };
-            }
-            CommandRequest::ProjectDelete {
-                project_id,
-                purge_files,
-                delete_volumes,
-            } => {
+        match classify_global_dispatch(&req) {
+            GlobalDispatch::Group1 => {
                 return self
-                    .handle_project_delete(
-                        project_dir,
-                        project_id,
-                        *purge_files,
-                        *delete_volumes,
-                        started,
-                    )
+                    .dispatch_global_group_1(caller, project_dir, &req, started, command_id)
                     .await;
             }
-            CommandRequest::ProjectSearch { query } => {
-                let result = self.search_visible_projects(caller, project_dir, query);
-                return match result {
-                    Ok((pid, hits)) => ok_json(command_id, pid, &serde_json::json!({ "hits": hits }), vec![], started),
-                    Err(e) => CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
-                };
-            }
-            CommandRequest::WorkspaceObjectSearch {
-                workspace_id,
-                query,
-                types,
-                limit,
-            } => {
-                return match self
-                    .handle_workspace_object_search(
-                        caller,
-                        workspace_id.as_deref(),
-                        query,
-                        types.as_deref(),
-                        *limit,
-                    )
-                    .await
-                {
-                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
-                    Err(e) => CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
-                };
-            }
-            CommandRequest::TemplatePreview { template_path } => {
-                return match preview_template(Path::new(template_path)) {
-                    Ok(rep) => ok_json(command_id, None, &rep, vec![], started),
-                    Err(e) => CommandEnvelope::failure(
-                        command_id,
-                        None,
-                        pm_err_to_cmd_err(e),
-                        meta_elapsed(started),
-                    ),
-                };
-            }
-            CommandRequest::TemplateValidate {
-                template_path,
-                level,
-                wizard_answers,
-            } => {
-                let Some(parsed_level) = wpmmcc_protocol::TemplateValidationLevel::parse(level)
-                else {
-                    return CommandEnvelope::failure(
-                        command_id,
-                        None,
-                        CommandError {
-                            code: ErrorCode::InvalidParams,
-                            message: format!(
-                                "无效的验证级别 `{level}`（支持 static|instantiate|env_live）"
-                            ),
-                            hint: "使用 --level instantiate（社区）或 env_live（付费/官方）".to_string(),
-                            retryable: false,
-                            trace_id: None,
-                        },
-                        meta_elapsed(started),
-                    );
-                };
-                let path = PathBuf::from(template_path);
-                let answers = wizard_answers.clone();
-                let validation = tokio::task::spawn_blocking(move || {
-                    validate_template(&path, parsed_level, &answers)
-                })
-                .await;
-                return match validation {
-                    Ok(Ok(rep)) => {
-                        self.emit(
-                            "template.validated",
-                            None,
-                            format!(
-                                "{}@{};level={};passed={}",
-                                rep.bundle.template_id,
-                                rep.bundle.version,
-                                rep.bundle.level.as_str(),
-                                rep.passed
-                            ),
-                        );
-                        ok_json(command_id, None, &rep, vec![], started)
-                    }
-                    Ok(Err(e)) => CommandEnvelope::failure(
-                        command_id,
-                        None,
-                        pm_err_to_cmd_err(e),
-                        meta_elapsed(started),
-                    ),
-                    Err(error) => CommandEnvelope::failure(
-                        command_id,
-                        None,
-                        CommandError {
-                            code: ErrorCode::InternalError,
-                            message: format!("模板验证任务异常终止: {error}"),
-                            hint: "请重试；若持续失败，请检查容器引擎和本地磁盘状态。".to_string(),
-                            retryable: true,
-                            trace_id: None,
-                        },
-                        meta_elapsed(started),
-                    ),
-                };
-            }
-            scan @ CommandRequest::GithubSoftScan {
-                ensure_governance, ..
-            } => {
-                return match handle_github_soft_scan(&self.index, scan).await {
-                    Ok(rep) => {
-                        let pack = rep
-                            .pointer("/detection/suggested_pack")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("none");
-                        let project_id = rep.pointer("/project/project_id").and_then(|v| v.as_str());
-                        if *ensure_governance
-                            && let Some(pid) = project_id
-                            && let Err(err) = self.register_personal_project(pid)
-                        {
-                            return CommandEnvelope::failure(
-                                command_id,
-                                Some(pid.to_string()),
-                                err,
-                                meta_elapsed(started),
-                            );
-                        }
-                        if let Some(dir) = rep.get("project_dir").and_then(|v| v.as_str()) {
-                            self.emit("project.created", project_id, dir);
-                        }
-                        self.emit("github.soft_scanned", project_id, pack);
-                        ok_json(command_id, project_id.map(str::to_string), &rep, vec![], started)
-                    }
-                    Err(GitImportError::CommitDrift(drift)) => {
-                        let detail = serde_json::json!({
-                            "code": "GIT_PREVIEW_COMMIT_DRIFT",
-                            "expected_commit_sha": drift.expected_commit_sha,
-                            "actual_commit_sha": drift.actual_commit_sha,
-                        });
-                        CommandEnvelope::failure_with_data(
-                            command_id,
-                            None,
-                            detail,
-                            CommandError {
-                                code: ErrorCode::VersionConflict,
-                                message: format!(
-                                    "GIT_PREVIEW_COMMIT_DRIFT: 预览后分支提交已漂移（expected_commit_sha={}，actual_commit_sha={}），已清理临时克隆并中止导入",
-                                    drift.expected_commit_sha, drift.actual_commit_sha
-                                ),
-                                hint: "请重新预览仓库确认最新提交、子模块与许可信息后再导入创建项目。"
-                                    .to_string(),
-                                retryable: true,
-                                trace_id: None,
-                            },
-                            meta_elapsed(started),
-                        )
-                    }
-                    Err(GitImportError::Pm(e)) => CommandEnvelope::failure(
-                        command_id,
-                        None,
-                        pm_err_to_cmd_err(e),
-                        meta_elapsed(started),
-                    ),
-                };
-            }
-            CommandRequest::TemplateTrustReset { registry_url } => {
-                return match self.handle_template_trust_reset(registry_url.as_deref()) {
-                    Ok(rep) => {
-                        self.emit(
-                            "template.trust.reset",
-                            None,
-                            rep.registry_url.as_deref().unwrap_or("all"),
-                        );
-                        ok_json(command_id, None, &rep, vec![], started)
-                    }
-                    Err(err) => CommandEnvelope::failure(
-                        command_id,
-                        None,
-                        err,
-                        meta_elapsed(started),
-                    ),
-                };
-            }
-            CommandRequest::TemplateImport {
-                template_path,
-                dest_dir,
-                project_name,
-                overwrite,
-                allow_unsigned,
-                wizard_answers,
-            } => {
-                // IMP-09: single archive read — enforce signature on import instead of
-                // preview-then-import (which opened the .tplpkg twice and raced TOCTOU).
-                // PERF-05: heavy archive IO on blocking pool (same pattern as TemplateValidate).
-                let import_opts = TemplateImportOptions {
-                    overwrite: *overwrite,
-                    require_signature: !*allow_unsigned,
-                    wizard_answers: wizard_answers.clone(),
-                    origin_kind: Some("local_tplpkg".to_string()),
-                    logical_source: None,
-                    ..Default::default()
-                };
-                let tpl_path = PathBuf::from(template_path);
-                let dest = PathBuf::from(dest_dir);
-                let project_name = project_name.clone();
-                let allow_unsigned = *allow_unsigned;
-                let import_result = perf05_spawn_blocking(move || {
-                    import_template_with_wizard(
-                        &tpl_path,
-                        &dest,
-                        &project_name,
-                        &[],
-                        &import_opts,
-                    )
-                })
-                .await;
-                return match import_result {
-                    Ok(Ok(rep)) => {
-                        let dest = PathBuf::from(&rep.project_dir);
-                        let _ = ensure_wpmmcc_dev_gitignore(&dest);
-                        self.echo_suppressor.mark_self_write(&dest);
-                        // IMP-02: write untrusted FIRST (atomic origin+trust); propagate errors.
-                        if let Err(e) = self.index.reindex_project_from_fs_with_origin(
-                            &dest,
-                            "template_import",
-                            false,
-                        ) {
-                            return CommandEnvelope::failure(
-                                command_id,
-                                Some(rep.project.project_id.clone()),
-                                pm_err_to_cmd_err(e),
-                                meta_elapsed(started),
-                            );
-                        }
-                        if let Err(e) = self.register_personal_project(&rep.project.project_id) {
-                            return CommandEnvelope::failure(command_id, None, e, meta_elapsed(started));
-                        }
-                        self.emit(
-                            "project.imported",
-                            Some(&rep.project.project_id),
-                            &rep.project_dir,
-                        );
-                        ok_json(
-                            command_id,
-                            Some(rep.project.project_id.clone()),
-                            &rep,
-                            vec![],
-                            started,
-                        )
-                    }
-                    Ok(Err(e)) => {
-                        if !allow_unsigned
-                            && matches!(
-                                &e,
-                                wpmmcc_pm_engine::PmError::SecurityBlocked(msg)
-                                    if msg.contains("缺少有效的 Ed25519 签名")
-                                        || msg.contains("未签名")
-                            )
-                        {
-                            return CommandEnvelope::failure(
-                                command_id,
-                                None,
-                                CommandError {
-                                    code: ErrorCode::InvalidParams,
-                                    message: "模板包为未签名包 (unsigned)，默认禁止导入；如确认来源可信，请显式传入 allow_unsigned=true 或 --allow-unsigned".to_string(),
-                                    hint: "请先执行 template preview 核对文件清单与风险提示，确认可信后添加 --allow-unsigned（或在请求中传入 allow_unsigned: true）再次导入。".to_string(),
-                                    retryable: false,
-                                    trace_id: None,
-                                },
-                                meta_elapsed(started),
-                            );
-                        }
-                        CommandEnvelope::failure(
-                            command_id,
-                            None,
-                            pm_err_to_cmd_err(e),
-                            meta_elapsed(started),
-                        )
-                    }
-                    Err(error) => CommandEnvelope::failure(
-                        command_id,
-                        None,
-                        CommandError {
-                            code: ErrorCode::InternalError,
-                            message: format!("模板导入任务异常终止: {error}"),
-                            hint: "请重试；若持续失败，请检查本地磁盘状态。".to_string(),
-                            retryable: true,
-                            trace_id: None,
-                        },
-                        meta_elapsed(started),
-                    ),
-                };
-            }
-            CommandRequest::P2pIdentity => {
-                return ok_json(command_id, None, &self.identity.to_info(), vec![], started);
-            }
-            CommandRequest::P2pSyncInbox {
-                shared_project_id,
-                relay_url,
-            } => {
-                return match self
-                    .handle_p2p_sync_inbox(shared_project_id, relay_url)
-                    .await
-                {
-                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
-                    Err(e) => CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
-                };
-            }
-            CommandRequest::CloudSessionStatus => {
-                let info = self.handle_cloud_session_status().await;
-                return ok_json(command_id, None, &info, vec![], started);
-            }
-            CommandRequest::CloudLogin {
-                api_base_url,
-                email,
-                access_token,
-            } => {
-                return match self.handle_cloud_login(api_base_url, email, access_token).await {
-                    Ok(info) => ok_json(command_id, None, &info, vec![], started),
-                    Err(e) => CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
-                };
-            }
-            CommandRequest::CloudLogout => {
-                return match self.handle_cloud_logout().await {
-                    Ok((info, warnings)) => ok_json(command_id, None, &info, warnings, started),
-                    Err(e) => CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
-                };
-            }
-            CommandRequest::CloudAuthExchangeCode {
-                api_base_url,
-                code,
-                code_verifier,
-                device_name,
-                allow_custom_api_url,
-            } => {
-                return match self
-                    .handle_cloud_auth_exchange_code(
-                        api_base_url,
-                        code,
-                        code_verifier.as_deref(),
-                        device_name.as_deref(),
-                        *allow_custom_api_url,
-                    )
-                    .await
-                {
-                    Ok(info) => ok_json(command_id, None, &info, vec![], started),
-                    Err(e) => CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
-                };
-            }
-            CommandRequest::CloudInvitationList => {
-                return match self.handle_cloud_invitation_list().await {
-                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
-                    Err(e) => CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
-                };
-            }
-            CommandRequest::CloudInvitationRespond {
-                invitation_id,
-                accept,
-            } => {
-                return match self
-                    .handle_cloud_invitation_respond(invitation_id, *accept)
-                    .await
-                {
-                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
-                    Err(e) => CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
-                };
-            }
-            CommandRequest::CloudSharedProjectInvite {
-                shared_project_id,
-                email,
-                role,
-            } => {
-                return match self
-                    .handle_cloud_shared_project_invite(shared_project_id, email, role.as_deref())
-                    .await
-                {
-                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
-                    Err(e) => CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
-                };
-            }
-            CommandRequest::ProjectSetExecTrusted {
-                project_id,
-                trusted,
-                release_quarantine,
-            } => {
-                return match self.handle_project_set_exec_trusted(
-                    project_id,
-                    *trusted,
-                    project_dir,
-                    *release_quarantine,
-                ) {
-                    Ok(proj) => {
-                        self.emit(
-                            "project.trust.updated",
-                            Some(&proj.project_id),
-                            if proj.exec_trusted_by_human {
-                                "trusted"
-                            } else {
-                                "untrusted"
-                            },
-                        );
-                        ok_json(
-                            command_id,
-                            Some(proj.project_id.clone()),
-                            &proj,
-                            vec![],
-                            started,
-                        )
-                    }
-                    Err(e) => CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
-                };
-            }
-            CommandRequest::RunningServicesList => {
-                let visible = match self.visible_projects(caller) {
-                    Ok(projects) => projects.into_iter().map(|p| p.project_id).collect::<BTreeSet<_>>(),
-                    Err(e) => return CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
-                };
-                return match self.collect_running_services().await {
-                    Ok((running, warnings)) => {
-                        let services: Vec<_> = running.into_iter().map(|s| s.summary)
-                            .filter(|s| s.ownership_kind == "demo" || visible.contains(&s.project_id))
-                            .collect();
-                        ok_json(command_id, None, &serde_json::json!({ "services": services }), warnings, started)
-                    }
-                    Err(e) => CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
-                };
-            }
-            CommandRequest::RunningServicesStopAll => {
-                return match self.handle_running_services_stop_all().await {
-                    Ok(res) => ok_json(command_id, None, &res, vec![], started),
-                    Err(e) => CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
-                };
-            }
-            CommandRequest::AdapterPreview {
-                agent_id,
-                scope,
-                uninstall,
-            } => {
-                return match self.handle_adapter_preview(project_dir, agent_id, scope, *uninstall) {
-                    Ok(preview) => ok_json(command_id, None, &preview, vec![], started),
-                    Err(msg) => CommandEnvelope::failure(
-                        command_id,
-                        None,
-                        invalid_params(&msg),
-                        meta_elapsed(started),
-                    ),
-                };
-            }
-            CommandRequest::VaultStatus => {
-                return match self.effective_secrets().vault_status() {
-                    Ok(st) => ok_json(command_id, None, &st, vec![], started),
-                    Err(e) => CommandEnvelope::failure(
-                        command_id,
-                        None,
-                        pm_err_to_cmd_err(e),
-                        meta_elapsed(started),
-                    ),
-                };
-            }
-            CommandRequest::VaultUnlock {
-                passphrase,
-                idle_lock_secs,
-            } => {
-                return match self
-                    .effective_secrets()
-                    .vault_unlock(passphrase, *idle_lock_secs)
-                {
-                    Ok(st) => ok_json(command_id, None, &st, vec![], started),
-                    Err(e) => CommandEnvelope::failure(
-                        command_id,
-                        None,
-                        pm_err_to_cmd_err(e),
-                        meta_elapsed(started),
-                    ),
-                };
-            }
-            CommandRequest::VaultLock => {
-                return match self.effective_secrets().vault_lock() {
-                    Ok(st) => ok_json(command_id, None, &st, vec![], started),
-                    Err(e) => CommandEnvelope::failure(
-                        command_id,
-                        None,
-                        pm_err_to_cmd_err(e),
-                        meta_elapsed(started),
-                    ),
-                };
-            }
-            CommandRequest::VaultSetMasterPassword {
-                current_passphrase,
-                new_passphrase,
-                idle_lock_secs,
-            } => {
-                let mut backend = self.effective_secrets();
-                return match backend.vault_set_master_password(
-                    current_passphrase.as_deref(),
-                    new_passphrase,
-                    *idle_lock_secs,
-                ) {
-                    Ok(st) => {
-                        *self
-                            .vault_backend_override
-                            .write()
-                            .unwrap_or_else(|e| e.into_inner()) = Some(backend);
-                        ok_json(command_id, None, &st, vec![], started)
-                    }
-                    Err(e) => CommandEnvelope::failure(
-                        command_id,
-                        None,
-                        pm_err_to_cmd_err(e),
-                        meta_elapsed(started),
-                    ),
-                };
-            }
-            CommandRequest::SchemasExport => {
-                let schemas = wpmmcc_protocol::export_workspace_json_schemas();
-                return ok_json(command_id, None, &schemas, vec![], started);
-            }
-            fade_req if Self::is_fade_command(fade_req) => {
-                return match Box::pin(self.handle_fade_command(caller, fade_req.clone())).await {
-                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
-                    Err(err) => CommandEnvelope::failure(command_id, None, err, meta_elapsed(started)),
-                };
-            }
-            v2_req if Self::is_v2_hub_command(v2_req) => {
-                return match Box::pin(self.handle_v2_hub_command(caller, project_dir, v2_req)).await {
-                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
-                    Err(err) => CommandEnvelope::failure(command_id, None, err, meta_elapsed(started)),
-                };
-            }
-            dc_req @ (CommandRequest::McpPlatformsCatalogList { .. }
-            | CommandRequest::DataConnectionConnect { .. }
-            | CommandRequest::DataConnectionGrant { .. }
-            | CommandRequest::DataConnectionGrantsList { .. }
-            | CommandRequest::DataConnectionGrantRevoke { .. }
-            | CommandRequest::SimulationModeGet
-            | CommandRequest::SimulationModeSet { .. }
-            | CommandRequest::DataConnectionInvoke { .. }
-            | CommandRequest::DataConnectionTest { .. }) => {
-                return match Box::pin(self.handle_data_connection_command(caller, dc_req)).await {
-                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
-                    Err(err) => CommandEnvelope::failure(command_id, None, err, meta_elapsed(started)),
-                };
-            }
-            sol_req @ (CommandRequest::CatalogIndustrySolutionsList { .. }
-            | CommandRequest::CatalogIndustrySolutionsInstall { .. }) => {
-                return match Box::pin(
-                    self.handle_industry_solutions_command(caller, project_dir, sol_req),
-                )
-                .await
-                {
-                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
-                    Err(err) => CommandEnvelope::failure(command_id, None, err, meta_elapsed(started)),
-                };
-            }
-            wf_req @ (CommandRequest::WorkflowList { .. }
-            | CommandRequest::WorkflowGet { .. }
-            | CommandRequest::WorkflowSave { .. }
-            | CommandRequest::WorkflowDelete { .. }
-            | CommandRequest::WorkflowInspect { .. }
-            | CommandRequest::WorkflowTrigger { .. }
-            | CommandRequest::WorkflowRunStatus { .. }
-            | CommandRequest::WorkflowRunCancel { .. }
-            | CommandRequest::WorkflowRunnerDeploy { .. }
-            | CommandRequest::ByoModelConfigList { .. }
-            | CommandRequest::ByoModelConfigUpsert { .. }
-            | CommandRequest::ByoModelConfigDelete { .. }
-            | CommandRequest::ByoModelConfigTest { .. }) => {
-                return match Box::pin(
-                    self.handle_workflow_command(caller, project_dir, wf_req),
-                )
-                .await
-                {
-                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
-                    Err(err) => CommandEnvelope::failure(command_id, None, err, meta_elapsed(started)),
-                };
-            }
-            CommandRequest::InstalledExtensionsList { workspace_id } => {
-                return match official_skills::handle_installed_extensions_list(
-                    self,
-                    caller,
-                    workspace_id.as_deref(),
-                )
-                .await
-                {
-                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
-                    Err(err) => CommandEnvelope::failure(command_id, None, err, meta_elapsed(started)),
-                };
-            }
-            CommandRequest::SkillRollback { req } => {
-                return match official_skills::handle_skill_rollback(
-                    self,
-                    caller,
-                    project_dir,
-                    req,
-                )
-                .await
-                {
-                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
-                    Err(err) => CommandEnvelope::failure(command_id, None, err, meta_elapsed(started)),
-                };
-            }
-            CommandRequest::CustomMcpMount { req } => {
-                return match official_skills::handle_custom_mcp_mount(
-                    self,
-                    caller,
-                    project_dir,
-                    req,
-                )
-                .await
-                {
-                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
-                    Err(err) => CommandEnvelope::failure(command_id, None, err, meta_elapsed(started)),
-                };
-            }
-            CommandRequest::BackupPlanTest { plan_id } => {
-                return match self.handle_backup_plan_test(caller, plan_id).await {
-                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
-                    Err(err) => CommandEnvelope::failure(command_id, None, err, meta_elapsed(started)),
-                };
-            }
-            CommandRequest::RemoteTargetProbe { target_id } => {
-                let mirror_preset = self.profile.effective_mirror_preset();
-                let mirrors_override = self.profile.mirrors_override_path();
-                let override_opt = mirrors_override
-                    .is_file()
-                    .then_some(mirrors_override.as_path());
-                return match wpmmcc_remote_deploy::probe_single_target(
-                    &self.profile.data_dir,
-                    &self.effective_secrets(),
-                    target_id,
-                    &mirror_preset,
-                    override_opt,
-                )
-                .await
-                {
-                    Ok(node) => ok_json(command_id, None, &node, vec![], started),
-                    Err(err) => CommandEnvelope::failure(
-                        command_id,
-                        None,
-                        remote_err_to_cmd_err(err),
-                        meta_elapsed(started),
-                    ),
-                };
-            }
-            CommandRequest::WorkflowTemplatesList {
-                query,
-                primary_category,
-            } => {
-                return match self
-                    .handle_workflow_templates_list(query.as_deref(), primary_category.as_deref())
-                    .await
-                {
-                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
-                    Err(err) => CommandEnvelope::failure(command_id, None, err, meta_elapsed(started)),
-                };
-            }
-            CommandRequest::WorkflowTemplateInstantiate {
-                workspace_id,
-                template_id,
-                project_dir: tpl_pdir,
-            } => {
-                return match self
-                    .handle_workflow_template_instantiate(
-                        caller,
-                        workspace_id,
-                        template_id,
-                        tpl_pdir.as_deref(),
-                    )
-                    .await
-                {
-                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
-                    Err(err) => CommandEnvelope::failure(command_id, None, err, meta_elapsed(started)),
-                };
-            }
-            CommandRequest::TemplateFeedbackSummary {
-                scope,
-                template_kind,
-                template_ids,
-                api_base_url,
-                workspace_id,
-            } => {
-                return match self
-                    .handle_template_feedback_summary(
-                        caller,
-                        scope,
-                        template_kind,
-                        template_ids,
-                        api_base_url.as_deref(),
-                        workspace_id.as_deref(),
-                    )
-                    .await
-                {
-                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
-                    Err(err) => CommandEnvelope::failure(command_id, None, err, meta_elapsed(started)),
-                };
-            }
-            CommandRequest::TemplateVoteSubmit {
-                scope,
-                template_kind,
-                template_id,
-                vote,
-                api_base_url,
-                workspace_id,
-            } => {
-                return match self
-                    .handle_template_vote_submit(
-                        caller,
-                        scope,
-                        template_kind,
-                        template_id,
-                        vote,
-                        api_base_url.as_deref(),
-                        workspace_id.as_deref(),
-                    )
-                    .await
-                {
-                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
-                    Err(err) => CommandEnvelope::failure(command_id, None, err, meta_elapsed(started)),
-                };
-            }
-            CommandRequest::ProductFeedbackSubmit {
-                category,
-                title,
-                body,
-                context_ref,
-                trace_id,
-                idempotency_key,
-                api_base_url,
-                offline_output_path,
-                attachment_paths,
-                include_diagnostics,
-            } => {
-                return match self
-                    .handle_product_feedback_submit(
-                        project_dir,
-                        category,
-                        title,
-                        body,
-                        context_ref.as_deref(),
-                        trace_id.as_deref(),
-                        idempotency_key.as_deref(),
-                        api_base_url.as_deref(),
-                        offline_output_path.as_deref(),
-                        attachment_paths,
-                        *include_diagnostics,
-                    )
-                    .await
-                {
-                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
-                    Err(err) => CommandEnvelope::failure(command_id, None, err, meta_elapsed(started)),
-                };
-            }
-            CommandRequest::ProductFeedbackStatus {
-                feedback_id,
-                lookup_code,
-                api_base_url,
-            } => {
-                return match self
-                    .handle_product_feedback_status(
-                        feedback_id,
-                        lookup_code.as_deref(),
-                        api_base_url.as_deref(),
-                    )
-                    .await
-                {
-                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
-                    Err(err) => CommandEnvelope::failure(command_id, None, err, meta_elapsed(started)),
-                };
-            }
-            CommandRequest::ChannelFeedbackSubmit {
-                workspace_id,
-                category,
-                title,
-                body,
-                trace_id,
-                idempotency_key,
-                attachment_paths,
-                fallback_to_product_on_unreachable,
-                portal_api_base_url,
-            } => {
-                return match self
-                    .handle_channel_feedback_submit(
-                        workspace_id.as_deref(),
-                        category,
-                        title,
-                        body,
-                        trace_id.as_deref(),
-                        idempotency_key.as_deref(),
-                        attachment_paths,
-                        *fallback_to_product_on_unreachable,
-                        portal_api_base_url.as_deref(),
-                    )
-                    .await
-                {
-                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
-                    Err(err) => CommandEnvelope::failure(command_id, None, err, meta_elapsed(started)),
-                };
-            }
-            CommandRequest::ChannelFeedbackList {
-                workspace_id,
-                status,
-                mine,
-            } => {
-                return match self
-                    .handle_channel_feedback_list(
-                        workspace_id.as_deref(),
-                        status.as_deref(),
-                        *mine,
-                    )
-                    .await
-                {
-                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
-                    Err(err) => CommandEnvelope::failure(command_id, None, err, meta_elapsed(started)),
-                };
-            }
-            CommandRequest::UninstallPreview {
-                include_profile_data,
-                include_keychain_entries,
-                include_agent_mcp_cleanup,
-                include_webview_cache,
-            } => {
-                return match self.handle_uninstall_preview(
-                    *include_profile_data,
-                    *include_keychain_entries,
-                    *include_agent_mcp_cleanup,
-                    *include_webview_cache,
-                ) {
-                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
-                    Err(err) => CommandEnvelope::failure(command_id, None, err, meta_elapsed(started)),
-                };
-            }
-            CommandRequest::UninstallExecute {
-                plan_sha256,
-                include_profile_data,
-                include_keychain_entries,
-                include_agent_mcp_cleanup,
-                include_webview_cache,
-                confirm_stop_owner,
-                resume_state_path,
-            } => {
-                return match self
-                    .handle_uninstall_execute(
-                        plan_sha256,
-                        *include_profile_data,
-                        *include_keychain_entries,
-                        *include_agent_mcp_cleanup,
-                        *include_webview_cache,
-                        *confirm_stop_owner,
-                        resume_state_path.as_deref(),
-                    )
-                    .await
-                {
-                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
-                    Err(err) => CommandEnvelope::failure(command_id, None, err, meta_elapsed(started)),
-                };
-            }
-            CommandRequest::TemplateFeedbackSubmit {
-                scope,
-                template_kind,
-                template_id,
-                template_title,
-                template_version,
-                issue_type,
-                vote,
-                suggested_primary_category,
-                suggested_subcategory,
-                summary,
-                details,
-                api_base_url,
-                workspace_id,
-            } => {
-                return match self
-                    .handle_template_feedback_submit(
-                        caller,
-                        scope,
-                        template_kind,
-                        template_id,
-                        template_title.as_deref(),
-                        template_version.as_deref(),
-                        issue_type,
-                        vote.as_deref(),
-                        suggested_primary_category.as_deref(),
-                        suggested_subcategory.as_deref(),
-                        summary,
-                        details,
-                        api_base_url.as_deref(),
-                        workspace_id.as_deref(),
-                    )
-                    .await
-                {
-                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
-                    Err(err) => CommandEnvelope::failure(command_id, None, err, meta_elapsed(started)),
-                };
-            }
-            CommandRequest::OrgTemplateFeedbackList {
-                workspace_id,
-                status,
-                template_id,
-                issue_type,
-                limit,
-            } => {
-                return match self
-                    .handle_org_template_feedback_list(
-                        caller,
-                        workspace_id.as_deref(),
-                        status.as_deref(),
-                        template_id.as_deref(),
-                        issue_type.as_deref(),
-                        *limit,
-                    )
-                    .await
-                {
-                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
-                    Err(err) => CommandEnvelope::failure(command_id, None, err, meta_elapsed(started)),
-                };
-            }
-            CommandRequest::OrgTemplateFeedbackResolve {
-                workspace_id,
-                feedback_id,
-                status,
-                admin_note,
-                apply_reclassify,
-                primary_category,
-                subcategory,
-            } => {
-                return match self
-                    .handle_org_template_feedback_resolve(
-                        caller,
-                        workspace_id.as_deref(),
-                        feedback_id,
-                        status,
-                        admin_note.as_deref(),
-                        *apply_reclassify,
-                        primary_category.as_deref(),
-                        subcategory.as_deref(),
-                    )
-                    .await
-                {
-                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
-                    Err(err) => CommandEnvelope::failure(command_id, None, err, meta_elapsed(started)),
-                };
-            }
-            CommandRequest::OrgTemplateReclassify {
-                workspace_id,
-                template_id,
-                primary_category,
-                subcategory,
-                tags,
-            } => {
-                return match self
-                    .handle_org_template_reclassify(
-                        caller,
-                        workspace_id.as_deref(),
-                        template_id,
-                        primary_category,
-                        subcategory.as_deref(),
-                        tags.as_deref(),
-                    )
-                    .await
-                {
-                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
-                    Err(err) => CommandEnvelope::failure(command_id, None, err, meta_elapsed(started)),
-                };
-            }
-            CommandRequest::ManageOperation {
-                action,
-                operation_id: target_op_id,
-                wait_ms,
-            } => {
-                return match self
-                    .handle_manage_operation(caller, action, target_op_id, *wait_ms)
-                    .await
-                {
-                    Ok((data, op_pid)) => ok_json(command_id, op_pid, &data, vec![], started),
-                    Err(e) => CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
-                };
-            }
-            CommandRequest::CloudTemplatesList {
-                api_base_url,
-                profile,
-                primary_category,
-                category,
-                source,
-                query,
-                tag,
-                limit,
-                cursor,
-            } => {
-                return match self
-                    .handle_cloud_templates_list(
-                        api_base_url.as_deref(),
-                        profile.as_deref(),
-                        primary_category.as_deref(),
-                        category.as_deref(),
-                        source.as_deref(),
-                        query.as_deref(),
-                        tag.as_deref(),
-                        *limit,
-                        cursor.as_deref(),
-                    )
-                    .await
-                {
-                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
-                    Err(e) => CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
-                };
-            }
-            CommandRequest::CloudTemplatePreview {
-                api_base_url,
-                template_id,
-            } => {
-                return match self
-                    .handle_cloud_template_preview(api_base_url.as_deref(), template_id)
-                    .await
-                {
-                    Ok(rep) => ok_json(command_id, None, &rep, vec![], started),
-                    Err(e) => CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
-                };
-            }
-            CommandRequest::CloudTemplateInstall {
-                api_base_url,
-                template_id,
-                dest_dir,
-                project_name,
-                overwrite,
-                wizard_answers,
-            } => {
-                return match self
-                    .handle_cloud_template_install(
-                        api_base_url.as_deref(),
-                        template_id,
-                        dest_dir,
-                        project_name,
-                        *overwrite,
-                        wizard_answers,
-                    )
-                    .await
-                {
-                    Ok(rep) => ok_json(
-                        command_id,
-                        Some(rep.project.project_id.clone()),
-                        &rep,
-                        vec![],
-                        started,
-                    ),
-                    Err(e) => CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
-                };
-            }
-            CommandRequest::TemplateCloudPublish {
-                api_base_url,
-                template_path,
-                validation_bundle_path,
-                target_template_id,
-                slug,
-                name,
-                version,
-                description,
-                primary_category,
-                category,
-                visibility,
-                changelog,
-                tags,
-                license,
-                upstream_url,
-                org_id,
-            } => {
-                return match self
-                    .handle_template_cloud_publish(
-                        api_base_url.as_deref(),
-                        template_path,
-                        validation_bundle_path.as_deref(),
-                        target_template_id.as_deref(),
-                        slug.as_deref(),
-                        name.as_deref(),
-                        version.as_deref(),
-                        description.as_deref(),
-                        primary_category.as_deref(),
-                        category.as_deref(),
-                        visibility.as_deref(),
-                        changelog.as_deref(),
-                        tags,
-                        license.as_deref(),
-                        upstream_url.as_deref(),
-                        org_id.as_deref(),
-                    )
-                    .await
-                {
-                    Ok(rep) => ok_json(command_id, None, &rep, vec![], started),
-                    Err(e) => CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
-                };
-            }
-            CommandRequest::CloudSharedProjectsList => {
-                return match self.handle_cloud_shared_projects_list().await {
-                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
-                    Err(e) => CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
-                };
-            }
-
-            CommandRequest::CloudOrgList => {
-                return match self.handle_cloud_org_list().await {
-                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
-                    Err(e) => CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
-                };
-            }
-            CommandRequest::CloudOrgCreate { name, slug } => {
-                return match self.handle_cloud_org_create(name, slug.as_deref()).await {
-                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
-                    Err(e) => CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
-                };
-            }
-            CommandRequest::CloudOrgSkillCatalog { org_id } => {
-                return match self.handle_cloud_org_skill_catalog(org_id).await {
-                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
-                    Err(e) => CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
-                };
-            }
-            CommandRequest::CloudOrgSkillImport {
-                org_id,
-                skill_id,
-                scope,
-                project_dir,
-            } => {
-                return match self
-                    .handle_cloud_org_skill_import(
-                        org_id,
-                        skill_id,
-                        scope,
-                        project_dir.as_deref(),
-                    )
-                    .await
-                {
-                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
-                    Err(e) => CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
-                };
-            }
-            CommandRequest::CloudOrgP2pExpose {
-                org_id,
-                shared_project_id,
-                service_name,
-                expires_in_hours,
-            } => {
-                return match self
-                    .handle_cloud_org_p2p_expose(
-                        org_id,
-                        shared_project_id,
-                        service_name,
-                        *expires_in_hours,
-                    )
-                    .await
-                {
-                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
-                    Err(e) => CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
-                };
-            }
-            CommandRequest::HwMigrateStorage { target_dir } => {
-                let _storage_guard = self.storage_runtime_lock.lock().await;
-                let has_running = match self.collect_running_services().await {
-                    Ok((running, warnings)) => !running.is_empty() || !warnings.is_empty(),
-                    Err(e) => return CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
-                };
-                return match self
-                    .profile
-                    .migrate_storage_dir_with_running_services(Path::new(target_dir), has_running)
-                {
-                    Ok(rep) => {
-                        self.invalidate_hw_cache();
-                        self.emit("hw.storage_migrated", None, &rep.new_runtimes_dir);
-                        ok_json(command_id, None, &rep, vec![], started)
-                    }
-                    Err(msg) => CommandEnvelope::failure(
-                        command_id,
-                        None,
-                        invalid_params(&msg),
-                        meta_elapsed(started),
-                    ),
-                };
-            }
-            CommandRequest::HwWslAssist { execute } => {
-                let exec_flag = *execute;
-                let rep = if exec_flag {
-                    match tokio::time::timeout(
-                        Duration::from_secs(120),
-                        tokio::task::spawn_blocking(move || wpmmcc_hw_advisor::assist_wsl2(true)),
-                    )
-                    .await
-                    {
-                        Ok(Ok(r)) => r,
-                        Ok(Err(e)) => {
-                            return CommandEnvelope::failure(
-                                command_id,
-                                None,
-                                internal_err(&format!("执行 WSL2 引导任务失败: {e}")),
-                                meta_elapsed(started),
-                            );
-                        }
-                        Err(_) => {
-                            return CommandEnvelope::failure(
-                                command_id,
-                                None,
-                                CommandError {
-                                    code: ErrorCode::EnvUnavailable,
-                                    message: "执行 WSL2 自动配置超时 (120s)".to_string(),
-                                    hint: "请在管理员 PowerShell 中手动执行 `wsl --install` 后重试。"
-                                        .to_string(),
-                                    retryable: true,
-                                    trace_id: None,
-                                },
-                                meta_elapsed(started),
-                            );
-                        }
-                    }
-                } else {
-                    wpmmcc_hw_advisor::assist_wsl2(false)
-                };
-                return ok_json(command_id, None, &rep, vec![], started);
-            }
-            CommandRequest::RuntimeCatalogList => {
-                let mirrors_override = self.profile.mirrors_override_path();
-                let runtimes_dir = self.profile.effective_runtimes_dir();
-                let catalog = wpmmcc_runtime_mgr::list_runtime_catalog(
-                    &runtimes_dir,
-                    &self.profile.bin_dir,
-                    Some(&mirrors_override),
-                );
-                return ok_json(
-                    command_id,
-                    None,
-                    &serde_json::json!({ "runtimes": catalog }),
-                    vec![],
-                    started,
-                );
-            }
-            CommandRequest::RuntimeInstall {
-                tool_id,
-                preset,
-                source_url,
-                expected_sha256,
-                offline_archive,
-                version,
-            } => {
-                let _storage_guard = self.storage_runtime_lock.lock().await;
-                let mirrors_override = self.profile.mirrors_override_path();
-                let runtimes_dir = self.profile.effective_runtimes_dir();
-                return match wpmmcc_runtime_mgr::install_managed_runtime_with_version(
-                    tool_id,
-                    &runtimes_dir,
-                    &self.profile.bin_dir,
-                    preset,
-                    source_url.as_deref(),
-                    expected_sha256.as_deref(),
-                    offline_archive.as_deref().map(Path::new),
-                    Some(&mirrors_override),
-                    version.as_deref(),
-                )
-                .await
-                {
-                    Ok(rep) => {
-                        self.invalidate_hw_cache();
-                        self.emit("runtime.installed", None, &rep.tool_id);
-                        ok_json(command_id, None, &rep, vec![], started)
-                    }
-                    Err(err) => CommandEnvelope::failure(
-                        command_id,
-                        None,
-                        CommandError {
-                            code: ErrorCode::EnvUnavailable,
-                            message: err.to_string(),
-                            hint: "请检查网络镜像预设或提供有效离线 .tar.gz 安装包路径与 SHA256。".to_string(),
-                            retryable: true,
-                            trace_id: None,
-                        },
-                        meta_elapsed(started),
-                    ),
-                };
-            }
-            CommandRequest::HwDockerAssist {
-                execute,
-                action,
-                preset,
-                memory_mb,
-                cpus,
-            } => {
+            GlobalDispatch::Routers => {
                 return self
-                    .handle_hw_docker_assist(DockerAssistParams {
-                        command_id,
-                        execute: *execute,
-                        action,
-                        preset,
-                        memory_mb: *memory_mb,
-                        cpus: *cpus,
-                        started,
-                    })
+                    .dispatch_global_routers(caller, project_dir, &req, started, command_id)
                     .await;
             }
-            CommandRequest::HwSetupCheck { probe_mirrors } => {
-                let hw = self.collect_hardware_report_fresh();
-                let runtimes_dir = self.profile.effective_runtimes_dir();
-                let daemon_mirrors_candidate =
-                    runtimes_dir.join("docker").join("daemon-mirrors.json");
-                let daemon_mirrors_path = daemon_mirrors_candidate
-                    .is_file()
-                    .then_some(daemon_mirrors_candidate.as_path());
-                let adapters = self.handle_agent_scan(None).await;
-                let installed_agents: Vec<String> = adapters
-                    .into_iter()
-                    .filter(|a| a.status == "connected_healthy")
-                    .map(|a| a.name)
-                    .collect();
-                let mut report = wpmmcc_hw_advisor::collect_setup_check_from_hardware(
-                    &hw,
-                    &runtimes_dir,
-                    self.profile.has_storage_override(),
-                    daemon_mirrors_path,
-                    installed_agents,
-                );
-                if *probe_mirrors {
-                    let mirrors_override = self.profile.mirrors_override_path();
-                    let active_preset = self.profile.effective_mirror_preset();
-                    let race = wpmmcc_runtime_mgr::race_default_mirrors(
-                        &active_preset,
-                        Some(&mirrors_override),
+            GlobalDispatch::Group2 => {
+                return self
+                    .dispatch_global_group_2(caller, project_dir, &req, started, command_id)
+                    .await;
+            }
+            GlobalDispatch::Group3 => {
+                return self
+                    .dispatch_global_group_3(
+                        project_dir,
+                        &req,
+                        started,
+                        command_id,
+                        operation_id,
+                        cancel_rx,
                     )
                     .await;
-                    self.refresh_mirror_managed_configs(&active_preset);
-                    report.mirror_probe_checked = true;
-                    report.mirror_reachable = Some(race.winner_url.is_some());
-                    report.mirror_best_url = race.winner_url.clone();
-                    if let Some(m_item) = report.checks.iter_mut().find(|c| c.id == "mirrors") {
-                        let failed_layers: Vec<&str> = race
-                            .layer_summary
-                            .iter()
-                            .filter_map(|(k, ok)| (!*ok).then_some(k.as_str()))
-                            .collect();
-                        let layer_badge = if race.layer_summary.is_empty() {
-                            String::new()
-                        } else {
-                            let summary_parts: Vec<String> = race
-                                .layer_summary
-                                .iter()
-                                .map(|(k, ok)| format!("{k}:{}", if *ok { "✓" } else { "✗" }))
-                                .collect();
-                            format!(" [{}]", summary_parts.join(" "))
-                        };
-                        if let Some(winner) = race.winner_url.as_deref() {
-                            let container_blocked =
-                                race.layer_summary.get("containers") == Some(&false);
-                            if report.daemon_mirrors_configured && !container_blocked {
-                                m_item.status = "pass".to_string();
-                                m_item.summary = if failed_layers.is_empty() {
-                                    format!(
-                                        "镜像加速配置已生效且多层实测连通正常：{}（{} ms）{layer_badge}",
-                                        winner, race.latency_ms
-                                    )
-                                } else {
-                                    format!(
-                                        "本机镜像加速已配置，部分分层异常（{}），最优可达节点：{}（{} ms）{layer_badge}",
-                                        failed_layers.join(", "),
-                                        winner,
-                                        race.latency_ms
-                                    )
-                                };
-                            } else if container_blocked {
-                                m_item.status = "warn".to_string();
-                                m_item.summary = format!(
-                                    "包管理源可达（{} · {} ms），但容器镜像加速节点均不可达，请检查代理或切换镜像预设{layer_badge}",
-                                    winner, race.latency_ms
-                                );
-                            } else {
-                                m_item.status = "warn".to_string();
-                                m_item.summary = format!(
-                                    "公共镜像源连通正常（{} · {} ms），建议写入本机 Docker daemon 配置{layer_badge}",
-                                    winner, race.latency_ms
-                                );
-                            }
-                        } else {
-                            m_item.status = "warn".to_string();
-                            m_item.summary = format!(
-                                "镜像加速源连通测速未返回可达节点（可离线使用或检查代理网络）{layer_badge}"
-                            );
-                        }
-                    }
-                    report.overall_status = if report.checks.iter().all(|c| c.status == "pass") {
-                        "ready".to_string()
-                    } else {
-                        "needs_attention".to_string()
-                    };
-                }
-                return ok_json(command_id, None, &report, vec![], started);
             }
-            CommandRequest::HostProfileGet => {
-                return match self.build_host_profile_report().await {
-                    Ok(report) => ok_json(command_id, None, &report, vec![], started),
-                    Err(err) => CommandEnvelope::failure(command_id, None, err, meta_elapsed(started)),
-                };
+            GlobalDispatch::Group4 => {
+                return self
+                    .dispatch_global_group_4(project_dir, &req, started, command_id)
+                    .await;
             }
-            CommandRequest::HostFitPolicyGet => {
-                let hw = self.get_cached_hardware_report();
-                return match fit_engine::load_effective(&self.profile.data_dir, &hw) {
-                    Ok(policy) => ok_json(command_id, None, &policy, vec![], started),
-                    Err(err) => CommandEnvelope::failure(command_id, None, err, meta_elapsed(started)),
-                };
-            }
-            CommandRequest::HostFitPolicySet {
-                overrides,
-                reset_to_recommended,
-            } => {
-                let hw = self.collect_hardware_report_fresh();
-                return match fit_engine::save_overrides(
-                    &self.profile.data_dir,
-                    &hw,
-                    overrides.clone(),
-                    *reset_to_recommended,
-                ) {
-                    Ok(policy) => {
-                        self.emit("host.fit.policy.set", None, &policy.schema_version);
-                        ok_json(command_id, None, &policy, vec![], started)
-                    }
-                    Err(err) => CommandEnvelope::failure(command_id, None, err, meta_elapsed(started)),
-                };
-            }
-            CommandRequest::HostFitEvaluate {
-                intent,
-                requirements,
-                force,
-            } => {
-                let exclude_project_id = if *intent == FitIntent::EnvUp {
-                    project_dir
-                        .and_then(sandbox::find_project_root)
-                        .and_then(|root| load_project(&root).ok())
-                        .map(|p| p.project_id)
-                } else {
-                    None
-                };
-                return match self
-                    .evaluate_host_fit(
-                        *intent,
-                        requirements.clone(),
-                        *force,
-                        exclude_project_id.as_deref(),
-                    )
-                    .await
-                {
-                    Ok(decision) => ok_json(command_id, None, &decision, vec![], started),
-                    Err(err) => CommandEnvelope::failure(command_id, None, err, meta_elapsed(started)),
-                };
-            }
-            CommandRequest::SkillCatalog => {
-                if let Some(cached) = self.load_cached_official_catalog() {
-                    let synced_skills: Vec<wpmmcc_protocol::OfficialSkillItemDto> = cached
-                        .skill_items
-                        .into_iter()
-                        .filter(|s| {
-                            s.can_publish
-                                && (s.kind.is_empty()
-                                    || s.kind.eq_ignore_ascii_case("skill_md")
-                                    || s.kind.eq_ignore_ascii_case("skill"))
-                        })
-                        .map(|s| wpmmcc_protocol::OfficialSkillItemDto {
-                            id: if s.slug.trim().is_empty() {
-                                s.id.clone()
-                            } else {
-                                s.slug.clone()
-                            },
-                            name: s.name,
-                            version: if s.version.trim().is_empty() {
-                                "1.0.0".to_string()
-                            } else {
-                                s.version
-                            },
-                            category: if s.primary_category.trim().is_empty() {
-                                s.category_id
-                            } else {
-                                s.primary_category
-                            },
-                            description: s.description,
-                            compatibility: "agentskills.io".to_string(),
-                            platforms: vec!["macos".into(), "linux".into(), "windows".into()],
-                            requires_agents: s.compatible_agents,
-                            min_ram_mb: 0,
-                            when_to_use: String::new(),
-                            mcp_tools: Vec::new(),
-                            verify_checklist: Vec::new(),
-                        })
-                        .collect();
-                    if !synced_skills.is_empty() {
-                        let dto = wpmmcc_protocol::OfficialSkillCatalogDto {
-                            schema_version: "1.0".to_string(),
-                            skills: synced_skills,
-                        };
-                        return ok_json(command_id, None, &dto, vec![], started);
-                    }
-                }
-                return match official_skills::load_catalog() {
-                    Ok(cat) => ok_json(command_id, None, &cat, vec![], started),
-                    Err(err) => CommandEnvelope::failure(command_id, None, err, meta_elapsed(started)),
-                };
-            }
-            CommandRequest::SkillImport {
-                skill_id,
-                scope,
-                project_dir,
-                force,
-            } => {
-                return match self
-                    .handle_skill_import(skill_id, scope, project_dir.as_deref(), *force)
-                    .await
-                {
-                    Ok(rep) => ok_json(command_id, None, &rep, vec![], started),
-                    Err(err) => CommandEnvelope::failure(command_id, None, err, meta_elapsed(started)),
-                };
-            }
-            CommandRequest::ContainerImagesList => {
-                let extra_dirs = self.extra_bin_dirs();
-                let report = wpmmcc_env_providers::list_docker_images(&extra_dirs).await;
-                return ok_json(command_id, None, &report, vec![], started);
-            }
-            CommandRequest::ContainerImagesPrune { execute } => {
-                let extra_dirs = self.extra_bin_dirs();
-                let _storage_guard = if *execute {
-                    Some(self.storage_runtime_lock.lock().await)
-                } else {
-                    None
-                };
-                // REQ-38: Collect managed container images so prune preview explicitly preserves all
-                // images referenced by existing projects or containers by default.
-                let mut protected_refs: Vec<String> = Vec::new();
-                let containers_file = self.profile.data_dir.join("managed-containers.json");
-                if let Ok(raw) = fs::read_to_string(&containers_file)
-                    && let Ok(records) = serde_json::from_str::<Vec<serde_json::Value>>(&raw)
-                {
-                    for rec in records {
-                        if let Some(img) = rec.get("image").and_then(|v| v.as_str())
-                            && !img.trim().is_empty()
-                        {
-                            protected_refs.push(img.trim().to_string());
-                        }
-                    }
-                }
-                return match wpmmcc_env_providers::image_manager::preview_and_prune_images_with_refs(
-                    &extra_dirs,
-                    &BTreeMap::new(),
-                    &protected_refs,
-                    *execute,
-                )
-                .await
-                {
-                    Ok(rep) => {
-                        if *execute && rep.ok {
-                            self.emit("container.images.pruned", None, &rep.summary);
-                        }
-                        ok_json(command_id, None, &rep, vec![], started)
-                    }
-                    Err(err) => CommandEnvelope::failure(
-                        command_id,
-                        None,
-                        env_err_to_cmd_err(err),
-                        meta_elapsed(started),
-                    ),
-                };
-            }
-            CommandRequest::ContainerImagePreflight {
-                image_ref,
-                platform,
-                expected_digest,
-                registry_base_url,
-                registry_username,
-                registry_secret,
-            } => {
-                let cred = build_registry_cred(registry_username.as_deref(), registry_secret.as_deref());
-                let pf_req = wpmmcc_env_providers::image_manager::ImagePreflightRequest {
-                    image_ref: image_ref.clone(),
-                    target_platform: platform.clone(),
-                    expected_digest: expected_digest.clone(),
-                    registry_base_url_override: registry_base_url.clone(),
-                    credential: cred,
-                    storage_path: Some(self.profile.data_dir.clone()),
-                    ..Default::default()
-                };
-                return match wpmmcc_env_providers::image_manager::preflight_image_pull(&pf_req).await {
-                    Ok(rep) => ok_json(command_id, None, &rep, vec![], started),
-                    Err(err) => CommandEnvelope::failure(
-                        command_id,
-                        None,
-                        env_err_to_cmd_err(err),
-                        meta_elapsed(started),
-                    ),
-                };
-            }
-            CommandRequest::ContainerImagePull {
-                image_ref,
-                platform,
-                expected_digest,
-                registry_base_url,
-                registry_username,
-                registry_secret,
-                skip_preflight,
-            } => {
-                let cred = build_registry_cred(registry_username.as_deref(), registry_secret.as_deref());
-                let mut eff_digest = expected_digest
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToString::to_string);
-                if !*skip_preflight {
-                    let pf_req = wpmmcc_env_providers::image_manager::ImagePreflightRequest {
-                        image_ref: image_ref.clone(),
-                        target_platform: platform.clone(),
-                        expected_digest: eff_digest.clone(),
-                        registry_base_url_override: registry_base_url.clone(),
-                        credential: cred.clone(),
-                        storage_path: Some(self.profile.data_dir.clone()),
-                        ..Default::default()
-                    };
-                    match wpmmcc_env_providers::image_manager::preflight_image_pull(&pf_req).await {
-                        Ok(pf) => {
-                            if !pf.ok {
-                                let code = match pf.failure_code.as_deref() {
-                                    Some(fc)
-                                        if fc.contains("rate_limited")
-                                            || fc.contains("unreachable")
-                                            || fc.contains("unauthorized")
-                                            || fc.contains("forbidden")
-                                            || matches!(
-                                                fc,
-                                                "RATE_LIMITED" | "REGISTRY_UNREACHABLE" | "AUTH_FAILED"
-                                            ) =>
-                                    {
-                                        ErrorCode::EnvUnavailable
-                                    }
-                                    _ => ErrorCode::InvalidParams,
-                                };
-                                let msg = pf
-                                    .failure_reason
-                                    .unwrap_or_else(|| "镜像预检未通过，已拒绝拉取".to_string());
-                                return CommandEnvelope::failure(
-                                    command_id,
-                                    None,
-                                    CommandError {
-                                        code,
-                                        message: wpmmcc_env_providers::image_manager::scrub_registry_text(
-                                            &msg,
-                                            cred.as_ref(),
-                                        ),
-                                        hint: "请检查镜像平台兼容性、磁盘空间、私库凭据或摘要一致性后重试。".to_string(),
-                                        retryable: matches!(code, ErrorCode::EnvUnavailable),
-                                        trace_id: None,
-                                    },
-                                    meta_elapsed(started),
-                                );
-                            }
-                            if eff_digest.is_none() {
-                                eff_digest = pf.resolved_digest;
-                            }
-                        }
-                        Err(err) => {
-                            return CommandEnvelope::failure(
-                                command_id,
-                                None,
-                                env_err_to_cmd_err(err),
-                                meta_elapsed(started),
-                            );
-                        }
-                    }
-                }
-
-                let extra_dirs = self.extra_bin_dirs();
-                let scoped_env = wpmmcc_env_providers::image_manager::build_docker_scoped_env(
-                    &extra_dirs,
-                    &BTreeMap::new(),
-                );
-                let Some(engine_bin) =
-                    wpmmcc_env_providers::process_mgr::detect_binary_in_path("docker", &scoped_env)
-                        .or_else(|| {
-                            wpmmcc_env_providers::process_mgr::detect_binary_in_path(
-                                "podman",
-                                &scoped_env,
-                            )
-                        })
-                else {
-                    return CommandEnvelope::failure(
-                        command_id,
-                        None,
-                        CommandError {
-                            code: ErrorCode::EnvUnavailable,
-                            message: "未检测到 Docker 或 Podman CLI，无法拉取容器镜像".to_string(),
-                            hint: "请先安装并启动 Docker 或 Podman 引擎后重试。".to_string(),
-                            retryable: true,
-                            trace_id: None,
-                        },
-                        meta_elapsed(started),
-                    );
-                };
-
-                let op_key = operation_id
-                    .map(ToString::to_string)
-                    .unwrap_or_else(|| format!("pull_{}", Uuid::new_v4().simple()));
-                let local_cancel_registered = cancel_rx.is_none();
-                let effective_cancel_rx = match cancel_rx {
-                    Some(rx) => Some(rx),
-                    None => Some(self.register_cancellation(&op_key)),
-                };
-                self.record_image_pull_state(
-                    &op_key,
-                    image_ref,
-                    serde_json::json!({
-                        "operation_id": op_key,
-                        "image": image_ref,
-                        "status": "pulling",
-                        "events_count": 0,
-                        "latest_event": serde_json::Value::Null,
-                    }),
-                );
-
-                let ctx = wpmmcc_env_providers::EnvContext {
-                    project_id: "global-image-pull".to_string(),
-                    project_root: self.profile.data_dir.clone(),
-                    scoped_env,
-                    allocated_ports: BTreeMap::new(),
-                    explicit_env_keys: BTreeSet::new(),
-                };
-                let mut ev_count = 0usize;
-                let pull_res = wpmmcc_env_providers::image_manager::pull_image_with_progress_and_cancel(
-                    &engine_bin,
-                    &ctx,
-                    image_ref,
-                    platform.as_deref(),
-                    eff_digest.as_deref(),
-                    cred.as_ref(),
-                    effective_cancel_rx,
-                    |ev| {
-                        ev_count += 1;
-                        let payload = serde_json::json!({
-                            "operation_id": op_key,
-                            "image": image_ref,
-                            "status": "pulling",
-                            "events_count": ev_count,
-                            "latest_event": ev,
-                        });
-                        self.record_image_pull_state(&op_key, image_ref, payload.clone());
-                        let _ = self.emit_scoped(
-                            "container.image.pull.progress",
-                            None,
-                            None,
-                            Some(&op_key),
-                            payload,
-                        );
-                    },
-                )
-                .await;
-                if local_cancel_registered {
-                    self.unregister_cancellation(&op_key);
-                }
-
-                return match pull_res {
-                    Ok(rep) => {
-                        let final_state = serde_json::json!({
-                            "operation_id": op_key,
-                            "image": rep.image,
-                            "status": rep.status,
-                            "verified_digest": rep.verified_digest,
-                            "observed_platform": rep.observed_platform,
-                            "events_count": rep.events.len(),
-                            "latest_event": rep.events.last(),
-                            "verified_at": rep.verified_at,
-                        });
-                        self.record_image_pull_state(&op_key, image_ref, final_state);
-                        ok_json(command_id, None, &rep, vec![], started)
-                    }
-                    Err(err) => {
-                        let st_str = if matches!(err, wpmmcc_env_providers::EnvError::Cancelled(_)) {
-                            "cancelled"
-                        } else {
-                            "failed"
-                        };
-                        let err_msg = wpmmcc_env_providers::image_manager::scrub_registry_text(
-                            &err.to_string(),
-                            cred.as_ref(),
-                        );
-                        self.record_image_pull_state(
-                            &op_key,
-                            image_ref,
-                            serde_json::json!({
-                                "operation_id": op_key,
-                                "image": image_ref,
-                                "status": st_str,
-                                "error": err_msg,
-                            }),
-                        );
-                        CommandEnvelope::failure(
-                            command_id,
-                            None,
-                            env_err_to_cmd_err(err),
-                            meta_elapsed(started),
-                        )
-                    }
-                };
-            }
-            CommandRequest::ContainerImagePullStatus {
-                operation_id: q_op,
-                image_ref: q_img,
-            } => {
-                let guard = self
-                    .image_pull_states
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                let state = q_op
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                    .and_then(|k| guard.get(k).cloned())
-                    .or_else(|| {
-                        q_img
-                            .as_deref()
-                            .filter(|s| !s.trim().is_empty())
-                            .and_then(|k| guard.get(&format!("img:{k}")).cloned())
-                    });
-                let recent: Vec<serde_json::Value> = guard
-                    .iter()
-                    .filter(|(k, _)| !k.starts_with("img:"))
-                    .map(|(_, v)| v.clone())
-                    .collect();
-                return ok_json(
-                    command_id,
-                    None,
-                    &serde_json::json!({ "pull": state, "pulls": recent }),
-                    vec![],
-                    started,
-                );
-            }
-            CommandRequest::ContainerImagePullCancel {
-                operation_id: target_op,
-            } => {
-                let clean_op = target_op.trim();
-                let mut cancelled = if clean_op.is_empty() {
-                    false
-                } else {
-                    self.trigger_cancellation(clean_op)
-                };
-                if !cancelled && !clean_op.is_empty() {
-                    let mapped_op = {
-                        let guard = self
-                            .image_pull_states
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        guard
-                            .get(&format!("img:{clean_op}"))
-                            .or_else(|| guard.get(clean_op))
-                            .and_then(|v| v.get("operation_id"))
-                            .and_then(|v| v.as_str())
-                            .map(ToString::to_string)
-                    };
-                    if let Some(op_id) = mapped_op {
-                        cancelled = self.trigger_cancellation(&op_id);
-                    }
-                }
-                return ok_json(
-                    command_id,
-                    None,
-                    &serde_json::json!({
-                        "ok": true,
-                        "operation_id": clean_op,
-                        "cancelled": cancelled,
-                    }),
-                    vec![],
-                    started,
-                );
-            }
-            CommandRequest::ContainerCapabilitiesList => {
-                let catalog_override = self.profile.resolve_registry_asset("capability-catalog.json");
-                return match wpmmcc_runtime_mgr::load_capability_catalog(Some(&catalog_override)) {
-                    Ok(cat) => {
-                        let report = CapabilityCatalogReport {
-                            schema_version: cat.schema_version,
-                            updated_at: cat.updated_at,
-                            capabilities: cat.capabilities,
-                            archetypes: list_archetype_presets(),
-                        };
-                        ok_json(command_id, None, &report, vec![], started)
-                    }
-                    Err(e) => CommandEnvelope::failure(
-                        command_id,
-                        None,
-                        internal_err(&format!("加载能力镜像目录失败: {e}")),
-                        meta_elapsed(started),
-                    ),
-                };
-            }
-            CommandRequest::ContainerRulesSynthesize { input } => {
-                let mut clean_input = input.clone();
-                match validate_global_scan_dir(&clean_input.scan_dir) {
-                    Ok(Some(canon)) => {
-                        clean_input.scan_dir = Some(canon.to_string_lossy().to_string());
-                    }
-                    Ok(None) => {}
-                    Err(e) => {
-                        return CommandEnvelope::failure(command_id, None, e, meta_elapsed(started));
-                    }
-                }
-                let reg_dir = self.profile.effective_registry_dir();
-                let hw_report = self.get_cached_hardware_report();
-                return match SmartContainerRuleEngine::synthesize_with_report(
-                    &clean_input,
-                    &hw_report,
-                    Some(&reg_dir),
-                ) {
-                    Ok(plan) => {
-                        let advisories = container_advisories_to_warnings(&plan.advisories);
-                        ok_json(command_id, None, &plan, advisories, started)
-                    }
-                    Err(e) => CommandEnvelope::failure(
-                        command_id,
-                        None,
-                        pm_err_to_cmd_err(e),
-                        meta_elapsed(started),
-                    ),
-                };
-            }
-            CommandRequest::ProjectSmartInit {
-                dir,
-                input,
-                overwrite,
-            } => {
-                return self.handle_project_smart_init(dir, input, *overwrite, started);
-            }
-            CommandRequest::TemplateCatalogOfficial => {
-                let templates = list_official_templates();
-                return ok_json(
-                    command_id,
-                    None,
-                    &serde_json::json!({ "templates": templates }),
-                    vec![],
-                    started,
-                );
-            }
-            CommandRequest::TemplateInstantiateOfficial {
-                template_id,
-                dest_dir,
-                project_name,
-                overwrite,
-            } => {
-                // PERF-05: official instantiate is archive-heavy — run on blocking pool.
-                let template_id = template_id.clone();
-                let dest_dir = PathBuf::from(dest_dir);
-                let project_name = project_name.clone();
-                let overwrite = *overwrite;
-                let inst_result = perf05_spawn_blocking(move || {
-                    instantiate_official_template_with_options(
-                        &template_id,
-                        &dest_dir,
-                        &project_name,
-                        overwrite,
-                    )
-                })
-                .await;
-                return match inst_result {
-                    Ok(Ok(rep)) => {
-                        let dest = PathBuf::from(&rep.project_dir);
-                        let _ = ensure_wpmmcc_dev_gitignore(&dest);
-                        self.echo_suppressor.mark_self_write(&dest);
-                        if let Ok(recipe) = load_workspace_recipe(&dest) {
-                            for svc in &recipe.services {
-                                let _ = self.index.allocate_port_with_hint(
-                                    &rep.project.project_id,
-                                    &svc.id,
-                                    svc.port,
-                                );
-                            }
-                        }
-                        // IMP-03: overwrite instantiate resets trust; fresh official may start trusted.
-                        // IMP-02: write final trust atomically (no trusted-then-clear).
-                        let trust_official = !overwrite;
-                        if let Err(e) = self.index.reindex_project_from_fs_with_origin(
-                            &dest,
-                            "official_template",
-                            trust_official,
-                        ) {
-                            return CommandEnvelope::failure(
-                                command_id,
-                                Some(rep.project.project_id.clone()),
-                                pm_err_to_cmd_err(e),
-                                meta_elapsed(started),
-                            );
-                        }
-                        if let Err(e) = self.register_personal_project(&rep.project.project_id) {
-                            return CommandEnvelope::failure(command_id, None, e, meta_elapsed(started));
-                        }
-                        if trust_official {
-                            // Bind trust to the actual dest root (IMP-01), even on first insert.
-                            if let Err(e) = self.index.set_project_exec_trusted(
-                                &rep.project.project_id,
-                                true,
-                                Some(&dest),
-                            ) {
-                                return CommandEnvelope::failure(
-                                    command_id,
-                                    Some(rep.project.project_id.clone()),
-                                    pm_err_to_cmd_err(e),
-                                    meta_elapsed(started),
-                                );
-                            }
-                        } else if let Err(e) = self.index.set_project_exec_trusted(
-                            &rep.project.project_id,
-                            false,
-                            None,
-                        ) {
-                            // Overwrite path: force reset even if ON CONFLICT preserved prior trust.
-                            return CommandEnvelope::failure(
-                                command_id,
-                                Some(rep.project.project_id.clone()),
-                                pm_err_to_cmd_err(e),
-                                meta_elapsed(started),
-                            );
-                        }
-                        self.emit(
-                            "project.imported",
-                            Some(&rep.project.project_id),
-                            &rep.project_dir,
-                        );
-                        ok_json(
-                            command_id,
-                            Some(rep.project.project_id.clone()),
-                            &rep,
-                            vec![],
-                            started,
-                        )
-                    }
-                    Ok(Err(e)) => CommandEnvelope::failure(
-                        command_id,
-                        None,
-                        pm_err_to_cmd_err(e),
-                        meta_elapsed(started),
-                    ),
-                    Err(error) => CommandEnvelope::failure(
-                        command_id,
-                        None,
-                        CommandError {
-                            code: ErrorCode::InternalError,
-                            message: format!("官方模板实例化任务异常终止: {error}"),
-                            hint: "请重试；若持续失败，请检查本地磁盘状态。".to_string(),
-                            retryable: true,
-                            trace_id: None,
-                        },
-                        meta_elapsed(started),
-                    ),
-                };
-            }
-            CommandRequest::TemplateDemoRun { template_id } => {
-                return match create_demo_run(&self.profile.data_dir, template_id) {
-                    Ok(mut created) => {
-                        let _ = ensure_wpmmcc_dev_gitignore(&created.workspace_dir);
-                        self.echo_suppressor.mark_self_write(&created.workspace_dir);
-                        // Intentionally NOT reindexed: demos are not formal projects.
-                        // Live env via EnvOrchestrator + demo-scoped EnvContext (not EnvControl —
-                        // that path would reindex / trust-grant the demo workspace).
-                        self.bring_up_demo_env(&mut created).await;
-                        let recovery = created
-                            .record
-                            .status_detail
-                            .as_deref()
-                            .filter(|_| {
-                                created.record.status == DEMO_STATUS_BLOCKED
-                                    || created.record.status == DEMO_STATUS_FAILED
-                            })
-                            .map(recovery_cta::classify_failure_detail);
-                        let stage_timeline = match created.record.status.as_str() {
-                            s if s == DEMO_STATUS_READY => {
-                                vec![
-                                    "prepare".into(),
-                                    "up".into(),
-                                    "health".into(),
-                                    "preview".into(),
-                                ]
-                            }
-                            s if s == DEMO_STATUS_STARTING => {
-                                vec!["prepare".into(), "up".into()]
-                            }
-                            _ if recovery.as_ref().is_some_and(|r| r.stage == "health") => {
-                                vec!["prepare".into(), "up".into()]
-                            }
-                            _ => vec!["prepare".into()],
-                        };
-                        let report = TemplateDemoRunReport {
-                            demo_run_id: created.record.demo_run_id.clone(),
-                            template_id: created.record.template_id.clone(),
-                            template_version: created.record.template_version.clone(),
-                            demo_root: created.demo_root.to_string_lossy().to_string(),
-                            workspace_dir: created.workspace_dir.to_string_lossy().to_string(),
-                            compose_project_name: created.record.compose_project_name.clone(),
-                            status: created.record.status.clone(),
-                            status_detail: created.record.status_detail.clone(),
-                            failure_stage: recovery.as_ref().map(|r| r.stage.clone()),
-                            recovery_action: recovery.as_ref().map(|r| r.action.clone()),
-                            recovery_hint: recovery.as_ref().map(|r| r.hint.clone()),
-                            stage_timeline,
-                            interactive_ready_path: created.record.interactive_ready_path.clone(),
-                            requires_docker: created.record.requires_docker,
-                            preview_url: created.record.preview_url.clone(),
-                            import: created.import,
-                        };
-                        let evt = match report.status.as_str() {
-                            "ready" => "template.demo.ready",
-                            "blocked" => "template.demo.blocked",
-                            "failed" => "template.demo.failed",
-                            _ => "template.demo.prepared",
-                        };
-                        self.emit(evt, Some(&report.demo_run_id), &report.demo_root);
-                        ok_json(command_id, Some(report.demo_run_id.clone()), &report, vec![], started)
-                    }
-                    Err(e) => CommandEnvelope::failure(
-                        command_id,
-                        None,
-                        pm_err_to_cmd_err(e),
-                        meta_elapsed(started),
-                    ),
-                };
-            }
-            CommandRequest::TemplateDemoList => {
-                let mut demos: Vec<TemplateDemoSummary> = list_demo_runs(&self.profile.data_dir)
-                    .into_iter()
-                    .map(|rec| TemplateDemoSummary {
-                        failure_stage: rec
-                            .status_detail
-                            .as_deref()
-                            .filter(|_| {
-                                rec.status == DEMO_STATUS_BLOCKED || rec.status == DEMO_STATUS_FAILED
-                            })
-                            .map(|detail| recovery_cta::classify_failure_detail(detail).stage),
-                        demo_run_id: rec.demo_run_id,
-                        template_id: rec.template_id,
-                        status: rec.status,
-                        status_detail: rec.status_detail,
-                        preview_url: rec.preview_url,
-                        created_at: rec.created_at,
-                    })
-                    .collect();
-                demos.sort_by(|a, b| b.created_at.cmp(&a.created_at));
-                return ok_json(command_id, None, &TemplateDemoListReport { demos }, vec![], started);
-            }
-            CommandRequest::TemplateDemoStop {
-                demo_run_id,
-                purge,
-            } => {
-                // Tear down demo-scoped env first (compose/process); never touches formal projects.
-                // On failure keep the record and files: they are the only handle left for a retry.
-                if let Err(e) = self.tear_down_demo_env(demo_run_id, *purge).await {
-                    return CommandEnvelope::failure(command_id, None, e, meta_elapsed(started));
-                }
-                return match stop_demo_run(&self.profile.data_dir, demo_run_id, *purge) {
-                    Ok(stopped) => {
-                        let report = TemplateDemoStopReport {
-                            demo_run_id: stopped.demo_run_id.clone(),
-                            stopped: stopped.stopped,
-                            purged: stopped.purged,
-                            demo_root: stopped.demo_root.clone(),
-                            compose_project_name: stopped.compose_project_name.clone(),
-                        };
-                        self.emit(
-                            if report.purged {
-                                "template.demo.purged"
-                            } else {
-                                "template.demo.stopped"
-                            },
-                            Some(&report.demo_run_id),
-                            &report.demo_root,
-                        );
-                        ok_json(command_id, Some(report.demo_run_id.clone()), &report, vec![], started)
-                    }
-                    Err(e) => CommandEnvelope::failure(
-                        command_id,
-                        None,
-                        pm_err_to_cmd_err(e),
-                        meta_elapsed(started),
-                    ),
-                };
-            }
-            CommandRequest::TemplateDemoPromote {
-                demo_run_id,
-                dest_dir,
-                project_name,
-                overwrite,
-            } => {
-                return match promote_demo_run(
-                    &self.profile.data_dir,
-                    demo_run_id,
-                    Path::new(dest_dir),
-                    project_name,
-                    *overwrite,
-                ) {
-                    Ok(promoted) => {
-                        let dest = PathBuf::from(&promoted.import.project_dir);
-                        let _ = ensure_wpmmcc_dev_gitignore(&dest);
-                        self.echo_suppressor.mark_self_write(&dest);
-                        if let Ok(recipe) = load_workspace_recipe(&dest) {
-                            for svc in &recipe.services {
-                                let _ = self.index.allocate_port_with_hint(
-                                    &promoted.import.project.project_id,
-                                    &svc.id,
-                                    svc.port,
-                                );
-                            }
-                        }
-                        // IMP-03: demo promote always resets trust (untrusted until human confirms).
-                        if let Err(e) = self.index.reindex_project_from_fs_with_origin(
-                            &dest,
-                            "official_template",
-                            false,
-                        ) {
-                            return CommandEnvelope::failure(
-                                command_id,
-                                Some(promoted.import.project.project_id.clone()),
-                                pm_err_to_cmd_err(e),
-                                meta_elapsed(started),
-                            );
-                        }
-                        if let Err(e) = self.register_personal_project(&promoted.import.project.project_id) {
-                            return CommandEnvelope::failure(command_id, None, e, meta_elapsed(started));
-                        }
-                        if let Err(e) = self.index.set_project_exec_trusted(
-                            &promoted.import.project.project_id,
-                            false,
-                            None,
-                        ) {
-                            return CommandEnvelope::failure(
-                                command_id,
-                                Some(promoted.import.project.project_id.clone()),
-                                pm_err_to_cmd_err(e),
-                                meta_elapsed(started),
-                            );
-                        }
-                        let report = TemplateDemoPromoteReport {
-                            demo_run_id: promoted.demo_run_id.clone(),
-                            template_id: promoted.template_id.clone(),
-                            note: promoted.note,
-                            import: promoted.import,
-                        };
-                        self.emit(
-                            "project.imported",
-                            Some(&report.import.project.project_id),
-                            &report.import.project_dir,
-                        );
-                        ok_json(
-                            command_id,
-                            Some(report.import.project.project_id.clone()),
-                            &report,
-                            vec![],
-                            started,
-                        )
-                    }
-                    Err(e) => CommandEnvelope::failure(
-                        command_id,
-                        None,
-                        pm_err_to_cmd_err(e),
-                        meta_elapsed(started),
-                    ),
-                };
-            }
-            CommandRequest::DiagnosticsExport {
-                output_path,
-                preview_only,
-                excluded_entries,
-            } => {
-                return match self.handle_diagnostics_export(
-                    project_dir,
-                    output_path,
-                    *preview_only,
-                    excluded_entries,
-                ) {
-                    Ok(rep) => ok_json(command_id, None, &rep, vec![], started),
-                    Err(e) => CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
-                };
-            }
-            CommandRequest::RegistryRefresh {
-                url,
-                public_key_b64,
-            } => {
-                // REG-01: custom refresh writes into registry/custom/ so a high
-                // custom version cannot freeze subsequent official sync anti-rollback.
-                if let Err(e) = wpmmcc_runtime_mgr::signed_registry::ensure_registry_namespace_layout(
-                    &self.profile.registry_dir(),
-                ) {
-                    return CommandEnvelope::failure(
-                        command_id,
-                        None,
-                        CommandError {
-                            code: ErrorCode::InternalError,
-                            message: e.to_string(),
-                            hint: "REG-01 注册表分目录布局初始化失败。".to_string(),
-                            retryable: true,
-                            trace_id: None,
-                        },
-                        meta_elapsed(started),
-                    );
-                }
-                let reg_dir = self.profile.custom_registry_dir();
-                return match wpmmcc_runtime_mgr::signed_registry::fetch_and_apply_custom_signed_registry(
-                    &reg_dir,
-                    url,
-                    public_key_b64,
-                )
-                .await
-                {
-                    Ok(rep) => {
-                        let preset_now = self.profile.effective_mirror_preset();
-                        self.refresh_mirror_managed_configs(&preset_now);
-                        self.emit("registry.refreshed", None, &rep.asset_kind);
-                        ok_json(command_id, None, &rep, vec![], started)
-                    }
-                        Err(err) => CommandEnvelope::failure(
-                        command_id,
-                        None,
-                        CommandError {
-                            code: ErrorCode::GuardrailSecretDetected,
-                            message: err.to_string(),
-                            hint: "请提供经过有效 Ed25519 私钥签名的 Track-B 注册表 JSON 信封。".to_string(),
-                            retryable: false,
-                            trace_id: None,
-                        },
-                        meta_elapsed(started),
-                    ),
-                };
-            }
-            CommandRequest::RegistrySyncOfficial { api_base_url, force } => {
-                let raw_base = api_base_url
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToString::to_string)
-                    .or_else(|| {
-                        std::env::var("WPMMCC_OFFICIAL_CLOUD_API_URL")
-                            .ok()
-                            .map(|s| s.trim().to_string())
-                            .filter(|s| !s.is_empty())
-                    })
-                    .unwrap_or_else(|| OFFICIAL_CLOUD_API_BASE_URL.to_string());
-                let allow_custom =
-                    std::env::var("WPMMCC_REGISTRY_SYNC_ALLOW_CUSTOM").ok().as_deref() == Some("1");
-                let validated_base = match validate_cloud_api_url(&raw_base, allow_custom) {
-                    Ok(u) => u,
-                    Err(e) => {
-                        return CommandEnvelope::failure(command_id, None, e, meta_elapsed(started));
-                    }
-                };
-                let pinned_pubkey = resolve_official_track_b_pubkey();
-                // REG-01: adopt legacy flat → official/ before sync so state is not split.
-                if let Err(e) = wpmmcc_runtime_mgr::signed_registry::ensure_registry_namespace_layout(
-                    &self.profile.registry_dir(),
-                ) {
-                    return CommandEnvelope::failure(
-                        command_id,
-                        None,
-                        CommandError {
-                            code: ErrorCode::InternalError,
-                            message: e.to_string(),
-                            hint: "REG-01 注册表分目录布局初始化失败。".to_string(),
-                            retryable: true,
-                            trace_id: None,
-                        },
-                        meta_elapsed(started),
-                    );
-                }
-                let reg_dir = self.profile.official_registry_dir();
-                return match wpmmcc_runtime_mgr::signed_registry::sync_official_registry_bundle_with_trace(
-                    &reg_dir,
-                    &validated_base,
-                    &pinned_pubkey,
-                    *force,
-                    trace_ctx::current_trace_id().as_deref(),
-                )
-                .await
-                {
-                    Ok(rep) => {
-                        let _ = self
-                            .sync_official_curated_catalog(Some(&validated_base), *force)
-                            .await;
-                        if !rep.updated_assets.is_empty() {
-                            let preset_now = self.profile.effective_mirror_preset();
-                            self.refresh_mirror_managed_configs(&preset_now);
-                            let kinds: Vec<&str> = rep
-                                .updated_assets
-                                .iter()
-                                .map(|a| a.asset_kind.as_str())
-                                .collect();
-                            self.emit("registry.refreshed", None, kinds.join(","));
-                        }
-                        ok_json(command_id, None, &rep, vec![], started)
-                    }
-                    Err(err) => CommandEnvelope::failure(
-                        command_id,
-                        None,
-                        CommandError {
-                            code: ErrorCode::GuardrailSecretDetected,
-                            message: err.to_string(),
-                            hint: "同步官方 Track-B 注册表清单失败，请检查网络连接与 Ed25519 公钥钉扎配置。".to_string(),
-                            retryable: true,
-                            trace_id: None,
-                        },
-                        meta_elapsed(started),
-                    ),
-                };
-            }
-            CommandRequest::MirrorPresetGet => {
-                let preset = self.profile.effective_mirror_preset();
-                let mirrors_override = self.profile.mirrors_override_path();
-                let (effective_region, _) = wpmmcc_runtime_mgr::resolve_effective_region_with_source(
-                    &preset,
-                    Some(&mirrors_override),
-                );
-                let state = MirrorPresetState {
-                    effective_china_mainland:
-                        wpmmcc_runtime_mgr::effective_is_china_mainland_with_override(
-                            &preset,
-                            Some(&mirrors_override),
-                        ),
-                    effective_region: Some(effective_region),
-                    preset,
-                };
-                return ok_json(command_id, None, &state, vec![], started);
-            }
-            CommandRequest::SettingsProjectsDirGet => {
-                let state = SettingsProjectsDirState {
-                    default_projects_dir: self
-                        .profile
-                        .effective_projects_dir()
-                        .to_string_lossy()
-                        .to_string(),
-                    previous_default_projects_dir: None,
-                    relocates_existing_projects: false,
-                    applies_to: "new_projects_only".to_string(),
-                };
-                return ok_json(command_id, None, &state, vec![], started);
-            }
-            CommandRequest::SettingsProjectsDirSet { dir } => {
-                let (previous, next) = match self.profile.set_default_projects_dir(dir) {
-                    Ok(pair) => pair,
-                    Err(msg) => {
-                        return CommandEnvelope::failure(
-                            command_id,
-                            None,
-                            invalid_params(&msg),
-                            meta_elapsed(started),
-                        );
-                    }
-                };
-                let state = SettingsProjectsDirState {
-                    default_projects_dir: next.to_string_lossy().to_string(),
-                    previous_default_projects_dir: Some(previous.to_string_lossy().to_string()),
-                    relocates_existing_projects: false,
-                    applies_to: "new_projects_only".to_string(),
-                };
-                self.emit("settings.projects_dir.set", None, &state.default_projects_dir);
-                return ok_json(command_id, None, &state, vec![], started);
-            }
-            CommandRequest::EnvContrastBuild {
-                left,
-                right,
-                task_label,
-            } => {
-                let to_side = |s: &wpmmcc_protocol::EnvContrastSideInput| EnvContrastSide {
-                    env_id: s.env_id.clone(),
-                    label: if s.label.trim().is_empty() {
-                        s.env_id.clone()
-                    } else {
-                        s.label.clone()
-                    },
-                    status: s.status.clone(),
-                    preview_url: s.preview_url.clone(),
-                    image_refs: s.image_refs.clone(),
-                    notes_excerpt: s.notes_excerpt.clone(),
-                };
-                return match build_env_contrast(EnvContrastRequest {
-                    left: to_side(left),
-                    right: to_side(right),
-                    task_label: task_label.clone(),
-                }) {
-                    Ok(report) => {
-                        let dto = EnvContrastReportDto {
-                            task_label: report.task_label,
-                            left_env_id: report.left_env_id,
-                            right_env_id: report.right_env_id,
-                            left_status: report.left_status,
-                            right_status: report.right_status,
-                            diffs: report
-                                .diffs
-                                .into_iter()
-                                .map(|d| EnvContrastFieldDiffDto {
-                                    field: d.field,
-                                    left: d.left,
-                                    right: d.right,
-                                })
-                                .collect(),
-                            has_material_diff: report.has_material_diff,
-                        };
-                        ok_json(command_id, None, &dto, vec![], started)
-                    }
-                    Err(e) => CommandEnvelope::failure(
-                        command_id,
-                        None,
-                        pm_err_to_cmd_err(e),
-                        meta_elapsed(started),
-                    ),
-                };
-            }
-            CommandRequest::EnvManagedBind {
-                env_project_id,
-                project_id,
-                worktree_id,
-                canonical_root_path,
-                compose_project_name,
-                lease_namespace,
-            } => {
-                let normalized_root = fs::canonicalize(canonical_root_path.trim())
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .unwrap_or_else(|_| canonical_root_path.clone());
-                return match bind_managed_environment(
-                    &self.index,
-                    ManagedEnvBindRequest {
-                        env_project_id: env_project_id.clone(),
-                        project_id: project_id.clone(),
-                        worktree_id: worktree_id.clone(),
-                        canonical_root_path: normalized_root,
-                        compose_project_name: compose_project_name.clone(),
-                        lease_namespace: lease_namespace.clone(),
-                        updated_at_ms: Utc::now().timestamp_millis(),
-                    },
-                ) {
-                    Ok(bind) => {
-                        let report = ManagedEnvBindReport {
-                            env_project_id: bind.record.env_project_id.clone(),
-                            project_id: bind.record.project_id.clone(),
-                            worktree_id: bind.record.worktree_id.clone(),
-                            canonical_root_path: bind.record.canonical_root_path.clone(),
-                            compose_project_name: bind.record.compose_project_name.clone(),
-                            lease_namespace: bind.record.lease_namespace.clone(),
-                            updated_at_ms: bind.record.updated_at_ms,
-                            ownership_transferred: bind.ownership_transferred,
-                            volumes_migrated: bind.volumes_migrated,
-                        };
-                        self.emit(
-                            "env.managed.bind",
-                            Some(&report.project_id),
-                            &report.env_project_id,
-                        );
-                        ok_json(
-                            command_id,
-                            Some(report.project_id.clone()),
-                            &report,
-                            vec![],
-                            started,
-                        )
-                    }
-                    Err(e) => CommandEnvelope::failure(
-                        command_id,
-                        None,
-                        pm_err_to_cmd_err(e),
-                        meta_elapsed(started),
-                    ),
-                };
-            }
-            CommandRequest::EnvManagedUnbind {
-                env_project_id,
-                require_stopped,
-                retain_running,
-                delete_volumes,
-            } => {
-                let runtime_is_running = match self
-                    .probe_managed_env_runtime_running(env_project_id)
-                    .await
-                {
-                    Ok(running) => running,
-                    Err(e) => {
-                        return CommandEnvelope::failure(
-                            command_id,
-                            None,
-                            e,
-                            meta_elapsed(started),
-                        );
-                    }
-                };
-                return match unbind_managed_environment(
-                    &self.index,
-                    env_project_id,
-                    ManagedEnvUnbindOptions {
-                        require_stopped: *require_stopped,
-                        retain_running: *retain_running,
-                        delete_volumes: *delete_volumes,
-                    },
-                    runtime_is_running,
-                ) {
-                    Ok(unbind) => {
-                        let report = ManagedEnvUnbindReport {
-                            env_project_id: unbind.env_project_id.clone(),
-                            removed: unbind.removed,
-                            ownership_transferred: unbind.ownership_transferred,
-                            volumes_deleted: unbind.volumes_deleted,
-                            runtime_retained: unbind.runtime_retained,
-                        };
-                        self.emit("env.managed.unbind", None, &report.env_project_id);
-                        ok_json(command_id, None, &report, vec![], started)
-                    }
-                    Err(e) => CommandEnvelope::failure(
-                        command_id,
-                        None,
-                        pm_err_to_cmd_err(e),
-                        meta_elapsed(started),
-                    ),
-                };
-            }
-            CommandRequest::MirrorPresetSet { preset } => {
-                let clean = preset.trim().to_ascii_lowercase();
-                if !matches!(
-                    clean.as_str(),
-                    "auto"
-                        | "china_mainland"
-                        | "cn"
-                        | "ap_east"
-                        | "asia"
-                        | "apac"
-                        | "eu_west"
-                        | "eu"
-                        | "europe"
-                        | "na_global"
-                        | "na"
-                        | "us"
-                        | "north_america"
-                        | "global"
-                        | "official"
-                ) {
-                    return CommandEnvelope::failure(
-                        command_id,
-                        None,
-                        invalid_params(&format!(
-                            "未知网络镜像预设 `{}`，允许值为 auto / china_mainland / ap_east / eu_west / na_global / global",
-                            preset.trim()
-                        )),
-                        meta_elapsed(started),
-                    );
-                }
-                let saved = match self.profile.set_mirror_preset(&clean) {
-                    Ok(v) => v,
-                    Err(msg) => {
-                        return CommandEnvelope::failure(
-                            command_id,
-                            None,
-                            internal_err(&msg),
-                            meta_elapsed(started),
-                        );
-                    }
-                };
-                self.refresh_mirror_managed_configs(&saved);
-                self.emit("mirror.preset_changed", None, &saved);
-                let mirrors_override = self.profile.mirrors_override_path();
-                let (effective_region, _) = wpmmcc_runtime_mgr::resolve_effective_region_with_source(
-                    &saved,
-                    Some(&mirrors_override),
-                );
-                let state = MirrorPresetState {
-                    effective_china_mainland:
-                        wpmmcc_runtime_mgr::effective_is_china_mainland_with_override(
-                            &saved,
-                            Some(&mirrors_override),
-                        ),
-                    effective_region: Some(effective_region),
-                    preset: saved,
-                };
-                return ok_json(command_id, None, &state, vec![], started);
-            }
-            CommandRequest::MirrorRouteStatus { probe } => {
-                let mirrors_override = self.profile.mirrors_override_path();
-                let preset = self.profile.effective_mirror_preset();
-                if *probe {
-                    let _ =
-                        wpmmcc_runtime_mgr::race_default_mirrors(&preset, Some(&mirrors_override))
-                            .await;
-                    self.refresh_mirror_managed_configs(&preset);
-                }
-                let report = wpmmcc_runtime_mgr::build_mirror_route_status_report(
-                    &preset,
-                    Some(&mirrors_override),
-                    *probe,
-                );
-                return ok_json(command_id, None, &report, vec![], started);
-            }
-            CommandRequest::MirrorResolve {
-                kind,
-                query,
-                version,
-                preset,
-                target_os,
-                target_arch,
-                cuda,
-            } => {
-                let mirrors_override = self.profile.mirrors_override_path();
-                let active_preset = preset
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToOwned::to_owned)
-                    .unwrap_or_else(|| self.profile.effective_mirror_preset());
-                let req_resolve = wpmmcc_runtime_mgr::SmartResolveRequest {
-                    kind: kind.clone(),
-                    query: query.clone(),
-                    version: version.clone(),
-                    preset: active_preset,
-                    target_os: target_os.clone(),
-                    target_arch: target_arch.clone(),
-                    cuda: cuda.clone(),
-                    override_path: Some(mirrors_override),
-                };
-                return match wpmmcc_runtime_mgr::smart_resolve_mirror_resource(&req_resolve).await {
-                    Ok(rep) => ok_json(command_id, None, &rep, vec![], started),
-                    Err(err) => CommandEnvelope::failure(
-                        command_id,
-                        None,
-                        CommandError {
-                            code: ErrorCode::InvalidParams,
-                            message: err.to_string(),
-                            hint: "请检查资源类型（runtime/pypi/npm/pytorch/ollama/huggingface）、名称与版本约束。".to_string(),
-                            retryable: false,
-                            trace_id: None,
-                        },
-                        meta_elapsed(started),
-                    ),
-                };
-            }
-            CommandRequest::MirrorCompatCheck {
-                check_remote,
-                target_tool,
-                target_version,
-                preset,
-            } => {
-                let mirrors_override = self.profile.mirrors_override_path();
-                let active_preset = preset
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToOwned::to_owned)
-                    .unwrap_or_else(|| self.profile.effective_mirror_preset());
-                let project_root = project_dir.and_then(|d| {
-                    sandbox::find_project_root(d).or_else(|| d.is_dir().then(|| d.to_path_buf()))
-                });
-                let hw = self.get_cached_hardware_report();
-                let report = wpmmcc_runtime_mgr::analyze_mirror_compatibility(
-                    wpmmcc_runtime_mgr::CompatCheckInput {
-                        project_dir: project_root.as_deref(),
-                        preset: &active_preset,
-                        override_path: Some(&mirrors_override),
-                        hardware: Some(&hw),
-                        target_tool: target_tool.as_deref(),
-                        target_version: target_version.as_deref(),
-                        check_remote: *check_remote,
-                    },
-                )
-                .await;
-                let scoped_id = project_root
-                    .as_deref()
-                    .and_then(|r| load_project(r).ok())
-                    .map(|p| p.project_id);
-                return ok_json(command_id, scoped_id, &report, vec![], started);
-            }
-            CommandRequest::RemoteTargetList => {
-                return match self.handle_remote_target_list() {
-                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
-                    Err(e) => CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
-                };
-            }
-            CommandRequest::RemoteTargetUpsert { .. } => {
-                return match self.handle_remote_target_upsert(&req) {
-                    Ok((data, tid)) => {
-                        self.emit("remote.target.upserted", None, &tid);
-                        ok_json(command_id, None, &data, vec![], started)
-                    }
-                    Err(e) => CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
-                };
-            }
-            CommandRequest::RemoteTargetRemove {
-                target_id,
-                purge_credentials,
-            } => {
-                return match self.handle_remote_target_remove(target_id, *purge_credentials) {
-                    Ok(data) => {
-                        self.emit("remote.target.removed", None, target_id);
-                        ok_json(command_id, None, &data, vec![], started)
-                    }
-                    Err(e) => CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
-                };
-            }
-            CommandRequest::HardwareSerialList => {
-                let ports = wpmmcc_env_providers::app_hw::scan_serial_ports();
-                return ok_json(
-                    command_id,
-                    None,
-                    &serde_json::json!({ "ports": ports }),
-                    vec![],
-                    started,
-                );
-            }
-            CommandRequest::HardwareSerialRead { port, max_lines } => {
-                return match wpmmcc_env_providers::app_hw::read_serial_tail(
-                    port,
-                    max_lines.unwrap_or(50),
-                ) {
-                    Ok(lines) => ok_json(
-                        command_id,
-                        None,
-                        &serde_json::json!({ "port": port, "lines": lines }),
-                        vec![],
-                        started,
-                    ),
-                    Err(e) => CommandEnvelope::failure(
-                        command_id,
-                        None,
-                        invalid_params(&e.to_string()),
-                        meta_elapsed(started),
-                    ),
-                };
-            }
-            CommandRequest::AuditLogList { limit } => {
-                let scoped_pid = project_dir
-                    .and_then(sandbox::find_project_root)
-                    .and_then(|root| load_project(&root).ok())
-                    .map(|p| p.project_id);
-                return match self.handle_audit_log_list(scoped_pid.as_deref(), *limit) {
-                    Ok(data) => ok_json(command_id, scoped_pid, &data, vec![], started),
-                    Err(e) => CommandEnvelope::failure(
-                        command_id,
-                        scoped_pid,
-                        e,
-                        meta_elapsed(started),
-                    ),
-                };
-            }
-            CommandRequest::AgentRunList { limit, status } => {
-                let scoped_pid = project_dir
-                    .and_then(sandbox::find_project_root)
-                    .and_then(|root| load_project(&root).ok())
-                    .map(|p| p.project_id);
-                return match self.handle_agent_run_list(scoped_pid.as_deref(), *status, *limit) {
-                    Ok(data) => ok_json(command_id, scoped_pid, &data, vec![], started),
-                    Err(e) => CommandEnvelope::failure(
-                        command_id,
-                        scoped_pid,
-                        e,
-                        meta_elapsed(started),
-                    ),
-                };
-            }
-            _ => {}
+            GlobalDispatch::Project => {}
         }
 
         let Some(start_dir) = project_dir else {
@@ -5900,7 +2925,3244 @@ impl CommandBus {
         } else {
             None
         };
-        let res = match req {
+        let res = match classify_project_dispatch(&req) {
+            ProjectDispatch::Group1 => {
+                self.dispatch_project_group_1(
+                    caller,
+                    &project_root,
+                    project,
+                    req,
+                    operation_id,
+                    cancel_rx,
+                )
+                .await
+            }
+            ProjectDispatch::Group2 => {
+                match self
+                    .dispatch_project_group_2(
+                        &project_root,
+                        &project,
+                        command_id,
+                        pid.as_deref(),
+                        started,
+                        req,
+                    )
+                    .await
+                {
+                    Ok(r) => r,
+                    Err(early_env) => return early_env,
+                }
+            }
+            ProjectDispatch::Group3 => {
+                self.dispatch_project_group_3(&project_root, &project, req)
+                    .await
+            }
+            ProjectDispatch::Unreachable => unreachable!(),
+        };
+
+        if let Some(ref obs) = agent_obs
+            && let Ok((ref data, _)) = res
+        {
+            let now_ms = Utc::now().timestamp_millis();
+            if command_id == "board.upsert"
+                && obs.card_id.is_none()
+                && let Some(new_cid) = data.get("card_id").and_then(|v| v.as_str())
+                && self
+                    .index
+                    .record_agent_run_activity(
+                        &project_id_str,
+                        &obs.session_id,
+                        &obs.agent_id,
+                        Some(new_cid),
+                        obs.issue_id.as_deref(),
+                        obs.worktree_path.as_deref(),
+                        now_ms,
+                    )
+                    .is_err()
+            {
+                agent_run_attribution_incomplete = true;
+            }
+            if obs.completes_run
+                && self
+                    .index
+                    .complete_agent_runs_for_session(
+                        &project_id_str,
+                        &obs.session_id,
+                        obs.card_id.as_deref(),
+                        obs.issue_id.as_deref(),
+                        AgentRunStatus::Completed,
+                        now_ms,
+                    )
+                    .is_err()
+            {
+                agent_run_attribution_incomplete = true;
+            }
+        }
+
+        match res {
+            Ok((data, mut warnings)) => {
+                if agent_run_attribution_incomplete {
+                    warnings.push(AdvisoryWarning {
+                        code: "AGENT_RUN_ATTRIBUTION_INCOMPLETE".to_string(),
+                        message: "Agent 运行归因写入失败，活动记录可能不完整（命令本身已执行）。"
+                            .to_string(),
+                    });
+                }
+                CommandEnvelope::success(command_id, pid, data, warnings, meta_elapsed(started))
+            }
+            Err(err) => CommandEnvelope::failure(command_id, pid, err, meta_elapsed(started)),
+        }
+    }
+
+
+    #[inline(never)]
+    fn dispatch_global_group_1<'a>(
+        &'a self,
+        caller: &'a CallerContext,
+        project_dir: Option<&'a Path>,
+        req: &'a CommandRequest,
+        started: Instant,
+        command_id: &'static str,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = CommandEnvelope<serde_json::Value>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            match req {
+            CommandRequest::HwDoctor => {
+                let report = self.collect_hardware_report_fresh();
+                let mut warnings = Vec::new();
+                if let Some(err_msg) = self.last_staging_error() {
+                    warnings.push(AdvisoryWarning {
+                        code: "SIDECAR_STAGING_FAILED".to_string(),
+                        message: format!("内置 sidecar 二进制落位失败：{err_msg}"),
+                    });
+                }
+                ok_json(command_id, None, &report, warnings, started)
+            }
+            CommandRequest::MirrorRace { preset } => {
+                let mirrors_override = self.profile.mirrors_override_path();
+                let res =
+                    wpmmcc_runtime_mgr::race_default_mirrors(preset, Some(&mirrors_override)).await;
+                let active_preset = self.profile.effective_mirror_preset();
+                self.refresh_mirror_managed_configs(&active_preset);
+                ok_json(command_id, None, &res, vec![], started)
+            }
+            CommandRequest::AgentScan => {
+                let list = self.handle_agent_scan(project_dir).await;
+                ok_json(command_id, None, &list, vec![], started)
+            }
+            CommandRequest::AgentInstall { agent_id, scope } => {
+                return match self
+                    .handle_agent_install(project_dir, agent_id, scope)
+                    .await
+                {
+                    Ok(status) => ok_json(command_id, None, &status, vec![], started),
+                    Err(msg) => CommandEnvelope::failure(
+                        command_id,
+                        None,
+                        invalid_params(&msg),
+                        meta_elapsed(started),
+                    ),
+                };
+            }
+            CommandRequest::AgentUninstall { agent_id, scope } => {
+                let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+                let adapters_override = self.profile.resolve_registry_asset("agent-adapters.json");
+                let resolved_proj = project_dir.and_then(sandbox::find_project_root);
+                let _ = fs::create_dir_all(self.membership_backups_dir());
+                let _ = fs::create_dir_all(self.membership_plugins_dir());
+                match wpmmcc_agent_adapters::uninstall_adapter_scoped(
+                    &home,
+                    resolved_proj.as_deref().or(project_dir),
+                    &self.membership_backups_dir(),
+                    agent_id,
+                    scope,
+                    Some(&adapters_override),
+                ) {
+                    Ok(status) => ok_json(command_id, None, &status, vec![], started),
+                    Err(msg) => CommandEnvelope::failure(
+                        command_id,
+                        None,
+                        invalid_params(&msg),
+                        meta_elapsed(started),
+                    ),
+                }
+            }
+            CommandRequest::ProjectInit {
+                dir,
+                name,
+                profile,
+                overwrite,
+            } => {
+                self.handle_project_init(dir, name, *profile, *overwrite, started)
+            }
+            CommandRequest::ProjectResolveDestination {
+                workspace_id,
+                display_name,
+                profile,
+                base_dir,
+            } => {
+                match self.handle_project_resolve_destination(
+                    workspace_id.as_deref(),
+                    display_name,
+                    profile.unwrap_or(ProjectProfile::Web),
+                    base_dir.as_deref(),
+                ) {
+                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
+                    Err(e) => CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
+                }
+            }
+            CommandRequest::ProjectList => {
+                if let Some(ref msg) = self.storage_init_error {
+                    return CommandEnvelope::failure(
+                        command_id,
+                        None,
+                        CommandError {
+                            code: ErrorCode::InternalError,
+                            message: format!(
+                                "只读保护：本地数据库初始化或迁移失败，已拒绝返回空内存项目列表：{msg}"
+                            ),
+                            hint: "请检查 index.sqlite / control.sqlite 权限、完整性与迁移备份后重启应用。"
+                                .to_string(),
+                            retryable: false,
+                            trace_id: None,
+                        },
+                        meta_elapsed(started),
+                    );
+                }
+                match self
+                    .visible_projects(caller)
+                    .and_then(|projects| self.enrich_project_list(projects))
+                {
+                    Ok(projects) => {
+                        ok_json(command_id, None, &serde_json::json!({ "projects": projects }), vec![], started)
+                    }
+                    Err(e) => CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
+                }
+            }
+            CommandRequest::ProjectOrphanVolumesList => {
+                match wpmmcc_pm_engine::orphan_volumes::list_orphan_volume_tombstones(&self.profile.data_dir) {
+                    Ok(list) => ok_json(command_id, None, &serde_json::json!({ "tombstones": list }), vec![], started),
+                    Err(e) => CommandEnvelope::failure(command_id, None, pm_err_to_cmd_err(e), meta_elapsed(started)),
+                }
+            }
+            CommandRequest::ProjectOrphanVolumeClear { tombstone_id } => {
+                match wpmmcc_pm_engine::orphan_volumes::remove_orphan_volume_tombstone(
+                    &self.profile.data_dir,
+                    tombstone_id,
+                ) {
+                    Ok(true) => {
+                        self.emit("project.orphan_volumes.cleared", None, tombstone_id);
+                        ok_json(
+                            command_id,
+                            None,
+                            &serde_json::json!({ "ok": true, "tombstone_id": tombstone_id }),
+                            vec![],
+                            started,
+                        )
+                    }
+                    Ok(false) => CommandEnvelope::failure(
+                        command_id,
+                        None,
+                        CommandError {
+                            code: ErrorCode::ProjectNotFound,
+                            message: format!("未找到孤儿卷墓碑 `{tombstone_id}`"),
+                            hint: "先执行 projects orphan-volumes 查看列表。".to_string(),
+                            retryable: false,
+                            trace_id: None,
+                        },
+                        meta_elapsed(started),
+                    ),
+                    Err(e) => CommandEnvelope::failure(
+                        command_id,
+                        None,
+                        pm_err_to_cmd_err(e),
+                        meta_elapsed(started),
+                    ),
+                }
+            }
+            CommandRequest::ProjectDelete {
+                project_id,
+                purge_files,
+                delete_volumes,
+            } => {
+                return self
+                    .handle_project_delete(
+                        project_dir,
+                        project_id,
+                        *purge_files,
+                        *delete_volumes,
+                        started,
+                    )
+                    .await;
+            }
+            CommandRequest::ProjectSearch { query } => {
+                let result = self.search_visible_projects(caller, project_dir, query);
+                match result {
+                    Ok((pid, hits)) => ok_json(command_id, pid, &serde_json::json!({ "hits": hits }), vec![], started),
+                    Err(e) => CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
+                }
+            }
+            CommandRequest::WorkspaceObjectSearch {
+                workspace_id,
+                query,
+                types,
+                limit,
+            } => {
+                return match self
+                    .handle_workspace_object_search(
+                        caller,
+                        workspace_id.as_deref(),
+                        query,
+                        types.as_deref(),
+                        *limit,
+                    )
+                    .await
+                {
+                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
+                    Err(e) => CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
+                };
+            }
+            CommandRequest::TemplatePreview { template_path } => {
+                match preview_template(Path::new(template_path)) {
+                    Ok(rep) => ok_json(command_id, None, &rep, vec![], started),
+                    Err(e) => CommandEnvelope::failure(
+                        command_id,
+                        None,
+                        pm_err_to_cmd_err(e),
+                        meta_elapsed(started),
+                    ),
+                }
+            }
+            CommandRequest::TemplateValidate {
+                template_path,
+                level,
+                wizard_answers,
+            } => {
+                let Some(parsed_level) = wpmmcc_protocol::TemplateValidationLevel::parse(level)
+                else {
+                    return CommandEnvelope::failure(
+                        command_id,
+                        None,
+                        CommandError {
+                            code: ErrorCode::InvalidParams,
+                            message: format!(
+                                "无效的验证级别 `{level}`（支持 static|instantiate|env_live）"
+                            ),
+                            hint: "使用 --level instantiate（社区）或 env_live（付费/官方）".to_string(),
+                            retryable: false,
+                            trace_id: None,
+                        },
+                        meta_elapsed(started),
+                    );
+                };
+                let path = PathBuf::from(template_path);
+                let answers = wizard_answers.clone();
+                let validation = tokio::task::spawn_blocking(move || {
+                    validate_template(&path, parsed_level, &answers)
+                })
+                .await;
+                match validation {
+                    Ok(Ok(rep)) => {
+                        self.emit(
+                            "template.validated",
+                            None,
+                            format!(
+                                "{}@{};level={};passed={}",
+                                rep.bundle.template_id,
+                                rep.bundle.version,
+                                rep.bundle.level.as_str(),
+                                rep.passed
+                            ),
+                        );
+                        ok_json(command_id, None, &rep, vec![], started)
+                    }
+                    Ok(Err(e)) => CommandEnvelope::failure(
+                        command_id,
+                        None,
+                        pm_err_to_cmd_err(e),
+                        meta_elapsed(started),
+                    ),
+                    Err(error) => CommandEnvelope::failure(
+                        command_id,
+                        None,
+                        CommandError {
+                            code: ErrorCode::InternalError,
+                            message: format!("模板验证任务异常终止: {error}"),
+                            hint: "请重试；若持续失败，请检查容器引擎和本地磁盘状态。".to_string(),
+                            retryable: true,
+                            trace_id: None,
+                        },
+                        meta_elapsed(started),
+                    ),
+                }
+            }
+            scan @ CommandRequest::GithubSoftScan {
+                ensure_governance, ..
+            } => {
+                return match handle_github_soft_scan(&self.index, scan).await {
+                    Ok(rep) => {
+                        let pack = rep
+                            .pointer("/detection/suggested_pack")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("none");
+                        let project_id = rep.pointer("/project/project_id").and_then(|v| v.as_str());
+                        if *ensure_governance
+                            && let Some(pid) = project_id
+                            && let Err(err) = self.register_personal_project(pid)
+                        {
+                            return CommandEnvelope::failure(
+                                command_id,
+                                Some(pid.to_string()),
+                                err,
+                                meta_elapsed(started),
+                            );
+                        }
+                        if let Some(dir) = rep.get("project_dir").and_then(|v| v.as_str()) {
+                            self.emit("project.created", project_id, dir);
+                        }
+                        self.emit("github.soft_scanned", project_id, pack);
+                        ok_json(command_id, project_id.map(str::to_string), &rep, vec![], started)
+                    }
+                    Err(GitImportError::CommitDrift(drift)) => {
+                        let detail = serde_json::json!({
+                            "code": "GIT_PREVIEW_COMMIT_DRIFT",
+                            "expected_commit_sha": drift.expected_commit_sha,
+                            "actual_commit_sha": drift.actual_commit_sha,
+                        });
+                        CommandEnvelope::failure_with_data(
+                            command_id,
+                            None,
+                            detail,
+                            CommandError {
+                                code: ErrorCode::VersionConflict,
+                                message: format!(
+                                    "GIT_PREVIEW_COMMIT_DRIFT: 预览后分支提交已漂移（expected_commit_sha={}，actual_commit_sha={}），已清理临时克隆并中止导入",
+                                    drift.expected_commit_sha, drift.actual_commit_sha
+                                ),
+                                hint: "请重新预览仓库确认最新提交、子模块与许可信息后再导入创建项目。"
+                                    .to_string(),
+                                retryable: true,
+                                trace_id: None,
+                            },
+                            meta_elapsed(started),
+                        )
+                    }
+                    Err(GitImportError::Pm(e)) => CommandEnvelope::failure(
+                        command_id,
+                        None,
+                        pm_err_to_cmd_err(e),
+                        meta_elapsed(started),
+                    ),
+                };
+            }
+            CommandRequest::TemplateTrustReset { registry_url } => {
+                match self.handle_template_trust_reset(registry_url.as_deref()) {
+                    Ok(rep) => {
+                        self.emit(
+                            "template.trust.reset",
+                            None,
+                            rep.registry_url.as_deref().unwrap_or("all"),
+                        );
+                        ok_json(command_id, None, &rep, vec![], started)
+                    }
+                    Err(err) => CommandEnvelope::failure(
+                        command_id,
+                        None,
+                        err,
+                        meta_elapsed(started),
+                    ),
+                }
+            }
+            CommandRequest::TemplateImport {
+                template_path,
+                dest_dir,
+                project_name,
+                overwrite,
+                allow_unsigned,
+                wizard_answers,
+            } => {
+                // IMP-09: single archive read — enforce signature on import instead of
+                // preview-then-import (which opened the .tplpkg twice and raced TOCTOU).
+                // PERF-05: heavy archive IO on blocking pool (same pattern as TemplateValidate).
+                let import_opts = TemplateImportOptions {
+                    overwrite: *overwrite,
+                    require_signature: !*allow_unsigned,
+                    wizard_answers: wizard_answers.clone(),
+                    origin_kind: Some("local_tplpkg".to_string()),
+                    logical_source: None,
+                    ..Default::default()
+                };
+                let tpl_path = PathBuf::from(template_path);
+                let dest = PathBuf::from(dest_dir);
+                let project_name = project_name.clone();
+                let allow_unsigned = *allow_unsigned;
+                let import_result = perf05_spawn_blocking(move || {
+                    import_template_with_wizard(
+                        &tpl_path,
+                        &dest,
+                        &project_name,
+                        &[],
+                        &import_opts,
+                    )
+                })
+                .await;
+                match import_result {
+                    Ok(Ok(rep)) => {
+                        let dest = PathBuf::from(&rep.project_dir);
+                        let _ = ensure_wpmmcc_dev_gitignore(&dest);
+                        self.echo_suppressor.mark_self_write(&dest);
+                        // IMP-02: write untrusted FIRST (atomic origin+trust); propagate errors.
+                        if let Err(e) = self.index.reindex_project_from_fs_with_origin(
+                            &dest,
+                            "template_import",
+                            false,
+                        ) {
+                            return CommandEnvelope::failure(
+                                command_id,
+                                Some(rep.project.project_id.clone()),
+                                pm_err_to_cmd_err(e),
+                                meta_elapsed(started),
+                            );
+                        }
+                        if let Err(e) = self.register_personal_project(&rep.project.project_id) {
+                            return CommandEnvelope::failure(command_id, None, e, meta_elapsed(started));
+                        }
+                        self.emit(
+                            "project.imported",
+                            Some(&rep.project.project_id),
+                            &rep.project_dir,
+                        );
+                        ok_json(
+                            command_id,
+                            Some(rep.project.project_id.clone()),
+                            &rep,
+                            vec![],
+                            started,
+                        )
+                    }
+                    Ok(Err(e)) => {
+                        if !allow_unsigned
+                            && matches!(
+                                &e,
+                                wpmmcc_pm_engine::PmError::SecurityBlocked(msg)
+                                    if msg.contains("缺少有效的 Ed25519 签名")
+                                        || msg.contains("未签名")
+                            )
+                        {
+                            return CommandEnvelope::failure(
+                                command_id,
+                                None,
+                                CommandError {
+                                    code: ErrorCode::InvalidParams,
+                                    message: "模板包为未签名包 (unsigned)，默认禁止导入；如确认来源可信，请显式传入 allow_unsigned=true 或 --allow-unsigned".to_string(),
+                                    hint: "请先执行 template preview 核对文件清单与风险提示，确认可信后添加 --allow-unsigned（或在请求中传入 allow_unsigned: true）再次导入。".to_string(),
+                                    retryable: false,
+                                    trace_id: None,
+                                },
+                                meta_elapsed(started),
+                            );
+                        }
+                        CommandEnvelope::failure(
+                            command_id,
+                            None,
+                            pm_err_to_cmd_err(e),
+                            meta_elapsed(started),
+                        )
+                    }
+                    Err(error) => CommandEnvelope::failure(
+                        command_id,
+                        None,
+                        CommandError {
+                            code: ErrorCode::InternalError,
+                            message: format!("模板导入任务异常终止: {error}"),
+                            hint: "请重试；若持续失败，请检查本地磁盘状态。".to_string(),
+                            retryable: true,
+                            trace_id: None,
+                        },
+                        meta_elapsed(started),
+                    ),
+                }
+            }
+            CommandRequest::P2pIdentity => {
+                ok_json(command_id, None, &self.identity.to_info(), vec![], started)
+            }
+            CommandRequest::P2pSyncInbox {
+                shared_project_id,
+                relay_url,
+            } => {
+                return match self
+                    .handle_p2p_sync_inbox(shared_project_id, relay_url)
+                    .await
+                {
+                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
+                    Err(e) => CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
+                };
+            }
+            CommandRequest::CloudSessionStatus => {
+                let info = self.handle_cloud_session_status().await;
+                ok_json(command_id, None, &info, vec![], started)
+            }
+            CommandRequest::CloudLogin {
+                api_base_url,
+                email,
+                access_token,
+            } => {
+                return match self.handle_cloud_login(api_base_url, email, access_token).await {
+                    Ok(info) => ok_json(command_id, None, &info, vec![], started),
+                    Err(e) => CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
+                };
+            }
+            CommandRequest::CloudLogout => {
+                return match self.handle_cloud_logout().await {
+                    Ok((info, warnings)) => ok_json(command_id, None, &info, warnings, started),
+                    Err(e) => CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
+                };
+            }
+            CommandRequest::CloudAuthExchangeCode {
+                api_base_url,
+                code,
+                code_verifier,
+                device_name,
+                allow_custom_api_url,
+            } => {
+                return match self
+                    .handle_cloud_auth_exchange_code(
+                        api_base_url,
+                        code,
+                        code_verifier.as_deref(),
+                        device_name.as_deref(),
+                        *allow_custom_api_url,
+                    )
+                    .await
+                {
+                    Ok(info) => ok_json(command_id, None, &info, vec![], started),
+                    Err(e) => CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
+                };
+            }
+            CommandRequest::CloudInvitationList => {
+                return match self.handle_cloud_invitation_list().await {
+                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
+                    Err(e) => CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
+                };
+            }
+            CommandRequest::CloudInvitationRespond {
+                invitation_id,
+                accept,
+            } => {
+                return match self
+                    .handle_cloud_invitation_respond(invitation_id, *accept)
+                    .await
+                {
+                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
+                    Err(e) => CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
+                };
+            }
+            CommandRequest::CloudSharedProjectInvite {
+                shared_project_id,
+                email,
+                role,
+            } => {
+                return match self
+                    .handle_cloud_shared_project_invite(shared_project_id, email, role.as_deref())
+                    .await
+                {
+                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
+                    Err(e) => CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
+                };
+            }
+            CommandRequest::ProjectSetExecTrusted {
+                project_id,
+                trusted,
+                release_quarantine,
+            } => {
+                match self.handle_project_set_exec_trusted(
+                    project_id,
+                    *trusted,
+                    project_dir,
+                    *release_quarantine,
+                ) {
+                    Ok(proj) => {
+                        self.emit(
+                            "project.trust.updated",
+                            Some(&proj.project_id),
+                            if proj.exec_trusted_by_human {
+                                "trusted"
+                            } else {
+                                "untrusted"
+                            },
+                        );
+                        ok_json(
+                            command_id,
+                            Some(proj.project_id.clone()),
+                            &proj,
+                            vec![],
+                            started,
+                        )
+                    }
+                    Err(e) => CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
+                }
+            }
+            CommandRequest::RunningServicesList => {
+                let visible = match self.visible_projects(caller) {
+                    Ok(projects) => projects.into_iter().map(|p| p.project_id).collect::<BTreeSet<_>>(),
+                    Err(e) => return CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
+                };
+                return match self.collect_running_services().await {
+                    Ok((running, warnings)) => {
+                        let services: Vec<_> = running.into_iter().map(|s| s.summary)
+                            .filter(|s| s.ownership_kind == "demo" || visible.contains(&s.project_id))
+                            .collect();
+                        ok_json(command_id, None, &serde_json::json!({ "services": services }), warnings, started)
+                    }
+                    Err(e) => CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
+                };
+            }
+            CommandRequest::RunningServicesStopAll => {
+                return match self.handle_running_services_stop_all().await {
+                    Ok(res) => ok_json(command_id, None, &res, vec![], started),
+                    Err(e) => CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
+                };
+            }
+            CommandRequest::AdapterPreview {
+                agent_id,
+                scope,
+                uninstall,
+            } => {
+                match self.handle_adapter_preview(project_dir, agent_id, scope, *uninstall) {
+                    Ok(preview) => ok_json(command_id, None, &preview, vec![], started),
+                    Err(msg) => CommandEnvelope::failure(
+                        command_id,
+                        None,
+                        invalid_params(&msg),
+                        meta_elapsed(started),
+                    ),
+                }
+            }
+            CommandRequest::VaultStatus => {
+                match self.effective_secrets().vault_status() {
+                    Ok(st) => ok_json(command_id, None, &st, vec![], started),
+                    Err(e) => CommandEnvelope::failure(
+                        command_id,
+                        None,
+                        pm_err_to_cmd_err(e),
+                        meta_elapsed(started),
+                    ),
+                }
+            }
+            CommandRequest::VaultUnlock {
+                passphrase,
+                idle_lock_secs,
+            } => {
+                match self
+                    .effective_secrets()
+                    .vault_unlock(passphrase, *idle_lock_secs)
+                {
+                    Ok(st) => ok_json(command_id, None, &st, vec![], started),
+                    Err(e) => CommandEnvelope::failure(
+                        command_id,
+                        None,
+                        pm_err_to_cmd_err(e),
+                        meta_elapsed(started),
+                    ),
+                }
+            }
+            CommandRequest::VaultLock => {
+                match self.effective_secrets().vault_lock() {
+                    Ok(st) => ok_json(command_id, None, &st, vec![], started),
+                    Err(e) => CommandEnvelope::failure(
+                        command_id,
+                        None,
+                        pm_err_to_cmd_err(e),
+                        meta_elapsed(started),
+                    ),
+                }
+            }
+            CommandRequest::VaultSetMasterPassword {
+                current_passphrase,
+                new_passphrase,
+                idle_lock_secs,
+            } => {
+                let mut backend = self.effective_secrets();
+                match backend.vault_set_master_password(
+                    current_passphrase.as_deref(),
+                    new_passphrase,
+                    *idle_lock_secs,
+                ) {
+                    Ok(st) => {
+                        *self
+                            .vault_backend_override
+                            .write()
+                            .unwrap_or_else(|e| e.into_inner()) = Some(backend);
+                        ok_json(command_id, None, &st, vec![], started)
+                    }
+                    Err(e) => CommandEnvelope::failure(
+                        command_id,
+                        None,
+                        pm_err_to_cmd_err(e),
+                        meta_elapsed(started),
+                    ),
+                }
+            }
+            CommandRequest::SchemasExport => {
+                let schemas = wpmmcc_protocol::export_workspace_json_schemas();
+                ok_json(command_id, None, &schemas, vec![], started)
+            }
+                _ => unreachable!(),
+            }
+        })
+    }
+
+    #[inline(never)]
+    fn dispatch_global_routers<'a>(
+        &'a self,
+        caller: &'a CallerContext,
+        project_dir: Option<&'a Path>,
+        req: &'a CommandRequest,
+        started: Instant,
+        command_id: &'static str,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = CommandEnvelope<serde_json::Value>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            match req {
+            fade_req if Self::is_fade_command(fade_req) => {
+                return match Box::pin(self.handle_fade_command(caller, fade_req.clone())).await {
+                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
+                    Err(err) => CommandEnvelope::failure(command_id, None, err, meta_elapsed(started)),
+                };
+            }
+            v2_req if Self::is_v2_hub_command(v2_req) => {
+                return match Box::pin(self.handle_v2_hub_command(caller, project_dir, v2_req)).await {
+                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
+                    Err(err) => CommandEnvelope::failure(command_id, None, err, meta_elapsed(started)),
+                };
+            }
+            dc_req @ (CommandRequest::McpPlatformsCatalogList { .. }
+            | CommandRequest::DataConnectionConnect { .. }
+            | CommandRequest::DataConnectionGrant { .. }
+            | CommandRequest::DataConnectionGrantsList { .. }
+            | CommandRequest::DataConnectionGrantRevoke { .. }
+            | CommandRequest::SimulationModeGet
+            | CommandRequest::SimulationModeSet { .. }
+            | CommandRequest::DataConnectionInvoke { .. }
+            | CommandRequest::DataConnectionTest { .. }) => {
+                return match Box::pin(self.handle_data_connection_command(caller, dc_req)).await {
+                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
+                    Err(err) => CommandEnvelope::failure(command_id, None, err, meta_elapsed(started)),
+                };
+            }
+            sol_req @ (CommandRequest::CatalogIndustrySolutionsList { .. }
+            | CommandRequest::CatalogIndustrySolutionsInstall { .. }) => {
+                return match Box::pin(
+                    self.handle_industry_solutions_command(caller, project_dir, sol_req),
+                )
+                .await
+                {
+                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
+                    Err(err) => CommandEnvelope::failure(command_id, None, err, meta_elapsed(started)),
+                };
+            }
+            wf_req @ (CommandRequest::WorkflowList { .. }
+            | CommandRequest::WorkflowGet { .. }
+            | CommandRequest::WorkflowSave { .. }
+            | CommandRequest::WorkflowDelete { .. }
+            | CommandRequest::WorkflowInspect { .. }
+            | CommandRequest::WorkflowTrigger { .. }
+            | CommandRequest::WorkflowRunStatus { .. }
+            | CommandRequest::WorkflowRunCancel { .. }
+            | CommandRequest::WorkflowRunnerDeploy { .. }
+            | CommandRequest::ByoModelConfigList { .. }
+            | CommandRequest::ByoModelConfigUpsert { .. }
+            | CommandRequest::ByoModelConfigDelete { .. }
+            | CommandRequest::ByoModelConfigTest { .. }) => {
+                return match Box::pin(
+                    self.handle_workflow_command(caller, project_dir, wf_req),
+                )
+                .await
+                {
+                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
+                    Err(err) => CommandEnvelope::failure(command_id, None, err, meta_elapsed(started)),
+                };
+            }
+                _ => unreachable!(),
+            }
+        })
+    }
+
+    #[inline(never)]
+    fn dispatch_global_group_2<'a>(
+        &'a self,
+        caller: &'a CallerContext,
+        project_dir: Option<&'a Path>,
+        req: &'a CommandRequest,
+        started: Instant,
+        command_id: &'static str,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = CommandEnvelope<serde_json::Value>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            let _ = (caller, project_dir);
+            match req {
+            CommandRequest::InstalledExtensionsList { workspace_id } => {
+                return match official_skills::handle_installed_extensions_list(
+                    self,
+                    caller,
+                    workspace_id.as_deref(),
+                )
+                .await
+                {
+                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
+                    Err(err) => CommandEnvelope::failure(command_id, None, err, meta_elapsed(started)),
+                };
+            }
+            CommandRequest::SkillRollback { req } => {
+                return match official_skills::handle_skill_rollback(
+                    self,
+                    caller,
+                    project_dir,
+                    req,
+                )
+                .await
+                {
+                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
+                    Err(err) => CommandEnvelope::failure(command_id, None, err, meta_elapsed(started)),
+                };
+            }
+            CommandRequest::CustomMcpMount { req } => {
+                return match official_skills::handle_custom_mcp_mount(
+                    self,
+                    caller,
+                    project_dir,
+                    req,
+                )
+                .await
+                {
+                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
+                    Err(err) => CommandEnvelope::failure(command_id, None, err, meta_elapsed(started)),
+                };
+            }
+            CommandRequest::BackupPlanTest { plan_id } => {
+                return match self.handle_backup_plan_test(caller, plan_id).await {
+                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
+                    Err(err) => CommandEnvelope::failure(command_id, None, err, meta_elapsed(started)),
+                };
+            }
+            CommandRequest::RemoteTargetProbe { target_id } => {
+                let mirror_preset = self.profile.effective_mirror_preset();
+                let mirrors_override = self.profile.mirrors_override_path();
+                let override_opt = mirrors_override
+                    .is_file()
+                    .then_some(mirrors_override.as_path());
+                return match wpmmcc_remote_deploy::probe_single_target(
+                    &self.profile.data_dir,
+                    &self.effective_secrets(),
+                    target_id,
+                    &mirror_preset,
+                    override_opt,
+                )
+                .await
+                {
+                    Ok(node) => ok_json(command_id, None, &node, vec![], started),
+                    Err(err) => CommandEnvelope::failure(
+                        command_id,
+                        None,
+                        remote_err_to_cmd_err(err),
+                        meta_elapsed(started),
+                    ),
+                };
+            }
+            CommandRequest::WorkflowTemplatesList {
+                query,
+                primary_category,
+            } => {
+                return match self
+                    .handle_workflow_templates_list(query.as_deref(), primary_category.as_deref())
+                    .await
+                {
+                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
+                    Err(err) => CommandEnvelope::failure(command_id, None, err, meta_elapsed(started)),
+                };
+            }
+            CommandRequest::WorkflowTemplateInstantiate {
+                workspace_id,
+                template_id,
+                project_dir: tpl_pdir,
+            } => {
+                return match self
+                    .handle_workflow_template_instantiate(
+                        caller,
+                        workspace_id,
+                        template_id,
+                        tpl_pdir.as_deref(),
+                    )
+                    .await
+                {
+                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
+                    Err(err) => CommandEnvelope::failure(command_id, None, err, meta_elapsed(started)),
+                };
+            }
+            CommandRequest::TemplateFeedbackSummary {
+                scope,
+                template_kind,
+                template_ids,
+                api_base_url,
+                workspace_id,
+            } => {
+                return match self
+                    .handle_template_feedback_summary(
+                        caller,
+                        scope,
+                        template_kind,
+                        template_ids,
+                        api_base_url.as_deref(),
+                        workspace_id.as_deref(),
+                    )
+                    .await
+                {
+                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
+                    Err(err) => CommandEnvelope::failure(command_id, None, err, meta_elapsed(started)),
+                };
+            }
+            CommandRequest::TemplateVoteSubmit {
+                scope,
+                template_kind,
+                template_id,
+                vote,
+                api_base_url,
+                workspace_id,
+            } => {
+                return match self
+                    .handle_template_vote_submit(
+                        caller,
+                        scope,
+                        template_kind,
+                        template_id,
+                        vote,
+                        api_base_url.as_deref(),
+                        workspace_id.as_deref(),
+                    )
+                    .await
+                {
+                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
+                    Err(err) => CommandEnvelope::failure(command_id, None, err, meta_elapsed(started)),
+                };
+            }
+            CommandRequest::ProductFeedbackSubmit {
+                category,
+                title,
+                body,
+                context_ref,
+                trace_id,
+                idempotency_key,
+                api_base_url,
+                offline_output_path,
+                attachment_paths,
+                include_diagnostics,
+            } => {
+                return match self
+                    .handle_product_feedback_submit(
+                        project_dir,
+                        category,
+                        title,
+                        body,
+                        context_ref.as_deref(),
+                        trace_id.as_deref(),
+                        idempotency_key.as_deref(),
+                        api_base_url.as_deref(),
+                        offline_output_path.as_deref(),
+                        attachment_paths,
+                        *include_diagnostics,
+                    )
+                    .await
+                {
+                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
+                    Err(err) => CommandEnvelope::failure(command_id, None, err, meta_elapsed(started)),
+                };
+            }
+            CommandRequest::ProductFeedbackStatus {
+                feedback_id,
+                lookup_code,
+                api_base_url,
+            } => {
+                return match self
+                    .handle_product_feedback_status(
+                        feedback_id,
+                        lookup_code.as_deref(),
+                        api_base_url.as_deref(),
+                    )
+                    .await
+                {
+                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
+                    Err(err) => CommandEnvelope::failure(command_id, None, err, meta_elapsed(started)),
+                };
+            }
+            CommandRequest::ChannelFeedbackSubmit {
+                workspace_id,
+                category,
+                title,
+                body,
+                trace_id,
+                idempotency_key,
+                attachment_paths,
+                fallback_to_product_on_unreachable,
+                portal_api_base_url,
+            } => {
+                return match self
+                    .handle_channel_feedback_submit(
+                        workspace_id.as_deref(),
+                        category,
+                        title,
+                        body,
+                        trace_id.as_deref(),
+                        idempotency_key.as_deref(),
+                        attachment_paths,
+                        *fallback_to_product_on_unreachable,
+                        portal_api_base_url.as_deref(),
+                    )
+                    .await
+                {
+                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
+                    Err(err) => CommandEnvelope::failure(command_id, None, err, meta_elapsed(started)),
+                };
+            }
+            CommandRequest::ChannelFeedbackList {
+                workspace_id,
+                status,
+                mine,
+            } => {
+                return match self
+                    .handle_channel_feedback_list(
+                        workspace_id.as_deref(),
+                        status.as_deref(),
+                        *mine,
+                    )
+                    .await
+                {
+                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
+                    Err(err) => CommandEnvelope::failure(command_id, None, err, meta_elapsed(started)),
+                };
+            }
+            CommandRequest::UninstallPreview {
+                include_profile_data,
+                include_keychain_entries,
+                include_agent_mcp_cleanup,
+                include_webview_cache,
+            } => {
+                match self.handle_uninstall_preview(
+                    *include_profile_data,
+                    *include_keychain_entries,
+                    *include_agent_mcp_cleanup,
+                    *include_webview_cache,
+                ) {
+                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
+                    Err(err) => CommandEnvelope::failure(command_id, None, err, meta_elapsed(started)),
+                }
+            }
+            CommandRequest::UninstallExecute {
+                plan_sha256,
+                include_profile_data,
+                include_keychain_entries,
+                include_agent_mcp_cleanup,
+                include_webview_cache,
+                confirm_stop_owner,
+                resume_state_path,
+            } => {
+                return match self
+                    .handle_uninstall_execute(
+                        plan_sha256,
+                        *include_profile_data,
+                        *include_keychain_entries,
+                        *include_agent_mcp_cleanup,
+                        *include_webview_cache,
+                        *confirm_stop_owner,
+                        resume_state_path.as_deref(),
+                    )
+                    .await
+                {
+                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
+                    Err(err) => CommandEnvelope::failure(command_id, None, err, meta_elapsed(started)),
+                };
+            }
+            CommandRequest::TemplateFeedbackSubmit {
+                scope,
+                template_kind,
+                template_id,
+                template_title,
+                template_version,
+                issue_type,
+                vote,
+                suggested_primary_category,
+                suggested_subcategory,
+                summary,
+                details,
+                api_base_url,
+                workspace_id,
+            } => {
+                return match self
+                    .handle_template_feedback_submit(
+                        caller,
+                        scope,
+                        template_kind,
+                        template_id,
+                        template_title.as_deref(),
+                        template_version.as_deref(),
+                        issue_type,
+                        vote.as_deref(),
+                        suggested_primary_category.as_deref(),
+                        suggested_subcategory.as_deref(),
+                        summary,
+                        details,
+                        api_base_url.as_deref(),
+                        workspace_id.as_deref(),
+                    )
+                    .await
+                {
+                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
+                    Err(err) => CommandEnvelope::failure(command_id, None, err, meta_elapsed(started)),
+                };
+            }
+            CommandRequest::OrgTemplateFeedbackList {
+                workspace_id,
+                status,
+                template_id,
+                issue_type,
+                limit,
+            } => {
+                return match self
+                    .handle_org_template_feedback_list(
+                        caller,
+                        workspace_id.as_deref(),
+                        status.as_deref(),
+                        template_id.as_deref(),
+                        issue_type.as_deref(),
+                        *limit,
+                    )
+                    .await
+                {
+                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
+                    Err(err) => CommandEnvelope::failure(command_id, None, err, meta_elapsed(started)),
+                };
+            }
+            CommandRequest::OrgTemplateFeedbackResolve {
+                workspace_id,
+                feedback_id,
+                status,
+                admin_note,
+                apply_reclassify,
+                primary_category,
+                subcategory,
+            } => {
+                return match self
+                    .handle_org_template_feedback_resolve(
+                        caller,
+                        workspace_id.as_deref(),
+                        feedback_id,
+                        status,
+                        admin_note.as_deref(),
+                        *apply_reclassify,
+                        primary_category.as_deref(),
+                        subcategory.as_deref(),
+                    )
+                    .await
+                {
+                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
+                    Err(err) => CommandEnvelope::failure(command_id, None, err, meta_elapsed(started)),
+                };
+            }
+            CommandRequest::OrgTemplateReclassify {
+                workspace_id,
+                template_id,
+                primary_category,
+                subcategory,
+                tags,
+            } => {
+                return match self
+                    .handle_org_template_reclassify(
+                        caller,
+                        workspace_id.as_deref(),
+                        template_id,
+                        primary_category,
+                        subcategory.as_deref(),
+                        tags.as_deref(),
+                    )
+                    .await
+                {
+                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
+                    Err(err) => CommandEnvelope::failure(command_id, None, err, meta_elapsed(started)),
+                };
+            }
+            CommandRequest::ManageOperation {
+                action,
+                operation_id: target_op_id,
+                wait_ms,
+            } => {
+                return match self
+                    .handle_manage_operation(caller, action, target_op_id, *wait_ms)
+                    .await
+                {
+                    Ok((data, op_pid)) => ok_json(command_id, op_pid, &data, vec![], started),
+                    Err(e) => CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
+                };
+            }
+            CommandRequest::CloudTemplatesList {
+                api_base_url,
+                profile,
+                primary_category,
+                category,
+                source,
+                query,
+                tag,
+                limit,
+                cursor,
+            } => {
+                return match self
+                    .handle_cloud_templates_list(
+                        api_base_url.as_deref(),
+                        profile.as_deref(),
+                        primary_category.as_deref(),
+                        category.as_deref(),
+                        source.as_deref(),
+                        query.as_deref(),
+                        tag.as_deref(),
+                        *limit,
+                        cursor.as_deref(),
+                    )
+                    .await
+                {
+                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
+                    Err(e) => CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
+                };
+            }
+            CommandRequest::CloudTemplatePreview {
+                api_base_url,
+                template_id,
+            } => {
+                return match self
+                    .handle_cloud_template_preview(api_base_url.as_deref(), template_id)
+                    .await
+                {
+                    Ok(rep) => ok_json(command_id, None, &rep, vec![], started),
+                    Err(e) => CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
+                };
+            }
+            CommandRequest::CloudTemplateInstall {
+                api_base_url,
+                template_id,
+                dest_dir,
+                project_name,
+                overwrite,
+                wizard_answers,
+            } => {
+                return match self
+                    .handle_cloud_template_install(
+                        api_base_url.as_deref(),
+                        template_id,
+                        dest_dir,
+                        project_name,
+                        *overwrite,
+                        wizard_answers,
+                    )
+                    .await
+                {
+                    Ok(rep) => ok_json(
+                        command_id,
+                        Some(rep.project.project_id.clone()),
+                        &rep,
+                        vec![],
+                        started,
+                    ),
+                    Err(e) => CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
+                };
+            }
+            CommandRequest::TemplateCloudPublish {
+                api_base_url,
+                template_path,
+                validation_bundle_path,
+                target_template_id,
+                slug,
+                name,
+                version,
+                description,
+                primary_category,
+                category,
+                visibility,
+                changelog,
+                tags,
+                license,
+                upstream_url,
+                org_id,
+            } => {
+                return match self
+                    .handle_template_cloud_publish(
+                        api_base_url.as_deref(),
+                        template_path,
+                        validation_bundle_path.as_deref(),
+                        target_template_id.as_deref(),
+                        slug.as_deref(),
+                        name.as_deref(),
+                        version.as_deref(),
+                        description.as_deref(),
+                        primary_category.as_deref(),
+                        category.as_deref(),
+                        visibility.as_deref(),
+                        changelog.as_deref(),
+                        tags,
+                        license.as_deref(),
+                        upstream_url.as_deref(),
+                        org_id.as_deref(),
+                    )
+                    .await
+                {
+                    Ok(rep) => ok_json(command_id, None, &rep, vec![], started),
+                    Err(e) => CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
+                };
+            }
+            CommandRequest::CloudSharedProjectsList => {
+                return match self.handle_cloud_shared_projects_list().await {
+                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
+                    Err(e) => CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
+                };
+            }
+
+                _ => unreachable!(),
+            }
+        })
+    }
+
+    #[inline(never)]
+    fn dispatch_global_group_3<'a>(
+        &'a self,
+        project_dir: Option<&'a Path>,
+        req: &'a CommandRequest,
+        started: Instant,
+        command_id: &'static str,
+        operation_id: Option<&'a str>,
+        cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = CommandEnvelope<serde_json::Value>> + Send + 'a>,
+    > {
+        if matches!(
+            req,
+            CommandRequest::ContainerImagesList
+                | CommandRequest::ContainerImagesPrune { .. }
+                | CommandRequest::ContainerImagePreflight { .. }
+                | CommandRequest::ContainerImagePull { .. }
+                | CommandRequest::ContainerImagePullStatus { .. }
+                | CommandRequest::ContainerImagePullCancel { .. }
+        ) {
+            return self.dispatch_global_group_containers(
+                req,
+                started,
+                command_id,
+                operation_id,
+                cancel_rx,
+            );
+        }
+        Box::pin(async move {
+            let _ = (project_dir, operation_id, &cancel_rx);
+            match req {
+            CommandRequest::CloudOrgList => {
+                return match self.handle_cloud_org_list().await {
+                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
+                    Err(e) => CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
+                };
+            }
+            CommandRequest::CloudOrgCreate { name, slug } => {
+                return match self.handle_cloud_org_create(name, slug.as_deref()).await {
+                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
+                    Err(e) => CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
+                };
+            }
+            CommandRequest::CloudOrgSkillCatalog { org_id } => {
+                return match self.handle_cloud_org_skill_catalog(org_id).await {
+                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
+                    Err(e) => CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
+                };
+            }
+            CommandRequest::CloudOrgSkillImport {
+                org_id,
+                skill_id,
+                scope,
+                project_dir,
+            } => {
+                return match self
+                    .handle_cloud_org_skill_import(
+                        org_id,
+                        skill_id,
+                        scope,
+                        project_dir.as_deref(),
+                    )
+                    .await
+                {
+                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
+                    Err(e) => CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
+                };
+            }
+            CommandRequest::CloudOrgP2pExpose {
+                org_id,
+                shared_project_id,
+                service_name,
+                expires_in_hours,
+            } => {
+                return match self
+                    .handle_cloud_org_p2p_expose(
+                        org_id,
+                        shared_project_id,
+                        service_name,
+                        *expires_in_hours,
+                    )
+                    .await
+                {
+                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
+                    Err(e) => CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
+                };
+            }
+            CommandRequest::HwMigrateStorage { target_dir } => {
+                let _storage_guard = self.storage_runtime_lock.lock().await;
+                let has_running = match self.collect_running_services().await {
+                    Ok((running, warnings)) => !running.is_empty() || !warnings.is_empty(),
+                    Err(e) => return CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
+                };
+                match self
+                    .profile
+                    .migrate_storage_dir_with_running_services(Path::new(target_dir), has_running)
+                {
+                    Ok(rep) => {
+                        self.invalidate_hw_cache();
+                        self.emit("hw.storage_migrated", None, &rep.new_runtimes_dir);
+                        ok_json(command_id, None, &rep, vec![], started)
+                    }
+                    Err(msg) => CommandEnvelope::failure(
+                        command_id,
+                        None,
+                        invalid_params(&msg),
+                        meta_elapsed(started),
+                    ),
+                }
+            }
+            CommandRequest::HwWslAssist { execute } => {
+                let exec_flag = *execute;
+                let rep = if exec_flag {
+                    match tokio::time::timeout(
+                        Duration::from_secs(120),
+                        tokio::task::spawn_blocking(move || wpmmcc_hw_advisor::assist_wsl2(true)),
+                    )
+                    .await
+                    {
+                        Ok(Ok(r)) => r,
+                        Ok(Err(e)) => {
+                            return CommandEnvelope::failure(
+                                command_id,
+                                None,
+                                internal_err(&format!("执行 WSL2 引导任务失败: {e}")),
+                                meta_elapsed(started),
+                            );
+                        }
+                        Err(_) => {
+                            return CommandEnvelope::failure(
+                                command_id,
+                                None,
+                                CommandError {
+                                    code: ErrorCode::EnvUnavailable,
+                                    message: "执行 WSL2 自动配置超时 (120s)".to_string(),
+                                    hint: "请在管理员 PowerShell 中手动执行 `wsl --install` 后重试。"
+                                        .to_string(),
+                                    retryable: true,
+                                    trace_id: None,
+                                },
+                                meta_elapsed(started),
+                            );
+                        }
+                    }
+                } else {
+                    wpmmcc_hw_advisor::assist_wsl2(false)
+                };
+                ok_json(command_id, None, &rep, vec![], started)
+            }
+            CommandRequest::RuntimeCatalogList => {
+                let mirrors_override = self.profile.mirrors_override_path();
+                let runtimes_dir = self.profile.effective_runtimes_dir();
+                let catalog = wpmmcc_runtime_mgr::list_runtime_catalog(
+                    &runtimes_dir,
+                    &self.profile.bin_dir,
+                    Some(&mirrors_override),
+                );
+                ok_json(
+                    command_id,
+                    None,
+                    &serde_json::json!({ "runtimes": catalog }),
+                    vec![],
+                    started,
+                )
+            }
+            CommandRequest::RuntimeInstall {
+                tool_id,
+                preset,
+                source_url,
+                expected_sha256,
+                offline_archive,
+                version,
+            } => {
+                let _storage_guard = self.storage_runtime_lock.lock().await;
+                let mirrors_override = self.profile.mirrors_override_path();
+                let runtimes_dir = self.profile.effective_runtimes_dir();
+                return match wpmmcc_runtime_mgr::install_managed_runtime_with_version(
+                    tool_id,
+                    &runtimes_dir,
+                    &self.profile.bin_dir,
+                    preset,
+                    source_url.as_deref(),
+                    expected_sha256.as_deref(),
+                    offline_archive.as_deref().map(Path::new),
+                    Some(&mirrors_override),
+                    version.as_deref(),
+                )
+                .await
+                {
+                    Ok(rep) => {
+                        self.invalidate_hw_cache();
+                        self.emit("runtime.installed", None, &rep.tool_id);
+                        ok_json(command_id, None, &rep, vec![], started)
+                    }
+                    Err(err) => CommandEnvelope::failure(
+                        command_id,
+                        None,
+                        CommandError {
+                            code: ErrorCode::EnvUnavailable,
+                            message: err.to_string(),
+                            hint: "请检查网络镜像预设或提供有效离线 .tar.gz 安装包路径与 SHA256。".to_string(),
+                            retryable: true,
+                            trace_id: None,
+                        },
+                        meta_elapsed(started),
+                    ),
+                };
+            }
+            CommandRequest::HwDockerAssist {
+                execute,
+                action,
+                preset,
+                memory_mb,
+                cpus,
+            } => {
+                return self
+                    .handle_hw_docker_assist(DockerAssistParams {
+                        command_id,
+                        execute: *execute,
+                        action,
+                        preset,
+                        memory_mb: *memory_mb,
+                        cpus: *cpus,
+                        started,
+                    })
+                    .await;
+            }
+            CommandRequest::HwSetupCheck { probe_mirrors } => {
+                let hw = self.collect_hardware_report_fresh();
+                let runtimes_dir = self.profile.effective_runtimes_dir();
+                let daemon_mirrors_candidate =
+                    runtimes_dir.join("docker").join("daemon-mirrors.json");
+                let daemon_mirrors_path = daemon_mirrors_candidate
+                    .is_file()
+                    .then_some(daemon_mirrors_candidate.as_path());
+                let adapters = self.handle_agent_scan(None).await;
+                let installed_agents: Vec<String> = adapters
+                    .into_iter()
+                    .filter(|a| a.status == "connected_healthy")
+                    .map(|a| a.name)
+                    .collect();
+                let mut report = wpmmcc_hw_advisor::collect_setup_check_from_hardware(
+                    &hw,
+                    &runtimes_dir,
+                    self.profile.has_storage_override(),
+                    daemon_mirrors_path,
+                    installed_agents,
+                );
+                if *probe_mirrors {
+                    let mirrors_override = self.profile.mirrors_override_path();
+                    let active_preset = self.profile.effective_mirror_preset();
+                    let race = wpmmcc_runtime_mgr::race_default_mirrors(
+                        &active_preset,
+                        Some(&mirrors_override),
+                    )
+                    .await;
+                    self.refresh_mirror_managed_configs(&active_preset);
+                    report.mirror_probe_checked = true;
+                    report.mirror_reachable = Some(race.winner_url.is_some());
+                    report.mirror_best_url = race.winner_url.clone();
+                    if let Some(m_item) = report.checks.iter_mut().find(|c| c.id == "mirrors") {
+                        let failed_layers: Vec<&str> = race
+                            .layer_summary
+                            .iter()
+                            .filter_map(|(k, ok)| (!*ok).then_some(k.as_str()))
+                            .collect();
+                        let layer_badge = if race.layer_summary.is_empty() {
+                            String::new()
+                        } else {
+                            let summary_parts: Vec<String> = race
+                                .layer_summary
+                                .iter()
+                                .map(|(k, ok)| format!("{k}:{}", if *ok { "✓" } else { "✗" }))
+                                .collect();
+                            format!(" [{}]", summary_parts.join(" "))
+                        };
+                        if let Some(winner) = race.winner_url.as_deref() {
+                            let container_blocked =
+                                race.layer_summary.get("containers") == Some(&false);
+                            if report.daemon_mirrors_configured && !container_blocked {
+                                m_item.status = "pass".to_string();
+                                m_item.summary = if failed_layers.is_empty() {
+                                    format!(
+                                        "镜像加速配置已生效且多层实测连通正常：{}（{} ms）{layer_badge}",
+                                        winner, race.latency_ms
+                                    )
+                                } else {
+                                    format!(
+                                        "本机镜像加速已配置，部分分层异常（{}），最优可达节点：{}（{} ms）{layer_badge}",
+                                        failed_layers.join(", "),
+                                        winner,
+                                        race.latency_ms
+                                    )
+                                };
+                            } else if container_blocked {
+                                m_item.status = "warn".to_string();
+                                m_item.summary = format!(
+                                    "包管理源可达（{} · {} ms），但容器镜像加速节点均不可达，请检查代理或切换镜像预设{layer_badge}",
+                                    winner, race.latency_ms
+                                );
+                            } else {
+                                m_item.status = "warn".to_string();
+                                m_item.summary = format!(
+                                    "公共镜像源连通正常（{} · {} ms），建议写入本机 Docker daemon 配置{layer_badge}",
+                                    winner, race.latency_ms
+                                );
+                            }
+                        } else {
+                            m_item.status = "warn".to_string();
+                            m_item.summary = format!(
+                                "镜像加速源连通测速未返回可达节点（可离线使用或检查代理网络）{layer_badge}"
+                            );
+                        }
+                    }
+                    report.overall_status = if report.checks.iter().all(|c| c.status == "pass") {
+                        "ready".to_string()
+                    } else {
+                        "needs_attention".to_string()
+                    };
+                }
+                ok_json(command_id, None, &report, vec![], started)
+            }
+            CommandRequest::HostProfileGet => {
+                return match self.build_host_profile_report().await {
+                    Ok(report) => ok_json(command_id, None, &report, vec![], started),
+                    Err(err) => CommandEnvelope::failure(command_id, None, err, meta_elapsed(started)),
+                };
+            }
+            CommandRequest::HostFitPolicyGet => {
+                let hw = self.get_cached_hardware_report();
+                match fit_engine::load_effective(&self.profile.data_dir, &hw) {
+                    Ok(policy) => ok_json(command_id, None, &policy, vec![], started),
+                    Err(err) => CommandEnvelope::failure(command_id, None, err, meta_elapsed(started)),
+                }
+            }
+            CommandRequest::HostFitPolicySet {
+                overrides,
+                reset_to_recommended,
+            } => {
+                let hw = self.collect_hardware_report_fresh();
+                match fit_engine::save_overrides(
+                    &self.profile.data_dir,
+                    &hw,
+                    overrides.clone(),
+                    *reset_to_recommended,
+                ) {
+                    Ok(policy) => {
+                        self.emit("host.fit.policy.set", None, &policy.schema_version);
+                        ok_json(command_id, None, &policy, vec![], started)
+                    }
+                    Err(err) => CommandEnvelope::failure(command_id, None, err, meta_elapsed(started)),
+                }
+            }
+            CommandRequest::HostFitEvaluate {
+                intent,
+                requirements,
+                force,
+            } => {
+                let exclude_project_id = if *intent == FitIntent::EnvUp {
+                    project_dir
+                        .and_then(sandbox::find_project_root)
+                        .and_then(|root| load_project(&root).ok())
+                        .map(|p| p.project_id)
+                } else {
+                    None
+                };
+                return match self
+                    .evaluate_host_fit(
+                        *intent,
+                        requirements.clone(),
+                        *force,
+                        exclude_project_id.as_deref(),
+                    )
+                    .await
+                {
+                    Ok(decision) => ok_json(command_id, None, &decision, vec![], started),
+                    Err(err) => CommandEnvelope::failure(command_id, None, err, meta_elapsed(started)),
+                };
+            }
+            CommandRequest::SkillCatalog => {
+                if let Some(cached) = self.load_cached_official_catalog() {
+                    let synced_skills: Vec<wpmmcc_protocol::OfficialSkillItemDto> = cached
+                        .skill_items
+                        .into_iter()
+                        .filter(|s| {
+                            s.can_publish
+                                && (s.kind.is_empty()
+                                    || s.kind.eq_ignore_ascii_case("skill_md")
+                                    || s.kind.eq_ignore_ascii_case("skill"))
+                        })
+                        .map(|s| wpmmcc_protocol::OfficialSkillItemDto {
+                            id: if s.slug.trim().is_empty() {
+                                s.id.clone()
+                            } else {
+                                s.slug.clone()
+                            },
+                            name: s.name,
+                            version: if s.version.trim().is_empty() {
+                                "1.0.0".to_string()
+                            } else {
+                                s.version
+                            },
+                            category: if s.primary_category.trim().is_empty() {
+                                s.category_id
+                            } else {
+                                s.primary_category
+                            },
+                            description: s.description,
+                            compatibility: "agentskills.io".to_string(),
+                            platforms: vec!["macos".into(), "linux".into(), "windows".into()],
+                            requires_agents: s.compatible_agents,
+                            min_ram_mb: 0,
+                            when_to_use: String::new(),
+                            mcp_tools: Vec::new(),
+                            verify_checklist: Vec::new(),
+                        })
+                        .collect();
+                    if !synced_skills.is_empty() {
+                        let dto = wpmmcc_protocol::OfficialSkillCatalogDto {
+                            schema_version: "1.0".to_string(),
+                            skills: synced_skills,
+                        };
+                        return ok_json(command_id, None, &dto, vec![], started);
+                    }
+                }
+                match official_skills::load_catalog() {
+                    Ok(cat) => ok_json(command_id, None, &cat, vec![], started),
+                    Err(err) => CommandEnvelope::failure(command_id, None, err, meta_elapsed(started)),
+                }
+            }
+            CommandRequest::SkillImport {
+                skill_id,
+                scope,
+                project_dir,
+                force,
+            } => {
+                return match self
+                    .handle_skill_import(skill_id, scope, project_dir.as_deref(), *force)
+                    .await
+                {
+                    Ok(rep) => ok_json(command_id, None, &rep, vec![], started),
+                    Err(err) => CommandEnvelope::failure(command_id, None, err, meta_elapsed(started)),
+                };
+            }
+            _ => unreachable!(),
+            }
+        })
+    }
+
+    #[inline(never)]
+    fn dispatch_global_group_containers<'a>(
+        &'a self,
+        req: &'a CommandRequest,
+        started: Instant,
+        command_id: &'static str,
+        operation_id: Option<&'a str>,
+        cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = CommandEnvelope<serde_json::Value>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            match req {
+            CommandRequest::ContainerImagesList => {
+                let extra_dirs = self.extra_bin_dirs();
+                let report = wpmmcc_env_providers::list_docker_images(&extra_dirs).await;
+                ok_json(command_id, None, &report, vec![], started)
+            }
+            CommandRequest::ContainerImagesPrune { execute } => {
+                let extra_dirs = self.extra_bin_dirs();
+                let _storage_guard = if *execute {
+                    Some(self.storage_runtime_lock.lock().await)
+                } else {
+                    None
+                };
+                // REQ-38: Collect managed container images so prune preview explicitly preserves all
+                // images referenced by existing projects or containers by default.
+                let mut protected_refs: Vec<String> = Vec::new();
+                let containers_file = self.profile.data_dir.join("managed-containers.json");
+                if let Ok(raw) = fs::read_to_string(&containers_file)
+                    && let Ok(records) = serde_json::from_str::<Vec<serde_json::Value>>(&raw)
+                {
+                    for rec in records {
+                        if let Some(img) = rec.get("image").and_then(|v| v.as_str())
+                            && !img.trim().is_empty()
+                        {
+                            protected_refs.push(img.trim().to_string());
+                        }
+                    }
+                }
+                return match wpmmcc_env_providers::image_manager::preview_and_prune_images_with_refs(
+                    &extra_dirs,
+                    &BTreeMap::new(),
+                    &protected_refs,
+                    *execute,
+                )
+                .await
+                {
+                    Ok(rep) => {
+                        if *execute && rep.ok {
+                            self.emit("container.images.pruned", None, &rep.summary);
+                        }
+                        ok_json(command_id, None, &rep, vec![], started)
+                    }
+                    Err(err) => CommandEnvelope::failure(
+                        command_id,
+                        None,
+                        env_err_to_cmd_err(err),
+                        meta_elapsed(started),
+                    ),
+                };
+            }
+            CommandRequest::ContainerImagePreflight {
+                image_ref,
+                platform,
+                expected_digest,
+                registry_base_url,
+                registry_username,
+                registry_secret,
+            } => {
+                let cred = build_registry_cred(registry_username.as_deref(), registry_secret.as_deref());
+                let pf_req = wpmmcc_env_providers::image_manager::ImagePreflightRequest {
+                    image_ref: image_ref.clone(),
+                    target_platform: platform.clone(),
+                    expected_digest: expected_digest.clone(),
+                    registry_base_url_override: registry_base_url.clone(),
+                    credential: cred,
+                    storage_path: Some(self.profile.data_dir.clone()),
+                    ..Default::default()
+                };
+                return match wpmmcc_env_providers::image_manager::preflight_image_pull(&pf_req).await {
+                    Ok(rep) => ok_json(command_id, None, &rep, vec![], started),
+                    Err(err) => CommandEnvelope::failure(
+                        command_id,
+                        None,
+                        env_err_to_cmd_err(err),
+                        meta_elapsed(started),
+                    ),
+                };
+            }
+            CommandRequest::ContainerImagePull {
+                image_ref,
+                platform,
+                expected_digest,
+                registry_base_url,
+                registry_username,
+                registry_secret,
+                skip_preflight,
+            } => {
+                let cred = build_registry_cred(registry_username.as_deref(), registry_secret.as_deref());
+                let mut eff_digest = expected_digest
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                if !*skip_preflight {
+                    let pf_req = wpmmcc_env_providers::image_manager::ImagePreflightRequest {
+                        image_ref: image_ref.clone(),
+                        target_platform: platform.clone(),
+                        expected_digest: eff_digest.clone(),
+                        registry_base_url_override: registry_base_url.clone(),
+                        credential: cred.clone(),
+                        storage_path: Some(self.profile.data_dir.clone()),
+                        ..Default::default()
+                    };
+                    match wpmmcc_env_providers::image_manager::preflight_image_pull(&pf_req).await {
+                        Ok(pf) => {
+                            if !pf.ok {
+                                let code = match pf.failure_code.as_deref() {
+                                    Some(fc)
+                                        if fc.contains("rate_limited")
+                                            || fc.contains("unreachable")
+                                            || fc.contains("unauthorized")
+                                            || fc.contains("forbidden")
+                                            || matches!(
+                                                fc,
+                                                "RATE_LIMITED" | "REGISTRY_UNREACHABLE" | "AUTH_FAILED"
+                                            ) =>
+                                    {
+                                        ErrorCode::EnvUnavailable
+                                    }
+                                    _ => ErrorCode::InvalidParams,
+                                };
+                                let msg = pf
+                                    .failure_reason
+                                    .unwrap_or_else(|| "镜像预检未通过，已拒绝拉取".to_string());
+                                return CommandEnvelope::failure(
+                                    command_id,
+                                    None,
+                                    CommandError {
+                                        code,
+                                        message: wpmmcc_env_providers::image_manager::scrub_registry_text(
+                                            &msg,
+                                            cred.as_ref(),
+                                        ),
+                                        hint: "请检查镜像平台兼容性、磁盘空间、私库凭据或摘要一致性后重试。".to_string(),
+                                        retryable: matches!(code, ErrorCode::EnvUnavailable),
+                                        trace_id: None,
+                                    },
+                                    meta_elapsed(started),
+                                );
+                            }
+                            if eff_digest.is_none() {
+                                eff_digest = pf.resolved_digest;
+                            }
+                        }
+                        Err(err) => {
+                            return CommandEnvelope::failure(
+                                command_id,
+                                None,
+                                env_err_to_cmd_err(err),
+                                meta_elapsed(started),
+                            );
+                        }
+                    }
+                }
+
+                let extra_dirs = self.extra_bin_dirs();
+                let scoped_env = wpmmcc_env_providers::image_manager::build_docker_scoped_env(
+                    &extra_dirs,
+                    &BTreeMap::new(),
+                );
+                let Some(engine_bin) =
+                    wpmmcc_env_providers::process_mgr::detect_binary_in_path("docker", &scoped_env)
+                        .or_else(|| {
+                            wpmmcc_env_providers::process_mgr::detect_binary_in_path(
+                                "podman",
+                                &scoped_env,
+                            )
+                        })
+                else {
+                    return CommandEnvelope::failure(
+                        command_id,
+                        None,
+                        CommandError {
+                            code: ErrorCode::EnvUnavailable,
+                            message: "未检测到 Docker 或 Podman CLI，无法拉取容器镜像".to_string(),
+                            hint: "请先安装并启动 Docker 或 Podman 引擎后重试。".to_string(),
+                            retryable: true,
+                            trace_id: None,
+                        },
+                        meta_elapsed(started),
+                    );
+                };
+
+                let op_key = operation_id
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| format!("pull_{}", Uuid::new_v4().simple()));
+                let local_cancel_registered = cancel_rx.is_none();
+                let effective_cancel_rx = match cancel_rx {
+                    Some(rx) => Some(rx),
+                    None => Some(self.register_cancellation(&op_key)),
+                };
+                self.record_image_pull_state(
+                    &op_key,
+                    image_ref,
+                    serde_json::json!({
+                        "operation_id": op_key,
+                        "image": image_ref,
+                        "status": "pulling",
+                        "events_count": 0,
+                        "latest_event": serde_json::Value::Null,
+                    }),
+                );
+
+                let ctx = wpmmcc_env_providers::EnvContext {
+                    project_id: "global-image-pull".to_string(),
+                    project_root: self.profile.data_dir.clone(),
+                    scoped_env,
+                    allocated_ports: BTreeMap::new(),
+                    explicit_env_keys: BTreeSet::new(),
+                };
+                let mut ev_count = 0usize;
+                let pull_res = wpmmcc_env_providers::image_manager::pull_image_with_progress_and_cancel(
+                    &engine_bin,
+                    &ctx,
+                    image_ref,
+                    platform.as_deref(),
+                    eff_digest.as_deref(),
+                    cred.as_ref(),
+                    effective_cancel_rx,
+                    |ev| {
+                        ev_count += 1;
+                        let payload = serde_json::json!({
+                            "operation_id": op_key,
+                            "image": image_ref,
+                            "status": "pulling",
+                            "events_count": ev_count,
+                            "latest_event": ev,
+                        });
+                        self.record_image_pull_state(&op_key, image_ref, payload.clone());
+                        let _ = self.emit_scoped(
+                            "container.image.pull.progress",
+                            None,
+                            None,
+                            Some(&op_key),
+                            payload,
+                        );
+                    },
+                )
+                .await;
+                if local_cancel_registered {
+                    self.unregister_cancellation(&op_key);
+                }
+
+                match pull_res {
+                    Ok(rep) => {
+                        let final_state = serde_json::json!({
+                            "operation_id": op_key,
+                            "image": rep.image,
+                            "status": rep.status,
+                            "verified_digest": rep.verified_digest,
+                            "observed_platform": rep.observed_platform,
+                            "events_count": rep.events.len(),
+                            "latest_event": rep.events.last(),
+                            "verified_at": rep.verified_at,
+                        });
+                        self.record_image_pull_state(&op_key, image_ref, final_state);
+                        ok_json(command_id, None, &rep, vec![], started)
+                    }
+                    Err(err) => {
+                        let st_str = if matches!(err, wpmmcc_env_providers::EnvError::Cancelled(_)) {
+                            "cancelled"
+                        } else {
+                            "failed"
+                        };
+                        let err_msg = wpmmcc_env_providers::image_manager::scrub_registry_text(
+                            &err.to_string(),
+                            cred.as_ref(),
+                        );
+                        self.record_image_pull_state(
+                            &op_key,
+                            image_ref,
+                            serde_json::json!({
+                                "operation_id": op_key,
+                                "image": image_ref,
+                                "status": st_str,
+                                "error": err_msg,
+                            }),
+                        );
+                        CommandEnvelope::failure(
+                            command_id,
+                            None,
+                            env_err_to_cmd_err(err),
+                            meta_elapsed(started),
+                        )
+                    }
+                }
+            }
+            CommandRequest::ContainerImagePullStatus {
+                operation_id: q_op,
+                image_ref: q_img,
+            } => {
+                let guard = self
+                    .image_pull_states
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let state = q_op
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .and_then(|k| guard.get(k).cloned())
+                    .or_else(|| {
+                        q_img
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                            .and_then(|k| guard.get(&format!("img:{k}")).cloned())
+                    });
+                let recent: Vec<serde_json::Value> = guard
+                    .iter()
+                    .filter(|(k, _)| !k.starts_with("img:"))
+                    .map(|(_, v)| v.clone())
+                    .collect();
+                ok_json(
+                    command_id,
+                    None,
+                    &serde_json::json!({ "pull": state, "pulls": recent }),
+                    vec![],
+                    started,
+                )
+            }
+            CommandRequest::ContainerImagePullCancel {
+                operation_id: target_op,
+            } => {
+                let clean_op = target_op.trim();
+                let mut cancelled = if clean_op.is_empty() {
+                    false
+                } else {
+                    self.trigger_cancellation(clean_op)
+                };
+                if !cancelled && !clean_op.is_empty() {
+                    let mapped_op = {
+                        let guard = self
+                            .image_pull_states
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        guard
+                            .get(&format!("img:{clean_op}"))
+                            .or_else(|| guard.get(clean_op))
+                            .and_then(|v| v.get("operation_id"))
+                            .and_then(|v| v.as_str())
+                            .map(ToString::to_string)
+                    };
+                    if let Some(op_id) = mapped_op {
+                        cancelled = self.trigger_cancellation(&op_id);
+                    }
+                }
+                ok_json(
+                    command_id,
+                    None,
+                    &serde_json::json!({
+                        "ok": true,
+                        "operation_id": clean_op,
+                        "cancelled": cancelled,
+                    }),
+                    vec![],
+                    started,
+                )
+            }
+                _ => unreachable!(),
+            }
+        })
+    }
+
+    #[inline(never)]
+    fn dispatch_global_group_4<'a>(
+        &'a self,
+        project_dir: Option<&'a Path>,
+        req: &'a CommandRequest,
+        started: Instant,
+        command_id: &'static str,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = CommandEnvelope<serde_json::Value>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            let _ = project_dir;
+            match req {
+            CommandRequest::ContainerCapabilitiesList => {
+                let catalog_override = self.profile.resolve_registry_asset("capability-catalog.json");
+                match wpmmcc_runtime_mgr::load_capability_catalog(Some(&catalog_override)) {
+                    Ok(cat) => {
+                        let report = CapabilityCatalogReport {
+                            schema_version: cat.schema_version,
+                            updated_at: cat.updated_at,
+                            capabilities: cat.capabilities,
+                            archetypes: list_archetype_presets(),
+                        };
+                        ok_json(command_id, None, &report, vec![], started)
+                    }
+                    Err(e) => CommandEnvelope::failure(
+                        command_id,
+                        None,
+                        internal_err(&format!("加载能力镜像目录失败: {e}")),
+                        meta_elapsed(started),
+                    ),
+                }
+            }
+            CommandRequest::ContainerRulesSynthesize { input } => {
+                let mut clean_input = input.clone();
+                match validate_global_scan_dir(&clean_input.scan_dir) {
+                    Ok(Some(canon)) => {
+                        clean_input.scan_dir = Some(canon.to_string_lossy().to_string());
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        return CommandEnvelope::failure(command_id, None, e, meta_elapsed(started));
+                    }
+                }
+                let reg_dir = self.profile.effective_registry_dir();
+                let hw_report = self.get_cached_hardware_report();
+                match SmartContainerRuleEngine::synthesize_with_report(
+                    &clean_input,
+                    &hw_report,
+                    Some(&reg_dir),
+                ) {
+                    Ok(plan) => {
+                        let advisories = container_advisories_to_warnings(&plan.advisories);
+                        ok_json(command_id, None, &plan, advisories, started)
+                    }
+                    Err(e) => CommandEnvelope::failure(
+                        command_id,
+                        None,
+                        pm_err_to_cmd_err(e),
+                        meta_elapsed(started),
+                    ),
+                }
+            }
+            CommandRequest::ProjectSmartInit {
+                dir,
+                input,
+                overwrite,
+            } => {
+                self.handle_project_smart_init(dir, input, *overwrite, started)
+            }
+            CommandRequest::TemplateCatalogOfficial => {
+                let templates = list_official_templates();
+                ok_json(
+                    command_id,
+                    None,
+                    &serde_json::json!({ "templates": templates }),
+                    vec![],
+                    started,
+                )
+            }
+            CommandRequest::TemplateInstantiateOfficial {
+                template_id,
+                dest_dir,
+                project_name,
+                overwrite,
+            } => {
+                // PERF-05: official instantiate is archive-heavy — run on blocking pool.
+                let template_id = template_id.clone();
+                let dest_dir = PathBuf::from(dest_dir);
+                let project_name = project_name.clone();
+                let overwrite = *overwrite;
+                let inst_result = perf05_spawn_blocking(move || {
+                    instantiate_official_template_with_options(
+                        &template_id,
+                        &dest_dir,
+                        &project_name,
+                        overwrite,
+                    )
+                })
+                .await;
+                match inst_result {
+                    Ok(Ok(rep)) => {
+                        let dest = PathBuf::from(&rep.project_dir);
+                        let _ = ensure_wpmmcc_dev_gitignore(&dest);
+                        self.echo_suppressor.mark_self_write(&dest);
+                        if let Ok(recipe) = load_workspace_recipe(&dest) {
+                            for svc in &recipe.services {
+                                let _ = self.index.allocate_port_with_hint(
+                                    &rep.project.project_id,
+                                    &svc.id,
+                                    svc.port,
+                                );
+                            }
+                        }
+                        // IMP-03: overwrite instantiate resets trust; fresh official may start trusted.
+                        // IMP-02: write final trust atomically (no trusted-then-clear).
+                        let trust_official = !overwrite;
+                        if let Err(e) = self.index.reindex_project_from_fs_with_origin(
+                            &dest,
+                            "official_template",
+                            trust_official,
+                        ) {
+                            return CommandEnvelope::failure(
+                                command_id,
+                                Some(rep.project.project_id.clone()),
+                                pm_err_to_cmd_err(e),
+                                meta_elapsed(started),
+                            );
+                        }
+                        if let Err(e) = self.register_personal_project(&rep.project.project_id) {
+                            return CommandEnvelope::failure(command_id, None, e, meta_elapsed(started));
+                        }
+                        if trust_official {
+                            // Bind trust to the actual dest root (IMP-01), even on first insert.
+                            if let Err(e) = self.index.set_project_exec_trusted(
+                                &rep.project.project_id,
+                                true,
+                                Some(&dest),
+                            ) {
+                                return CommandEnvelope::failure(
+                                    command_id,
+                                    Some(rep.project.project_id.clone()),
+                                    pm_err_to_cmd_err(e),
+                                    meta_elapsed(started),
+                                );
+                            }
+                        } else if let Err(e) = self.index.set_project_exec_trusted(
+                            &rep.project.project_id,
+                            false,
+                            None,
+                        ) {
+                            // Overwrite path: force reset even if ON CONFLICT preserved prior trust.
+                            return CommandEnvelope::failure(
+                                command_id,
+                                Some(rep.project.project_id.clone()),
+                                pm_err_to_cmd_err(e),
+                                meta_elapsed(started),
+                            );
+                        }
+                        self.emit(
+                            "project.imported",
+                            Some(&rep.project.project_id),
+                            &rep.project_dir,
+                        );
+                        ok_json(
+                            command_id,
+                            Some(rep.project.project_id.clone()),
+                            &rep,
+                            vec![],
+                            started,
+                        )
+                    }
+                    Ok(Err(e)) => CommandEnvelope::failure(
+                        command_id,
+                        None,
+                        pm_err_to_cmd_err(e),
+                        meta_elapsed(started),
+                    ),
+                    Err(error) => CommandEnvelope::failure(
+                        command_id,
+                        None,
+                        CommandError {
+                            code: ErrorCode::InternalError,
+                            message: format!("官方模板实例化任务异常终止: {error}"),
+                            hint: "请重试；若持续失败，请检查本地磁盘状态。".to_string(),
+                            retryable: true,
+                            trace_id: None,
+                        },
+                        meta_elapsed(started),
+                    ),
+                }
+            }
+            CommandRequest::TemplateDemoRun { template_id } => {
+                match create_demo_run(&self.profile.data_dir, template_id) {
+                    Ok(mut created) => {
+                        let _ = ensure_wpmmcc_dev_gitignore(&created.workspace_dir);
+                        self.echo_suppressor.mark_self_write(&created.workspace_dir);
+                        // Intentionally NOT reindexed: demos are not formal projects.
+                        // Live env via EnvOrchestrator + demo-scoped EnvContext (not EnvControl —
+                        // that path would reindex / trust-grant the demo workspace).
+                        self.bring_up_demo_env(&mut created).await;
+                        let recovery = created
+                            .record
+                            .status_detail
+                            .as_deref()
+                            .filter(|_| {
+                                created.record.status == DEMO_STATUS_BLOCKED
+                                    || created.record.status == DEMO_STATUS_FAILED
+                            })
+                            .map(recovery_cta::classify_failure_detail);
+                        let stage_timeline = match created.record.status.as_str() {
+                            s if s == DEMO_STATUS_READY => {
+                                vec![
+                                    "prepare".into(),
+                                    "up".into(),
+                                    "health".into(),
+                                    "preview".into(),
+                                ]
+                            }
+                            s if s == DEMO_STATUS_STARTING => {
+                                vec!["prepare".into(), "up".into()]
+                            }
+                            _ if recovery.as_ref().is_some_and(|r| r.stage == "health") => {
+                                vec!["prepare".into(), "up".into()]
+                            }
+                            _ => vec!["prepare".into()],
+                        };
+                        let report = TemplateDemoRunReport {
+                            demo_run_id: created.record.demo_run_id.clone(),
+                            template_id: created.record.template_id.clone(),
+                            template_version: created.record.template_version.clone(),
+                            demo_root: created.demo_root.to_string_lossy().to_string(),
+                            workspace_dir: created.workspace_dir.to_string_lossy().to_string(),
+                            compose_project_name: created.record.compose_project_name.clone(),
+                            status: created.record.status.clone(),
+                            status_detail: created.record.status_detail.clone(),
+                            failure_stage: recovery.as_ref().map(|r| r.stage.clone()),
+                            recovery_action: recovery.as_ref().map(|r| r.action.clone()),
+                            recovery_hint: recovery.as_ref().map(|r| r.hint.clone()),
+                            stage_timeline,
+                            interactive_ready_path: created.record.interactive_ready_path.clone(),
+                            requires_docker: created.record.requires_docker,
+                            preview_url: created.record.preview_url.clone(),
+                            import: created.import,
+                        };
+                        let evt = match report.status.as_str() {
+                            "ready" => "template.demo.ready",
+                            "blocked" => "template.demo.blocked",
+                            "failed" => "template.demo.failed",
+                            _ => "template.demo.prepared",
+                        };
+                        self.emit(evt, Some(&report.demo_run_id), &report.demo_root);
+                        ok_json(command_id, Some(report.demo_run_id.clone()), &report, vec![], started)
+                    }
+                    Err(e) => CommandEnvelope::failure(
+                        command_id,
+                        None,
+                        pm_err_to_cmd_err(e),
+                        meta_elapsed(started),
+                    ),
+                }
+            }
+            CommandRequest::TemplateDemoList => {
+                let mut demos: Vec<TemplateDemoSummary> = list_demo_runs(&self.profile.data_dir)
+                    .into_iter()
+                    .map(|rec| TemplateDemoSummary {
+                        failure_stage: rec
+                            .status_detail
+                            .as_deref()
+                            .filter(|_| {
+                                rec.status == DEMO_STATUS_BLOCKED || rec.status == DEMO_STATUS_FAILED
+                            })
+                            .map(|detail| recovery_cta::classify_failure_detail(detail).stage),
+                        demo_run_id: rec.demo_run_id,
+                        template_id: rec.template_id,
+                        status: rec.status,
+                        status_detail: rec.status_detail,
+                        preview_url: rec.preview_url,
+                        created_at: rec.created_at,
+                    })
+                    .collect();
+                demos.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+                ok_json(command_id, None, &TemplateDemoListReport { demos }, vec![], started)
+            }
+            CommandRequest::TemplateDemoStop {
+                demo_run_id,
+                purge,
+            } => {
+                // Tear down demo-scoped env first (compose/process); never touches formal projects.
+                // On failure keep the record and files: they are the only handle left for a retry.
+                if let Err(e) = self.tear_down_demo_env(demo_run_id, *purge).await {
+                    return CommandEnvelope::failure(command_id, None, e, meta_elapsed(started));
+                }
+                match stop_demo_run(&self.profile.data_dir, demo_run_id, *purge) {
+                    Ok(stopped) => {
+                        let report = TemplateDemoStopReport {
+                            demo_run_id: stopped.demo_run_id.clone(),
+                            stopped: stopped.stopped,
+                            purged: stopped.purged,
+                            demo_root: stopped.demo_root.clone(),
+                            compose_project_name: stopped.compose_project_name.clone(),
+                        };
+                        self.emit(
+                            if report.purged {
+                                "template.demo.purged"
+                            } else {
+                                "template.demo.stopped"
+                            },
+                            Some(&report.demo_run_id),
+                            &report.demo_root,
+                        );
+                        ok_json(command_id, Some(report.demo_run_id.clone()), &report, vec![], started)
+                    }
+                    Err(e) => CommandEnvelope::failure(
+                        command_id,
+                        None,
+                        pm_err_to_cmd_err(e),
+                        meta_elapsed(started),
+                    ),
+                }
+            }
+            CommandRequest::TemplateDemoPromote {
+                demo_run_id,
+                dest_dir,
+                project_name,
+                overwrite,
+            } => {
+                match promote_demo_run(
+                    &self.profile.data_dir,
+                    demo_run_id,
+                    Path::new(dest_dir),
+                    project_name,
+                    *overwrite,
+                ) {
+                    Ok(promoted) => {
+                        let dest = PathBuf::from(&promoted.import.project_dir);
+                        let _ = ensure_wpmmcc_dev_gitignore(&dest);
+                        self.echo_suppressor.mark_self_write(&dest);
+                        if let Ok(recipe) = load_workspace_recipe(&dest) {
+                            for svc in &recipe.services {
+                                let _ = self.index.allocate_port_with_hint(
+                                    &promoted.import.project.project_id,
+                                    &svc.id,
+                                    svc.port,
+                                );
+                            }
+                        }
+                        // IMP-03: demo promote always resets trust (untrusted until human confirms).
+                        if let Err(e) = self.index.reindex_project_from_fs_with_origin(
+                            &dest,
+                            "official_template",
+                            false,
+                        ) {
+                            return CommandEnvelope::failure(
+                                command_id,
+                                Some(promoted.import.project.project_id.clone()),
+                                pm_err_to_cmd_err(e),
+                                meta_elapsed(started),
+                            );
+                        }
+                        if let Err(e) = self.register_personal_project(&promoted.import.project.project_id) {
+                            return CommandEnvelope::failure(command_id, None, e, meta_elapsed(started));
+                        }
+                        if let Err(e) = self.index.set_project_exec_trusted(
+                            &promoted.import.project.project_id,
+                            false,
+                            None,
+                        ) {
+                            return CommandEnvelope::failure(
+                                command_id,
+                                Some(promoted.import.project.project_id.clone()),
+                                pm_err_to_cmd_err(e),
+                                meta_elapsed(started),
+                            );
+                        }
+                        let report = TemplateDemoPromoteReport {
+                            demo_run_id: promoted.demo_run_id.clone(),
+                            template_id: promoted.template_id.clone(),
+                            note: promoted.note,
+                            import: promoted.import,
+                        };
+                        self.emit(
+                            "project.imported",
+                            Some(&report.import.project.project_id),
+                            &report.import.project_dir,
+                        );
+                        ok_json(
+                            command_id,
+                            Some(report.import.project.project_id.clone()),
+                            &report,
+                            vec![],
+                            started,
+                        )
+                    }
+                    Err(e) => CommandEnvelope::failure(
+                        command_id,
+                        None,
+                        pm_err_to_cmd_err(e),
+                        meta_elapsed(started),
+                    ),
+                }
+            }
+            CommandRequest::DiagnosticsExport {
+                output_path,
+                preview_only,
+                excluded_entries,
+            } => {
+                match self.handle_diagnostics_export(
+                    project_dir,
+                    output_path,
+                    *preview_only,
+                    excluded_entries,
+                ) {
+                    Ok(rep) => ok_json(command_id, None, &rep, vec![], started),
+                    Err(e) => CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
+                }
+            }
+            CommandRequest::RegistryRefresh {
+                url,
+                public_key_b64,
+            } => {
+                // REG-01: custom refresh writes into registry/custom/ so a high
+                // custom version cannot freeze subsequent official sync anti-rollback.
+                if let Err(e) = wpmmcc_runtime_mgr::signed_registry::ensure_registry_namespace_layout(
+                    &self.profile.registry_dir(),
+                ) {
+                    return CommandEnvelope::failure(
+                        command_id,
+                        None,
+                        CommandError {
+                            code: ErrorCode::InternalError,
+                            message: e.to_string(),
+                            hint: "REG-01 注册表分目录布局初始化失败。".to_string(),
+                            retryable: true,
+                            trace_id: None,
+                        },
+                        meta_elapsed(started),
+                    );
+                }
+                let reg_dir = self.profile.custom_registry_dir();
+                return match wpmmcc_runtime_mgr::signed_registry::fetch_and_apply_custom_signed_registry(
+                    &reg_dir,
+                    url,
+                    public_key_b64,
+                )
+                .await
+                {
+                    Ok(rep) => {
+                        let preset_now = self.profile.effective_mirror_preset();
+                        self.refresh_mirror_managed_configs(&preset_now);
+                        self.emit("registry.refreshed", None, &rep.asset_kind);
+                        ok_json(command_id, None, &rep, vec![], started)
+                    }
+                        Err(err) => CommandEnvelope::failure(
+                        command_id,
+                        None,
+                        CommandError {
+                            code: ErrorCode::GuardrailSecretDetected,
+                            message: err.to_string(),
+                            hint: "请提供经过有效 Ed25519 私钥签名的 Track-B 注册表 JSON 信封。".to_string(),
+                            retryable: false,
+                            trace_id: None,
+                        },
+                        meta_elapsed(started),
+                    ),
+                };
+            }
+            CommandRequest::RegistrySyncOfficial { api_base_url, force } => {
+                let raw_base = api_base_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .or_else(|| {
+                        std::env::var("WPMMCC_OFFICIAL_CLOUD_API_URL")
+                            .ok()
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                    })
+                    .unwrap_or_else(|| OFFICIAL_CLOUD_API_BASE_URL.to_string());
+                let allow_custom =
+                    std::env::var("WPMMCC_REGISTRY_SYNC_ALLOW_CUSTOM").ok().as_deref() == Some("1");
+                let validated_base = match validate_cloud_api_url(&raw_base, allow_custom) {
+                    Ok(u) => u,
+                    Err(e) => {
+                        return CommandEnvelope::failure(command_id, None, e, meta_elapsed(started));
+                    }
+                };
+                let pinned_pubkey = resolve_official_track_b_pubkey();
+                // REG-01: adopt legacy flat → official/ before sync so state is not split.
+                if let Err(e) = wpmmcc_runtime_mgr::signed_registry::ensure_registry_namespace_layout(
+                    &self.profile.registry_dir(),
+                ) {
+                    return CommandEnvelope::failure(
+                        command_id,
+                        None,
+                        CommandError {
+                            code: ErrorCode::InternalError,
+                            message: e.to_string(),
+                            hint: "REG-01 注册表分目录布局初始化失败。".to_string(),
+                            retryable: true,
+                            trace_id: None,
+                        },
+                        meta_elapsed(started),
+                    );
+                }
+                let reg_dir = self.profile.official_registry_dir();
+                return match wpmmcc_runtime_mgr::signed_registry::sync_official_registry_bundle_with_trace(
+                    &reg_dir,
+                    &validated_base,
+                    &pinned_pubkey,
+                    *force,
+                    trace_ctx::current_trace_id().as_deref(),
+                )
+                .await
+                {
+                    Ok(rep) => {
+                        let _ = self
+                            .sync_official_curated_catalog(Some(&validated_base), *force)
+                            .await;
+                        if !rep.updated_assets.is_empty() {
+                            let preset_now = self.profile.effective_mirror_preset();
+                            self.refresh_mirror_managed_configs(&preset_now);
+                            let kinds: Vec<&str> = rep
+                                .updated_assets
+                                .iter()
+                                .map(|a| a.asset_kind.as_str())
+                                .collect();
+                            self.emit("registry.refreshed", None, kinds.join(","));
+                        }
+                        ok_json(command_id, None, &rep, vec![], started)
+                    }
+                    Err(err) => CommandEnvelope::failure(
+                        command_id,
+                        None,
+                        CommandError {
+                            code: ErrorCode::GuardrailSecretDetected,
+                            message: err.to_string(),
+                            hint: "同步官方 Track-B 注册表清单失败，请检查网络连接与 Ed25519 公钥钉扎配置。".to_string(),
+                            retryable: true,
+                            trace_id: None,
+                        },
+                        meta_elapsed(started),
+                    ),
+                };
+            }
+            CommandRequest::MirrorPresetGet => {
+                let preset = self.profile.effective_mirror_preset();
+                let mirrors_override = self.profile.mirrors_override_path();
+                let (effective_region, _) = wpmmcc_runtime_mgr::resolve_effective_region_with_source(
+                    &preset,
+                    Some(&mirrors_override),
+                );
+                let state = MirrorPresetState {
+                    effective_china_mainland:
+                        wpmmcc_runtime_mgr::effective_is_china_mainland_with_override(
+                            &preset,
+                            Some(&mirrors_override),
+                        ),
+                    effective_region: Some(effective_region),
+                    preset,
+                };
+                ok_json(command_id, None, &state, vec![], started)
+            }
+            CommandRequest::SettingsProjectsDirGet => {
+                let state = SettingsProjectsDirState {
+                    default_projects_dir: self
+                        .profile
+                        .effective_projects_dir()
+                        .to_string_lossy()
+                        .to_string(),
+                    previous_default_projects_dir: None,
+                    relocates_existing_projects: false,
+                    applies_to: "new_projects_only".to_string(),
+                };
+                ok_json(command_id, None, &state, vec![], started)
+            }
+            CommandRequest::SettingsProjectsDirSet { dir } => {
+                let (previous, next) = match self.profile.set_default_projects_dir(dir) {
+                    Ok(pair) => pair,
+                    Err(msg) => {
+                        return CommandEnvelope::failure(
+                            command_id,
+                            None,
+                            invalid_params(&msg),
+                            meta_elapsed(started),
+                        );
+                    }
+                };
+                let state = SettingsProjectsDirState {
+                    default_projects_dir: next.to_string_lossy().to_string(),
+                    previous_default_projects_dir: Some(previous.to_string_lossy().to_string()),
+                    relocates_existing_projects: false,
+                    applies_to: "new_projects_only".to_string(),
+                };
+                self.emit("settings.projects_dir.set", None, &state.default_projects_dir);
+                ok_json(command_id, None, &state, vec![], started)
+            }
+            CommandRequest::EnvContrastBuild {
+                left,
+                right,
+                task_label,
+            } => {
+                let to_side = |s: &wpmmcc_protocol::EnvContrastSideInput| EnvContrastSide {
+                    env_id: s.env_id.clone(),
+                    label: if s.label.trim().is_empty() {
+                        s.env_id.clone()
+                    } else {
+                        s.label.clone()
+                    },
+                    status: s.status.clone(),
+                    preview_url: s.preview_url.clone(),
+                    image_refs: s.image_refs.clone(),
+                    notes_excerpt: s.notes_excerpt.clone(),
+                };
+                match build_env_contrast(EnvContrastRequest {
+                    left: to_side(left),
+                    right: to_side(right),
+                    task_label: task_label.clone(),
+                }) {
+                    Ok(report) => {
+                        let dto = EnvContrastReportDto {
+                            task_label: report.task_label,
+                            left_env_id: report.left_env_id,
+                            right_env_id: report.right_env_id,
+                            left_status: report.left_status,
+                            right_status: report.right_status,
+                            diffs: report
+                                .diffs
+                                .into_iter()
+                                .map(|d| EnvContrastFieldDiffDto {
+                                    field: d.field,
+                                    left: d.left,
+                                    right: d.right,
+                                })
+                                .collect(),
+                            has_material_diff: report.has_material_diff,
+                        };
+                        ok_json(command_id, None, &dto, vec![], started)
+                    }
+                    Err(e) => CommandEnvelope::failure(
+                        command_id,
+                        None,
+                        pm_err_to_cmd_err(e),
+                        meta_elapsed(started),
+                    ),
+                }
+            }
+            CommandRequest::EnvManagedBind {
+                env_project_id,
+                project_id,
+                worktree_id,
+                canonical_root_path,
+                compose_project_name,
+                lease_namespace,
+            } => {
+                let normalized_root = fs::canonicalize(canonical_root_path.trim())
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_else(|_| canonical_root_path.clone());
+                match bind_managed_environment(
+                    &self.index,
+                    ManagedEnvBindRequest {
+                        env_project_id: env_project_id.clone(),
+                        project_id: project_id.clone(),
+                        worktree_id: worktree_id.clone(),
+                        canonical_root_path: normalized_root,
+                        compose_project_name: compose_project_name.clone(),
+                        lease_namespace: lease_namespace.clone(),
+                        updated_at_ms: Utc::now().timestamp_millis(),
+                    },
+                ) {
+                    Ok(bind) => {
+                        let report = ManagedEnvBindReport {
+                            env_project_id: bind.record.env_project_id.clone(),
+                            project_id: bind.record.project_id.clone(),
+                            worktree_id: bind.record.worktree_id.clone(),
+                            canonical_root_path: bind.record.canonical_root_path.clone(),
+                            compose_project_name: bind.record.compose_project_name.clone(),
+                            lease_namespace: bind.record.lease_namespace.clone(),
+                            updated_at_ms: bind.record.updated_at_ms,
+                            ownership_transferred: bind.ownership_transferred,
+                            volumes_migrated: bind.volumes_migrated,
+                        };
+                        self.emit(
+                            "env.managed.bind",
+                            Some(&report.project_id),
+                            &report.env_project_id,
+                        );
+                        ok_json(
+                            command_id,
+                            Some(report.project_id.clone()),
+                            &report,
+                            vec![],
+                            started,
+                        )
+                    }
+                    Err(e) => CommandEnvelope::failure(
+                        command_id,
+                        None,
+                        pm_err_to_cmd_err(e),
+                        meta_elapsed(started),
+                    ),
+                }
+            }
+            CommandRequest::EnvManagedUnbind {
+                env_project_id,
+                require_stopped,
+                retain_running,
+                delete_volumes,
+            } => {
+                let runtime_is_running = match self
+                    .probe_managed_env_runtime_running(env_project_id)
+                    .await
+                {
+                    Ok(running) => running,
+                    Err(e) => {
+                        return CommandEnvelope::failure(
+                            command_id,
+                            None,
+                            e,
+                            meta_elapsed(started),
+                        );
+                    }
+                };
+                match unbind_managed_environment(
+                    &self.index,
+                    env_project_id,
+                    ManagedEnvUnbindOptions {
+                        require_stopped: *require_stopped,
+                        retain_running: *retain_running,
+                        delete_volumes: *delete_volumes,
+                    },
+                    runtime_is_running,
+                ) {
+                    Ok(unbind) => {
+                        let report = ManagedEnvUnbindReport {
+                            env_project_id: unbind.env_project_id.clone(),
+                            removed: unbind.removed,
+                            ownership_transferred: unbind.ownership_transferred,
+                            volumes_deleted: unbind.volumes_deleted,
+                            runtime_retained: unbind.runtime_retained,
+                        };
+                        self.emit("env.managed.unbind", None, &report.env_project_id);
+                        ok_json(command_id, None, &report, vec![], started)
+                    }
+                    Err(e) => CommandEnvelope::failure(
+                        command_id,
+                        None,
+                        pm_err_to_cmd_err(e),
+                        meta_elapsed(started),
+                    ),
+                }
+            }
+            CommandRequest::MirrorPresetSet { preset } => {
+                let clean = preset.trim().to_ascii_lowercase();
+                if !matches!(
+                    clean.as_str(),
+                    "auto"
+                        | "china_mainland"
+                        | "cn"
+                        | "ap_east"
+                        | "asia"
+                        | "apac"
+                        | "eu_west"
+                        | "eu"
+                        | "europe"
+                        | "na_global"
+                        | "na"
+                        | "us"
+                        | "north_america"
+                        | "global"
+                        | "official"
+                ) {
+                    return CommandEnvelope::failure(
+                        command_id,
+                        None,
+                        invalid_params(&format!(
+                            "未知网络镜像预设 `{}`，允许值为 auto / china_mainland / ap_east / eu_west / na_global / global",
+                            preset.trim()
+                        )),
+                        meta_elapsed(started),
+                    );
+                }
+                let saved = match self.profile.set_mirror_preset(&clean) {
+                    Ok(v) => v,
+                    Err(msg) => {
+                        return CommandEnvelope::failure(
+                            command_id,
+                            None,
+                            internal_err(&msg),
+                            meta_elapsed(started),
+                        );
+                    }
+                };
+                self.refresh_mirror_managed_configs(&saved);
+                self.emit("mirror.preset_changed", None, &saved);
+                let mirrors_override = self.profile.mirrors_override_path();
+                let (effective_region, _) = wpmmcc_runtime_mgr::resolve_effective_region_with_source(
+                    &saved,
+                    Some(&mirrors_override),
+                );
+                let state = MirrorPresetState {
+                    effective_china_mainland:
+                        wpmmcc_runtime_mgr::effective_is_china_mainland_with_override(
+                            &saved,
+                            Some(&mirrors_override),
+                        ),
+                    effective_region: Some(effective_region),
+                    preset: saved,
+                };
+                ok_json(command_id, None, &state, vec![], started)
+            }
+            CommandRequest::MirrorRouteStatus { probe } => {
+                let mirrors_override = self.profile.mirrors_override_path();
+                let preset = self.profile.effective_mirror_preset();
+                if *probe {
+                    let _ =
+                        wpmmcc_runtime_mgr::race_default_mirrors(&preset, Some(&mirrors_override))
+                            .await;
+                    self.refresh_mirror_managed_configs(&preset);
+                }
+                let report = wpmmcc_runtime_mgr::build_mirror_route_status_report(
+                    &preset,
+                    Some(&mirrors_override),
+                    *probe,
+                );
+                ok_json(command_id, None, &report, vec![], started)
+            }
+            CommandRequest::MirrorResolve {
+                kind,
+                query,
+                version,
+                preset,
+                target_os,
+                target_arch,
+                cuda,
+            } => {
+                let mirrors_override = self.profile.mirrors_override_path();
+                let active_preset = preset
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| self.profile.effective_mirror_preset());
+                let req_resolve = wpmmcc_runtime_mgr::SmartResolveRequest {
+                    kind: kind.clone(),
+                    query: query.clone(),
+                    version: version.clone(),
+                    preset: active_preset,
+                    target_os: target_os.clone(),
+                    target_arch: target_arch.clone(),
+                    cuda: cuda.clone(),
+                    override_path: Some(mirrors_override),
+                };
+                return match wpmmcc_runtime_mgr::smart_resolve_mirror_resource(&req_resolve).await {
+                    Ok(rep) => ok_json(command_id, None, &rep, vec![], started),
+                    Err(err) => CommandEnvelope::failure(
+                        command_id,
+                        None,
+                        CommandError {
+                            code: ErrorCode::InvalidParams,
+                            message: err.to_string(),
+                            hint: "请检查资源类型（runtime/pypi/npm/pytorch/ollama/huggingface）、名称与版本约束。".to_string(),
+                            retryable: false,
+                            trace_id: None,
+                        },
+                        meta_elapsed(started),
+                    ),
+                };
+            }
+            CommandRequest::MirrorCompatCheck {
+                check_remote,
+                target_tool,
+                target_version,
+                preset,
+            } => {
+                let mirrors_override = self.profile.mirrors_override_path();
+                let active_preset = preset
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| self.profile.effective_mirror_preset());
+                let project_root = project_dir.and_then(|d| {
+                    sandbox::find_project_root(d).or_else(|| d.is_dir().then(|| d.to_path_buf()))
+                });
+                let hw = self.get_cached_hardware_report();
+                let report = wpmmcc_runtime_mgr::analyze_mirror_compatibility(
+                    wpmmcc_runtime_mgr::CompatCheckInput {
+                        project_dir: project_root.as_deref(),
+                        preset: &active_preset,
+                        override_path: Some(&mirrors_override),
+                        hardware: Some(&hw),
+                        target_tool: target_tool.as_deref(),
+                        target_version: target_version.as_deref(),
+                        check_remote: *check_remote,
+                    },
+                )
+                .await;
+                let scoped_id = project_root
+                    .as_deref()
+                    .and_then(|r| load_project(r).ok())
+                    .map(|p| p.project_id);
+                ok_json(command_id, scoped_id, &report, vec![], started)
+            }
+            CommandRequest::RemoteTargetList => {
+                match self.handle_remote_target_list() {
+                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
+                    Err(e) => CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
+                }
+            }
+            CommandRequest::RemoteTargetUpsert { .. } => {
+                match self.handle_remote_target_upsert(req) {
+                    Ok((data, tid)) => {
+                        self.emit("remote.target.upserted", None, &tid);
+                        ok_json(command_id, None, &data, vec![], started)
+                    }
+                    Err(e) => CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
+                }
+            }
+            CommandRequest::RemoteTargetRemove {
+                target_id,
+                purge_credentials,
+            } => {
+                match self.handle_remote_target_remove(target_id, *purge_credentials) {
+                    Ok(data) => {
+                        self.emit("remote.target.removed", None, target_id);
+                        ok_json(command_id, None, &data, vec![], started)
+                    }
+                    Err(e) => CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
+                }
+            }
+            CommandRequest::HardwareSerialList => {
+                let ports = wpmmcc_env_providers::app_hw::scan_serial_ports();
+                ok_json(
+                    command_id,
+                    None,
+                    &serde_json::json!({ "ports": ports }),
+                    vec![],
+                    started,
+                )
+            }
+            CommandRequest::HardwareSerialRead { port, max_lines } => {
+                match wpmmcc_env_providers::app_hw::read_serial_tail(
+                    port,
+                    max_lines.unwrap_or(50),
+                ) {
+                    Ok(lines) => ok_json(
+                        command_id,
+                        None,
+                        &serde_json::json!({ "port": port, "lines": lines }),
+                        vec![],
+                        started,
+                    ),
+                    Err(e) => CommandEnvelope::failure(
+                        command_id,
+                        None,
+                        invalid_params(&e.to_string()),
+                        meta_elapsed(started),
+                    ),
+                }
+            }
+            CommandRequest::AuditLogList { limit } => {
+                let scoped_pid = project_dir
+                    .and_then(sandbox::find_project_root)
+                    .and_then(|root| load_project(&root).ok())
+                    .map(|p| p.project_id);
+                match self.handle_audit_log_list(scoped_pid.as_deref(), *limit) {
+                    Ok(data) => ok_json(command_id, scoped_pid, &data, vec![], started),
+                    Err(e) => CommandEnvelope::failure(
+                        command_id,
+                        scoped_pid,
+                        e,
+                        meta_elapsed(started),
+                    ),
+                }
+            }
+            CommandRequest::AgentRunList { limit, status } => {
+                let scoped_pid = project_dir
+                    .and_then(sandbox::find_project_root)
+                    .and_then(|root| load_project(&root).ok())
+                    .map(|p| p.project_id);
+                match self.handle_agent_run_list(scoped_pid.as_deref(), *status, *limit) {
+                    Ok(data) => ok_json(command_id, scoped_pid, &data, vec![], started),
+                    Err(e) => CommandEnvelope::failure(
+                        command_id,
+                        scoped_pid,
+                        e,
+                        meta_elapsed(started),
+                    ),
+                }
+            }
+                _ => unreachable!(),
+            }
+        })
+    }
+
+    #[inline(never)]
+    fn dispatch_project_group_1<'a>(
+        &'a self,
+        caller: &'a CallerContext,
+        project_root: &'a Path,
+        project: WpmmccProject,
+        req: CommandRequest,
+        operation_id: Option<&'a str>,
+        cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = DispatchProjectOutcome> + Send + 'a>> {
+        Box::pin(async move {
+            let project_root = project_root.to_path_buf();
+            match req {
             CommandRequest::ProjectGitRemoteGet { name } => {
                 match git_remote_get(&project_root, &name) {
                     Ok(rep) => Ok((serde_json::to_value(rep).unwrap(), vec![])),
@@ -6357,6 +6619,27 @@ impl CommandBus {
             CommandRequest::IssueVerify { issue_id, approved } => {
                 self.handle_issue_verify(&project_root, &project, caller, &issue_id, approved)
             }
+                _ => unreachable!(),
+            }
+        })
+    }
+
+    #[inline(never)]
+    fn dispatch_project_group_2<'a>(
+        &'a self,
+        project_root: &'a Path,
+        project: &'a WpmmccProject,
+        command_id: &'static str,
+        pid: Option<&'a str>,
+        started: Instant,
+        req: CommandRequest,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = DispatchProjectGroup2Outcome> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            let project_root = project_root.to_path_buf();
+            let project = project.clone();
+            Ok(match req {
             CommandRequest::AssetUpsert {
                 asset_type,
                 id,
@@ -6374,13 +6657,13 @@ impl CommandBus {
             ) {
                 Ok(ok) => Ok(ok),
                 Err((err, Some(conflict_data))) => {
-                    return CommandEnvelope::failure_with_data(
+                    return Err(CommandEnvelope::failure_with_data(
                         command_id,
-                        pid,
+                        pid.map(ToString::to_string),
                         conflict_data,
                         err,
                         meta_elapsed(started),
-                    );
+                    ));
                 }
                 Err((err, None)) => Err(err),
             },
@@ -6611,6 +6894,22 @@ impl CommandBus {
                 )
                 .await
             }
+                _ => unreachable!(),
+            })
+        })
+    }
+
+    #[inline(never)]
+    fn dispatch_project_group_3<'a>(
+        &'a self,
+        project_root: &'a Path,
+        project: &'a WpmmccProject,
+        req: CommandRequest,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = DispatchProjectOutcome> + Send + 'a>> {
+        Box::pin(async move {
+            let project_root = project_root.to_path_buf();
+            let project = project.clone();
+            match req {
             CommandRequest::ReleasePreflight => {
                 let report = wpmmcc_delivery::run_release_preflight(&project_root);
                 let warnings = preflight_advisory_warnings(&report);
@@ -6924,327 +7223,10 @@ impl CommandBus {
             CommandRequest::RemoteStagingLeaseRevoke { lease_id } => {
                 self.handle_remote_staging_lease_revoke(&project, lease_id.as_deref())
             }
-            CommandRequest::HwDoctor
-            | CommandRequest::MirrorRace { .. }
-            | CommandRequest::AgentScan
-            | CommandRequest::AgentInstall { .. }
-            | CommandRequest::AgentUninstall { .. }
-            | CommandRequest::ProjectInit { .. }
-            | CommandRequest::ProjectResolveDestination { .. }
-            | CommandRequest::ProjectList
-            | CommandRequest::ProjectDelete { .. }
-            | CommandRequest::ProjectSearch { .. }
-            | CommandRequest::WorkspaceObjectSearch { .. }
-            | CommandRequest::ProjectOrphanVolumesList
-            | CommandRequest::ProjectOrphanVolumeClear { .. }
-            | CommandRequest::TemplatePreview { .. }
-            | CommandRequest::TemplateValidate { .. }
-            | CommandRequest::GithubSoftScan { .. }
-            | CommandRequest::TemplateTrustReset { .. }
-            | CommandRequest::TemplateImport { .. }
-            | CommandRequest::CloudSessionStatus
-            | CommandRequest::CloudLogin { .. }
-            | CommandRequest::CloudLogout
-            | CommandRequest::CloudTemplatesList { .. }
-            | CommandRequest::CloudTemplatePreview { .. }
-            | CommandRequest::CloudTemplateInstall { .. }
-            | CommandRequest::TemplateCloudPublish { .. }
-            | CommandRequest::CloudSharedProjectsList
-            | CommandRequest::CloudOrgList
-            | CommandRequest::CloudOrgCreate { .. }
-            | CommandRequest::CloudOrgSkillCatalog { .. }
-            | CommandRequest::CloudOrgSkillImport { .. }
-            | CommandRequest::CloudOrgP2pExpose { .. }
-            | CommandRequest::P2pIdentity
-            | CommandRequest::P2pSyncInbox { .. }
-            | CommandRequest::HwMigrateStorage { .. }
-            | CommandRequest::HwWslAssist { .. }
-            | CommandRequest::HwDockerAssist { .. }
-            | CommandRequest::HwSetupCheck { .. }
-            | CommandRequest::HostProfileGet
-            | CommandRequest::HostFitPolicyGet
-            | CommandRequest::HostFitPolicySet { .. }
-            | CommandRequest::HostFitEvaluate { .. }
-            | CommandRequest::SkillCatalog
-            | CommandRequest::SkillImport { .. }
-            | CommandRequest::ContainerCapabilitiesList
-            | CommandRequest::ContainerImagesList
-            | CommandRequest::ContainerImagesPrune { .. }
-            | CommandRequest::ContainerRulesSynthesize { .. }
-            | CommandRequest::ProjectSmartInit { .. }
-            | CommandRequest::RuntimeCatalogList
-            | CommandRequest::RuntimeInstall { .. }
-            | CommandRequest::TemplateCatalogOfficial
-            | CommandRequest::TemplateInstantiateOfficial { .. }
-                    | CommandRequest::TemplateDemoRun { .. }
-                    | CommandRequest::TemplateDemoList
-                    | CommandRequest::TemplateDemoStop { .. }
-                    | CommandRequest::TemplateDemoPromote { .. }
-                    | CommandRequest::EnvContrastBuild { .. }
-                    | CommandRequest::EnvManagedBind { .. }
-                    | CommandRequest::EnvManagedUnbind { .. }
-                    | CommandRequest::DiagnosticsExport { .. }
-                    | CommandRequest::RegistryRefresh { .. }
-                    | CommandRequest::RegistrySyncOfficial { .. }
-                    | CommandRequest::MirrorPresetGet
-                    | CommandRequest::MirrorPresetSet { .. }
-                    | CommandRequest::SettingsProjectsDirGet
-                    | CommandRequest::SettingsProjectsDirSet { .. }
-                    | CommandRequest::MirrorRouteStatus { .. }
-                    | CommandRequest::MirrorResolve { .. }
-                    | CommandRequest::MirrorCompatCheck { .. }
-                    | CommandRequest::RemoteTargetList
-                    | CommandRequest::RemoteTargetUpsert { .. }
-                    | CommandRequest::RemoteTargetRemove { .. }
-                    | CommandRequest::HardwareSerialList
-                    | CommandRequest::HardwareSerialRead { .. }
-                    | CommandRequest::AuditLogList { .. }
-                    | CommandRequest::AgentRunList { .. }
-                    | CommandRequest::ManageOperation { .. }
-                    | CommandRequest::CloudAuthExchangeCode { .. }
-                    | CommandRequest::CloudInvitationList
-                    | CommandRequest::CloudInvitationRespond { .. }
-                    | CommandRequest::CloudSharedProjectInvite { .. }
-                    | CommandRequest::ProjectSetExecTrusted { .. }
-                    | CommandRequest::RunningServicesList
-                    | CommandRequest::RunningServicesStopAll
-                    | CommandRequest::AdapterPreview { .. }
-                    | CommandRequest::SchemasExport
-                    | CommandRequest::ServerList
-                    | CommandRequest::ServerUpsert { .. }
-                    | CommandRequest::ServerProbe { .. }
-                    | CommandRequest::ServerRemove { .. }
-                    | CommandRequest::ContainerPresetsList
-                    | CommandRequest::ContainerList { .. }
-                    | CommandRequest::ContainerCreate { .. }
-                    | CommandRequest::ContainerAction { .. }
-                    | CommandRequest::OssCatalogSearch { .. }
-                    | CommandRequest::OssRepoProbe { .. }
-                    | CommandRequest::OssRepoInstall { .. }
-                    | CommandRequest::TemplateTaskList
-                    | CommandRequest::TemplateTaskUpsert { .. }
-                    | CommandRequest::SkillCatalogSearch { .. }
-                    | CommandRequest::SkillVerifyAndMount { .. }
-                    | CommandRequest::SkillUpgrade { .. }
-                    | CommandRequest::SkillUninstall { .. }
-                    | CommandRequest::ProjectTemplateExport { .. }
-                    | CommandRequest::ProjectTemplateRestore { .. }
-                    | CommandRequest::AdeTaskList { .. }
-                    | CommandRequest::AdeTaskAssign { .. }
-                    | CommandRequest::AgentToolsProbe
-                    | CommandRequest::AgentConfigGet { .. }
-                    | CommandRequest::AgentConfigSave { .. }
-                    | CommandRequest::AgentInventoryList { .. }
-                    | CommandRequest::AgentMcpList { .. }
-                    | CommandRequest::AgentMcpUpsert { .. }
-                    | CommandRequest::AgentMcpDelete { .. }
-                    | CommandRequest::AgentPluginList { .. }
-                    | CommandRequest::AgentPluginToggle { .. }
-                    | CommandRequest::AgentPluginRemove { .. }
-                    | CommandRequest::AgentSkillList { .. }
-                    | CommandRequest::AgentSkillInstall { .. }
-                    | CommandRequest::AgentSkillRemove { .. }
-                    | CommandRequest::AgentSessionList { .. }
-                    | CommandRequest::AgentSessionCleanup { .. }
-                    | CommandRequest::AgentOpenPath { .. }
-                    | CommandRequest::AgentSoftwarePlan { .. }
-                    | CommandRequest::AgentSoftwareInstall { .. }
-                    | CommandRequest::AgentSoftwareUpgrade { .. }
-                    | CommandRequest::AgentSoftwareUninstall { .. }
-                    | CommandRequest::IntegrationsGet
-                    | CommandRequest::IntegrationsSave { .. }
-                    | CommandRequest::TunnelRouteBind { .. }
-                    | CommandRequest::TunnelRouteList
-                    | CommandRequest::BackupCreate { .. }
-                    | CommandRequest::BackupList
-                    | CommandRequest::TemplateTaskExecute { .. }
-                    | CommandRequest::AdeTaskExecute { .. }
-                    | CommandRequest::AdeTaskDiff { .. }
-                    | CommandRequest::AdeTaskReview { .. }
-                    | CommandRequest::MockServicesControl { .. }
-                    | CommandRequest::IntegrationVerify { .. }
-                    | CommandRequest::BackupRestore { .. }
-                    | CommandRequest::FadeWorkspaceList
-                    | CommandRequest::ChannelDirectory { .. }
-                    | CommandRequest::ChannelJoined
-                    | CommandRequest::ChannelApply { .. }
-                    | CommandRequest::ChannelEnter { .. }
-                    | CommandRequest::ChannelBind { .. }
-                    | CommandRequest::ChannelUnbind { .. }
-                    | CommandRequest::FadeWorkspaceProbeOrgInfo { .. }
-                    | CommandRequest::FadeWorkspaceConnectOrg { .. }
-                    | CommandRequest::FadeWorkspaceAcceptInviteAndConnect { .. }
-                    | CommandRequest::FadeWorkspaceSwitch { .. }
-                    | CommandRequest::FadeWorkspaceDisconnect { .. }
-                    | CommandRequest::FadeRevocationSync { .. }
-                    | CommandRequest::FadeLegacyMigrate { .. }
-                    | CommandRequest::FadeAppList { .. }
-                    | CommandRequest::FadeAppRegisterTyped { .. }
-                    | CommandRequest::FadeAppInstallDirect { .. }
-                    | CommandRequest::FadeProjectPublishRelease { .. }
-                    | CommandRequest::FadeAppDeployManage { .. }
-                    | CommandRequest::FadeAppConvertToProject { .. }
-                    | CommandRequest::FadeTemplateCatalogQuery { .. }
-                    | CommandRequest::FadeOrgTemplateManage { .. }
-                    | CommandRequest::FadeTaskQueueList { .. }
-                    | CommandRequest::FadeTaskQueueManage { .. }
-                    | CommandRequest::FadeTaskProjectKanbanSummary { .. }
-                    | CommandRequest::FadeProjectExportGuard { .. }
-                    | CommandRequest::FadeChannelProjectCreate { .. }
-                    | CommandRequest::FadeChannelProjectPublishPreview { .. }
-                    | CommandRequest::FadeChannelProjectPublish { .. }
-                    | CommandRequest::FadeChannelProjectPublicationsList { .. }
-                    | CommandRequest::FadeChannelProjectPublicationReview { .. }
-                    | CommandRequest::FadeChannelProjectPublicationWithdraw { .. }
-                    | CommandRequest::FadeChannelProjectRevisions { .. }
-                    | CommandRequest::FadeChannelProjectRollback { .. }
-                    | CommandRequest::FadeChannelWorkingCopyCreate { .. }
-                    | CommandRequest::FadeChannelWorkingCopyRebase { .. }
-                    | CommandRequest::FadeChannelProjectRuntimeSync { .. }
-                    | CommandRequest::FadeChannelProjectExport { .. }
-                    | CommandRequest::FadeChannelRuntimeContainerCandidates { .. }
-                    | CommandRequest::FadeChannelRuntimeBindingCreate { .. }
-                    | CommandRequest::FadeChannelRuntimeBindingStart { .. }
-                    | CommandRequest::FadeChannelRuntimeBindingVerify { .. }
-                    | CommandRequest::FadeChannelRuntimeBindingStop { .. }
-                    | CommandRequest::FadeChannelRuntimeBindingsList { .. }
-                    | CommandRequest::FadeChannelRuntimeBindingsSweep { .. }
-                    | CommandRequest::FadeContainerJoinChannel { .. }
-                    | CommandRequest::FadeContainerLeaveChannel { .. }
-                    | CommandRequest::FadeChannelContainersList { .. }
-                    | CommandRequest::FadeChannelContainerSetStatus { .. }
-                    | CommandRequest::VaultStatus
-                    | CommandRequest::VaultUnlock { .. }
-                    | CommandRequest::VaultLock
-                    | CommandRequest::VaultSetMasterPassword { .. }
-                    | CommandRequest::TaskAgentLaunch { .. }
-                    | CommandRequest::DeployContinuationConfirmApp { .. }
-                    | CommandRequest::AdeTaskClaim { .. }
-                    | CommandRequest::AdeTaskProgress { .. }
-                    | CommandRequest::AdeTaskSubmit { .. }
-                    | CommandRequest::DeployRecipeSubmit { .. }
-                    | CommandRequest::DataConnectionList { .. }
-                    | CommandRequest::CatalogIndustrySolutionsList { .. }
-                    | CommandRequest::CatalogIndustrySolutionsInstall { .. }
-                    | CommandRequest::McpPlatformsCatalogList { .. }
-                    | CommandRequest::DataConnectionConnect { .. }
-                    | CommandRequest::DataConnectionGrant { .. }
-                    | CommandRequest::DataConnectionGrantsList { .. }
-                    | CommandRequest::DataConnectionGrantRevoke { .. }
-                    | CommandRequest::SimulationModeGet
-                    | CommandRequest::SimulationModeSet { .. }
-                    | CommandRequest::DataConnectionInvoke { .. }
-                    | CommandRequest::WorkflowList { .. }
-                    | CommandRequest::WorkflowGet { .. }
-                    | CommandRequest::WorkflowSave { .. }
-                    | CommandRequest::WorkflowDelete { .. }
-                    | CommandRequest::WorkflowInspect { .. }
-                    | CommandRequest::WorkflowTrigger { .. }
-                    | CommandRequest::WorkflowRunStatus { .. }
-                    | CommandRequest::WorkflowRunCancel { .. }
-                    | CommandRequest::WorkflowRunnerDeploy { .. }
-                    | CommandRequest::ByoModelConfigList { .. }
-                    | CommandRequest::ByoModelConfigUpsert { .. }
-                    | CommandRequest::TunnelReverseBind { .. }
-                    | CommandRequest::TunnelReverseUnbind { .. }
-                    | CommandRequest::TunnelCaddyDeploy { .. }
-                    | CommandRequest::BackupPlanUpsert { .. }
-                    | CommandRequest::BackupPlanList { .. }
-                    | CommandRequest::BackupPlanRun { .. }
-                    | CommandRequest::GitRepoOperate { .. }
-                    | CommandRequest::GitOrgGiteaDeploy { .. }
-                    | CommandRequest::OrgTemplateSubmit { .. }
-                    | CommandRequest::OrgTemplateReview { .. }
-                    | CommandRequest::OrgTemplatePolicyUpdate { .. }
-                    | CommandRequest::OrgTemplateMaterialize { .. }
-                    | CommandRequest::DataConnectionTest { .. }
-                    | CommandRequest::FadeAppShortcutLaunch { .. }
-                    | CommandRequest::ProjectResourceBindingsGet { .. }
-                    | CommandRequest::ProjectResourceBindingsSave { .. }
-                    | CommandRequest::InstalledExtensionsList { .. }
-                    | CommandRequest::SkillRollback { .. }
-                    | CommandRequest::CustomMcpMount { .. }
-                    | CommandRequest::BackupPlanTest { .. }
-                    | CommandRequest::RemoteTargetProbe { .. }
-                    | CommandRequest::ByoModelConfigDelete { .. }
-                    | CommandRequest::ByoModelConfigTest { .. }
-                    | CommandRequest::WorkflowTemplatesList { .. }
-                    | CommandRequest::WorkflowTemplateInstantiate { .. }
-                    | CommandRequest::TemplateFeedbackSummary { .. }
-                    | CommandRequest::TemplateVoteSubmit { .. }
-                    | CommandRequest::TemplateFeedbackSubmit { .. }
-                    | CommandRequest::OrgTemplateFeedbackList { .. }
-                    | CommandRequest::OrgTemplateFeedbackResolve { .. }
-                    | CommandRequest::OrgTemplateReclassify { .. }
-                    | CommandRequest::ProductFeedbackSubmit { .. }
-                    | CommandRequest::ProductFeedbackStatus { .. }
-                    | CommandRequest::ChannelFeedbackSubmit { .. }
-                    | CommandRequest::ChannelFeedbackList { .. }
-                    | CommandRequest::UninstallPreview { .. }
-                    | CommandRequest::UninstallExecute { .. }
-                    | CommandRequest::ProjectStatusSet { .. }
-                    | CommandRequest::ProjectStatusClear { .. }
-                    | CommandRequest::FadeChannelAdminRequest { .. }
-                    | CommandRequest::ContainerImagePreflight { .. }
-                    | CommandRequest::ContainerImagePull { .. }
-                    | CommandRequest::ContainerImagePullStatus { .. }
-                    | CommandRequest::ContainerImagePullCancel { .. } => unreachable!(),
-        };
-
-        if let Some(ref obs) = agent_obs
-            && let Ok((ref data, _)) = res
-        {
-            let now_ms = Utc::now().timestamp_millis();
-            if command_id == "board.upsert"
-                && obs.card_id.is_none()
-                && let Some(new_cid) = data.get("card_id").and_then(|v| v.as_str())
-                && self
-                    .index
-                    .record_agent_run_activity(
-                        &project_id_str,
-                        &obs.session_id,
-                        &obs.agent_id,
-                        Some(new_cid),
-                        obs.issue_id.as_deref(),
-                        obs.worktree_path.as_deref(),
-                        now_ms,
-                    )
-                    .is_err()
-            {
-                agent_run_attribution_incomplete = true;
+                _ => unreachable!(),
             }
-            if obs.completes_run
-                && self
-                    .index
-                    .complete_agent_runs_for_session(
-                        &project_id_str,
-                        &obs.session_id,
-                        obs.card_id.as_deref(),
-                        obs.issue_id.as_deref(),
-                        AgentRunStatus::Completed,
-                        now_ms,
-                    )
-                    .is_err()
-            {
-                agent_run_attribution_incomplete = true;
-            }
-        }
-
-        match res {
-            Ok((data, mut warnings)) => {
-                if agent_run_attribution_incomplete {
-                    warnings.push(AdvisoryWarning {
-                        code: "AGENT_RUN_ATTRIBUTION_INCOMPLETE".to_string(),
-                        message: "Agent 运行归因写入失败，活动记录可能不完整（命令本身已执行）。"
-                            .to_string(),
-                    });
-                }
-                CommandEnvelope::success(command_id, pid, data, warnings, meta_elapsed(started))
-            }
-            Err(err) => CommandEnvelope::failure(command_id, pid, err, meta_elapsed(started)),
-        }
+        })
     }
-
     fn emit(&self, event: &str, project_id: Option<&str>, detail: impl Into<String>) {
         let _ = self.emit_scoped(
             event,
@@ -39858,5 +39840,342 @@ compose_service = "db"
         );
 
         let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn b7_measure_future_sizes_and_512k_stack_guard() {
+        let home = temp_dir("b7-stack");
+        let profile = ProfileConfig::resolve_with_home(&home, Some("b7"));
+        let bus = CommandBus::new(profile);
+        let caller = CallerContext::HumanUi;
+        let req = CommandRequest::ProjectList;
+        let f_dispatch = bus.dispatch(&caller, None, req.clone());
+        let f_dispatch_cancel = bus.dispatch_with_cancel(&caller, None, req.clone(), None, None);
+        let f_inner = bus.dispatch_inner_with_cancel(
+            &caller,
+            None,
+            req.clone(),
+            Instant::now(),
+            None,
+            None,
+        );
+        let f_v2 = bus.handle_v2_hub_command(&caller, None, &req);
+        let f_ade = bus.handle_ade_task_execute("a", false, None);
+        println!(
+            "POST_FIX_SIZES dispatch={} dispatch_with_cancel={} dispatch_inner_with_cancel={} handle_v2_hub_command={} handle_ade_task_execute={}",
+            std::mem::size_of_val(&f_dispatch),
+            std::mem::size_of_val(&f_dispatch_cancel),
+            std::mem::size_of_val(&f_inner),
+            std::mem::size_of_val(&f_v2),
+            std::mem::size_of_val(&f_ade),
+        );
+        assert!(
+            std::mem::size_of_val(&f_dispatch) <= 1024,
+            "dispatch future too large: {}",
+            std::mem::size_of_val(&f_dispatch)
+        );
+        assert!(
+            std::mem::size_of_val(&f_dispatch_cancel) <= 2048,
+            "dispatch_with_cancel future too large: {}",
+            std::mem::size_of_val(&f_dispatch_cancel)
+        );
+        assert!(
+            std::mem::size_of_val(&f_inner) <= 4096,
+            "dispatch_inner_with_cancel future too large: {}",
+            std::mem::size_of_val(&f_inner)
+        );
+        assert!(
+            std::mem::size_of_val(&f_v2) <= 256,
+            "handle_v2_hub_command future too large: {}",
+            std::mem::size_of_val(&f_v2)
+        );
+        assert!(
+            std::mem::size_of_val(&f_ade) <= 256,
+            "handle_ade_task_execute future too large: {}",
+            std::mem::size_of_val(&f_ade)
+        );
+        drop((f_dispatch, f_dispatch_cancel, f_inner, f_v2, f_ade));
+
+        let bus = std::sync::Arc::new(bus);
+        let bus_clone = std::sync::Arc::clone(&bus);
+        let handle = std::thread::Builder::new()
+            .name("b7-512k-dispatch-guard".to_string())
+            .stack_size(512 * 1024)
+            .spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("build current_thread runtime under 512 KiB stack");
+                rt.block_on(async move {
+                    let caller = CallerContext::HumanUi;
+                    let proj_res = bus_clone.dispatch(&caller, None, CommandRequest::ProjectList).await;
+                    assert!(proj_res.ok, "ProjectList failed under 512 KiB stack: {:?}", proj_res.error);
+                    let ws_res = bus_clone
+                        .dispatch(&caller, None, CommandRequest::FadeWorkspaceList)
+                        .await;
+                    assert!(ws_res.ok, "FadeWorkspaceList failed under 512 KiB stack: {:?}", ws_res.error);
+                    let wf_res = bus_clone
+                        .dispatch(
+                            &caller,
+                            None,
+                            CommandRequest::WorkflowList {
+                                workspace_id: None,
+                                limit: None,
+                                offset: None,
+                            },
+                        )
+                        .await;
+                    assert!(wf_res.ok, "WorkflowList failed under 512 KiB stack: {:?}", wf_res.error);
+                });
+            })
+            .expect("spawn 512 KiB stack thread");
+        handle.join().expect("512 KiB dispatch stack guard thread panicked");
+        drop(bus);
+        let _ = fs::remove_dir_all(home);
+    }
+}
+
+type DispatchProjectOutcome = Result<(serde_json::Value, Vec<AdvisoryWarning>), CommandError>;
+type DispatchProjectGroup2Outcome =
+    Result<DispatchProjectOutcome, CommandEnvelope<serde_json::Value>>;
+
+enum GlobalDispatch {
+    Group1,
+    Routers,
+    Group2,
+    Group3,
+    Group4,
+    Project,
+}
+
+fn classify_global_dispatch(req: &CommandRequest) -> GlobalDispatch {
+    match req {
+        CommandRequest::HwDoctor
+        | CommandRequest::MirrorRace { .. }
+        | CommandRequest::AgentScan
+        | CommandRequest::AgentInstall { .. }
+        | CommandRequest::AgentUninstall { .. }
+        | CommandRequest::ProjectInit { .. }
+        | CommandRequest::ProjectResolveDestination { .. }
+        | CommandRequest::ProjectList
+        | CommandRequest::ProjectOrphanVolumesList
+        | CommandRequest::ProjectOrphanVolumeClear { .. }
+        | CommandRequest::ProjectDelete { .. }
+        | CommandRequest::ProjectSearch { .. }
+        | CommandRequest::WorkspaceObjectSearch { .. }
+        | CommandRequest::TemplatePreview { .. }
+        | CommandRequest::TemplateValidate { .. }
+        | CommandRequest::GithubSoftScan { .. }
+        | CommandRequest::TemplateTrustReset { .. }
+        | CommandRequest::TemplateImport { .. }
+        | CommandRequest::P2pIdentity
+        | CommandRequest::P2pSyncInbox { .. }
+        | CommandRequest::CloudSessionStatus
+        | CommandRequest::CloudLogin { .. }
+        | CommandRequest::CloudLogout
+        | CommandRequest::CloudAuthExchangeCode { .. }
+        | CommandRequest::CloudInvitationList
+        | CommandRequest::CloudInvitationRespond { .. }
+        | CommandRequest::CloudSharedProjectInvite { .. }
+        | CommandRequest::ProjectSetExecTrusted { .. }
+        | CommandRequest::RunningServicesList
+        | CommandRequest::RunningServicesStopAll
+        | CommandRequest::AdapterPreview { .. }
+        | CommandRequest::VaultStatus
+        | CommandRequest::VaultUnlock { .. }
+        | CommandRequest::VaultLock
+        | CommandRequest::VaultSetMasterPassword { .. }
+        | CommandRequest::SchemasExport => GlobalDispatch::Group1,
+        r if CommandBus::is_fade_command(r) || CommandBus::is_v2_hub_command(r) => {
+            GlobalDispatch::Routers
+        }
+        CommandRequest::McpPlatformsCatalogList { .. }
+        | CommandRequest::DataConnectionConnect { .. }
+        | CommandRequest::DataConnectionGrant { .. }
+        | CommandRequest::DataConnectionGrantsList { .. }
+        | CommandRequest::DataConnectionGrantRevoke { .. }
+        | CommandRequest::SimulationModeGet
+        | CommandRequest::SimulationModeSet { .. }
+        | CommandRequest::DataConnectionInvoke { .. }
+        | CommandRequest::DataConnectionTest { .. }
+        | CommandRequest::CatalogIndustrySolutionsList { .. }
+        | CommandRequest::CatalogIndustrySolutionsInstall { .. }
+        | CommandRequest::WorkflowList { .. }
+        | CommandRequest::WorkflowGet { .. }
+        | CommandRequest::WorkflowSave { .. }
+        | CommandRequest::WorkflowDelete { .. }
+        | CommandRequest::WorkflowInspect { .. }
+        | CommandRequest::WorkflowTrigger { .. }
+        | CommandRequest::WorkflowRunStatus { .. }
+        | CommandRequest::WorkflowRunCancel { .. }
+        | CommandRequest::WorkflowRunnerDeploy { .. }
+        | CommandRequest::ByoModelConfigList { .. }
+        | CommandRequest::ByoModelConfigUpsert { .. }
+        | CommandRequest::ByoModelConfigDelete { .. }
+        | CommandRequest::ByoModelConfigTest { .. } => GlobalDispatch::Routers,
+        CommandRequest::InstalledExtensionsList { .. }
+        | CommandRequest::SkillRollback { .. }
+        | CommandRequest::CustomMcpMount { .. }
+        | CommandRequest::BackupPlanTest { .. }
+        | CommandRequest::RemoteTargetProbe { .. }
+        | CommandRequest::WorkflowTemplatesList { .. }
+        | CommandRequest::WorkflowTemplateInstantiate { .. }
+        | CommandRequest::TemplateFeedbackSummary { .. }
+        | CommandRequest::TemplateVoteSubmit { .. }
+        | CommandRequest::ProductFeedbackSubmit { .. }
+        | CommandRequest::ProductFeedbackStatus { .. }
+        | CommandRequest::ChannelFeedbackSubmit { .. }
+        | CommandRequest::ChannelFeedbackList { .. }
+        | CommandRequest::UninstallPreview { .. }
+        | CommandRequest::UninstallExecute { .. }
+        | CommandRequest::TemplateFeedbackSubmit { .. }
+        | CommandRequest::OrgTemplateFeedbackList { .. }
+        | CommandRequest::OrgTemplateFeedbackResolve { .. }
+        | CommandRequest::OrgTemplateReclassify { .. }
+        | CommandRequest::ManageOperation { .. }
+        | CommandRequest::CloudTemplatesList { .. }
+        | CommandRequest::CloudTemplatePreview { .. }
+        | CommandRequest::CloudTemplateInstall { .. }
+        | CommandRequest::TemplateCloudPublish { .. }
+        | CommandRequest::CloudSharedProjectsList => GlobalDispatch::Group2,
+        CommandRequest::CloudOrgList
+        | CommandRequest::CloudOrgCreate { .. }
+        | CommandRequest::CloudOrgSkillCatalog { .. }
+        | CommandRequest::CloudOrgSkillImport { .. }
+        | CommandRequest::CloudOrgP2pExpose { .. }
+        | CommandRequest::HwMigrateStorage { .. }
+        | CommandRequest::HwWslAssist { .. }
+        | CommandRequest::RuntimeCatalogList
+        | CommandRequest::RuntimeInstall { .. }
+        | CommandRequest::HwDockerAssist { .. }
+        | CommandRequest::HwSetupCheck { .. }
+        | CommandRequest::HostProfileGet
+        | CommandRequest::HostFitPolicyGet
+        | CommandRequest::HostFitPolicySet { .. }
+        | CommandRequest::HostFitEvaluate { .. }
+        | CommandRequest::SkillCatalog
+        | CommandRequest::SkillImport { .. }
+        | CommandRequest::ContainerImagesList
+        | CommandRequest::ContainerImagesPrune { .. }
+        | CommandRequest::ContainerImagePreflight { .. }
+        | CommandRequest::ContainerImagePull { .. }
+        | CommandRequest::ContainerImagePullStatus { .. }
+        | CommandRequest::ContainerImagePullCancel { .. } => GlobalDispatch::Group3,
+        CommandRequest::ContainerCapabilitiesList
+        | CommandRequest::ContainerRulesSynthesize { .. }
+        | CommandRequest::ProjectSmartInit { .. }
+        | CommandRequest::TemplateCatalogOfficial
+        | CommandRequest::TemplateInstantiateOfficial { .. }
+        | CommandRequest::TemplateDemoRun { .. }
+        | CommandRequest::TemplateDemoList
+        | CommandRequest::TemplateDemoStop { .. }
+        | CommandRequest::TemplateDemoPromote { .. }
+        | CommandRequest::DiagnosticsExport { .. }
+        | CommandRequest::RegistryRefresh { .. }
+        | CommandRequest::RegistrySyncOfficial { .. }
+        | CommandRequest::MirrorPresetGet
+        | CommandRequest::SettingsProjectsDirGet
+        | CommandRequest::SettingsProjectsDirSet { .. }
+        | CommandRequest::EnvContrastBuild { .. }
+        | CommandRequest::EnvManagedBind { .. }
+        | CommandRequest::EnvManagedUnbind { .. }
+        | CommandRequest::MirrorPresetSet { .. }
+        | CommandRequest::MirrorRouteStatus { .. }
+        | CommandRequest::MirrorResolve { .. }
+        | CommandRequest::MirrorCompatCheck { .. }
+        | CommandRequest::RemoteTargetList
+        | CommandRequest::RemoteTargetUpsert { .. }
+        | CommandRequest::RemoteTargetRemove { .. }
+        | CommandRequest::HardwareSerialList
+        | CommandRequest::HardwareSerialRead { .. }
+        | CommandRequest::AuditLogList { .. }
+        | CommandRequest::AgentRunList { .. } => GlobalDispatch::Group4,
+        _ => GlobalDispatch::Project,
+    }
+}
+
+enum ProjectDispatch {
+    Group1,
+    Group2,
+    Group3,
+    Unreachable,
+}
+
+fn classify_project_dispatch(req: &CommandRequest) -> ProjectDispatch {
+    match req {
+        CommandRequest::ProjectGitRemoteGet { .. }
+        | CommandRequest::ProjectGitRemoteSet { .. }
+        | CommandRequest::ProjectGitIdentityGet
+        | CommandRequest::ProjectGitIdentitySet { .. }
+        | CommandRequest::BriefGet { .. }
+        | CommandRequest::ProjectResourcesList
+        | CommandRequest::SpecGet
+        | CommandRequest::SpecPropose { .. }
+        | CommandRequest::SpecFreeze
+        | CommandRequest::DecisionList
+        | CommandRequest::DecisionCreate { .. }
+        | CommandRequest::DecisionResolve { .. }
+        | CommandRequest::EnvControl { .. }
+        | CommandRequest::BoardList
+        | CommandRequest::BoardUpsert { .. }
+        | CommandRequest::BoardChecklistToggle { .. }
+        | CommandRequest::BoardComplete { .. }
+        | CommandRequest::BoardRegisterExternal { .. }
+        | CommandRequest::BoardFlowGet { .. }
+        | CommandRequest::BoardFlowUpsert { .. }
+        | CommandRequest::BoardFlowNodeAction { .. }
+        | CommandRequest::BoardReleaseLease { .. }
+        | CommandRequest::BoardSyncExternal { .. }
+        | CommandRequest::WorktreeList
+        | CommandRequest::WorktreeCreate { .. }
+        | CommandRequest::WorktreeRemove { .. }
+        | CommandRequest::TestSubmit { .. }
+        | CommandRequest::TestRun { .. }
+        | CommandRequest::IssueList { .. }
+        | CommandRequest::IssueCreate { .. }
+        | CommandRequest::IssueClaim { .. }
+        | CommandRequest::IssueResolve { .. }
+        | CommandRequest::IssueVerify { .. } => ProjectDispatch::Group1,
+        CommandRequest::AssetUpsert { .. }
+        | CommandRequest::ProjectDocRead { .. }
+        | CommandRequest::ProjectDocList { .. }
+        | CommandRequest::ProjectReindex
+        | CommandRequest::ChangeDeltaList
+        | CommandRequest::ChangeDeltaCreate { .. }
+        | CommandRequest::SecretListKeys { .. }
+        | CommandRequest::SecretSet { .. }
+        | CommandRequest::VcsCheckpointStatus
+        | CommandRequest::VcsCheckpointCreate { .. }
+        | CommandRequest::VcsCheckpointRestore { .. }
+        | CommandRequest::CheckpointRestorePreview { .. }
+        | CommandRequest::TemplatePack { .. }
+        | CommandRequest::TemplateSmartConfigure { .. }
+        | CommandRequest::TemplateUpgrade { .. }
+        | CommandRequest::TemplateUpgradeWithMigrations { .. }
+        | CommandRequest::TemplateAdopt { .. } => ProjectDispatch::Group2,
+        CommandRequest::ReleasePreflight
+        | CommandRequest::ReleasePrepare { .. }
+        | CommandRequest::ReleaseExport { .. }
+        | CommandRequest::ReleaseExportManifest
+        | CommandRequest::DeployHistoryList
+        | CommandRequest::P2pSyncPack { .. }
+        | CommandRequest::P2pSyncApply { .. }
+        | CommandRequest::P2pSyncDiff { .. }
+        | CommandRequest::P2pEnvCheck
+        | CommandRequest::P2pAssistPropose { .. }
+        | CommandRequest::P2pAssistApprove { .. }
+        | CommandRequest::P2pNetPush { .. }
+        | CommandRequest::P2pNetPull { .. }
+        | CommandRequest::RemotePlanGet { .. }
+        | CommandRequest::RemotePlanDiff { .. }
+        | CommandRequest::RemotePlanPropose { .. }
+        | CommandRequest::RemotePlanApply { .. }
+        | CommandRequest::RemoteProbe { .. }
+        | CommandRequest::RemoteDeploy { .. }
+        | CommandRequest::RemoteRollback { .. }
+        | CommandRequest::RemoteLogs { .. }
+        | CommandRequest::RemoteStagingLeaseGrant { .. }
+        | CommandRequest::RemoteStagingLeaseRevoke { .. } => ProjectDispatch::Group3,
+        _ => ProjectDispatch::Unreachable,
     }
 }

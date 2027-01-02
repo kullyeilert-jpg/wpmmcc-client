@@ -3764,7 +3764,7 @@ impl CommandBus {
         let agent_cfg_file = store_dir.join("agent-configs.json");
         let integrations_file = store_dir.join("integrations-vault.json");
 
-        let mut assignments: Vec<AdeTaskAssignment> = if ade_tasks_file.is_file() {
+        let assignments: Vec<AdeTaskAssignment> = if ade_tasks_file.is_file() {
             serde_json::from_str(&fs::read_to_string(&ade_tasks_file).unwrap_or_default())
                 .unwrap_or_default()
         } else {
@@ -3781,9 +3781,67 @@ impl CommandBus {
             || assignments[idx].continuation_ticket.is_some();
 
         if is_deploy_continuation {
+            return self
+                .execute_ade_deploy_continuation(
+                    &store_dir,
+                    &ade_tasks_file,
+                    &agent_cfg_file,
+                    &integrations_file,
+                    assignments,
+                    idx,
+                    simulate_quota_failover,
+                    bound_skill_ids,
+                )
+                .await;
+        }
+        let is_stateless_or_runtime = assignments[idx].scope_kind != "project"
+            || assignments[idx].lifecycle_mode == "stateless_followup"
+            || assignments[idx].lifecycle_mode == "one_shot_ops";
+        if is_stateless_or_runtime {
+            return self
+                .execute_ade_stateless_followup(
+                    &store_dir,
+                    &ade_tasks_file,
+                    &agent_cfg_file,
+                    &integrations_file,
+                    assignments,
+                    idx,
+                    simulate_quota_failover,
+                    bound_skill_ids,
+                )
+                .await;
+        }
+        self.execute_ade_board_task_core(
+            &store_dir,
+            &ade_tasks_file,
+            &agent_cfg_file,
+            &integrations_file,
+            assignments,
+            idx,
+            simulate_quota_failover,
+            bound_skill_ids,
+        )
+        .await
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn execute_ade_deploy_continuation<'a>(
+        &'a self,
+        store_dir: &'a Path,
+        ade_tasks_file: &'a Path,
+        agent_cfg_file: &'a Path,
+        integrations_file: &'a Path,
+        mut assignments: Vec<AdeTaskAssignment>,
+        idx: usize,
+        simulate_quota_failover: bool,
+        bound_skill_ids: Option<&'a [String]>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, CommandError>> + Send + 'a>>
+    {
+        Box::pin(async move {
             let agent_id = assignments[idx].assigned_agent_id.clone();
             let agent_configs: Vec<AgentExtendedConfig> = if agent_cfg_file.is_file() {
-                serde_json::from_str(&fs::read_to_string(&agent_cfg_file).unwrap_or_default())
+                serde_json::from_str(&fs::read_to_string(agent_cfg_file).unwrap_or_default())
                     .unwrap_or_default()
             } else {
                 Vec::new()
@@ -3822,7 +3880,7 @@ impl CommandBus {
             };
             let wt_dir = self.confine_sandbox_worktree_path(
                 &raw_wt,
-                &store_dir,
+                store_dir,
                 Some(assignments[idx].project_dir.as_str()),
                 env_ctrl_proj,
             )?;
@@ -3912,7 +3970,7 @@ impl CommandBus {
                 accounts.insert(0, format!("{agent_id}-acct1-5h-quota-exhausted"));
             }
 
-            let int_store = self.load_integrations_store_pub(&integrations_file)?;
+            let int_store = self.load_integrations_store_pub(integrations_file)?;
             let extra_secrets = vec![
                 int_store.oss_secret_key,
                 int_store.r2_secret_key,
@@ -3958,27 +4016,38 @@ impl CommandBus {
             }
             let updated = assignments[idx].clone();
             self.rewrite_ade_task_markdown(&updated)?;
-            atomic_write_json(&ade_tasks_file, &assignments)
+            atomic_write_json(ade_tasks_file, &assignments)
                 .map_err(|e| io_err(format!("保存可写部署续接 ADE 结果失败: {e}")))?;
 
-            return Ok(json!({
+            Ok(json!({
                 "assignment": updated,
                 "account_used": account_used,
                 "round": next_round,
                 "read_only": false,
                 "worktree_path": wt_dir.to_string_lossy(),
                 "logs": run_logs,
-            }));
-        }
+            }))
+        })
+    }
 
-        let is_stateless_or_runtime = assignments[idx].scope_kind != "project"
-            || assignments[idx].lifecycle_mode == "stateless_followup"
-            || assignments[idx].lifecycle_mode == "one_shot_ops";
-
-        if is_stateless_or_runtime {
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn execute_ade_stateless_followup<'a>(
+        &'a self,
+        store_dir: &'a Path,
+        ade_tasks_file: &'a Path,
+        agent_cfg_file: &'a Path,
+        integrations_file: &'a Path,
+        mut assignments: Vec<AdeTaskAssignment>,
+        idx: usize,
+        simulate_quota_failover: bool,
+        bound_skill_ids: Option<&'a [String]>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, CommandError>> + Send + 'a>>
+    {
+        Box::pin(async move {
             let agent_id = assignments[idx].assigned_agent_id.clone();
             let agent_configs: Vec<AgentExtendedConfig> = if agent_cfg_file.is_file() {
-                serde_json::from_str(&fs::read_to_string(&agent_cfg_file).unwrap_or_default())
+                serde_json::from_str(&fs::read_to_string(agent_cfg_file).unwrap_or_default())
                     .unwrap_or_default()
             } else {
                 Vec::new()
@@ -4285,7 +4354,7 @@ impl CommandBus {
                 accounts.insert(0, format!("{agent_id}-acct1-5h-quota-exhausted"));
             }
 
-            let int_store = self.load_integrations_store_pub(&integrations_file)?;
+            let int_store = self.load_integrations_store_pub(integrations_file)?;
             let extra_secrets = vec![
                 int_store.oss_secret_key,
                 int_store.r2_secret_key,
@@ -4428,10 +4497,10 @@ impl CommandBus {
 
             let updated = assignments[idx].clone();
             self.rewrite_ade_task_markdown(&updated)?;
-            atomic_write_json(&ade_tasks_file, &assignments)
+            atomic_write_json(ade_tasks_file, &assignments)
                 .map_err(|e| io_err(format!("保存无状态 ADE 任务跟进结果失败: {e}")))?;
 
-            return Ok(json!({
+            Ok(json!({
                 "assignment": updated,
                 "account_used": account_used,
                 "round": next_round,
@@ -4447,8 +4516,25 @@ impl CommandBus {
                 "observed_at": probe_evidence.observed_at,
                 "agent_executed": agent_executed,
                 "conclusion_source": conclusion_source,
-            }));
-        }
+            }))
+        })
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn execute_ade_board_task_core<'a>(
+        &'a self,
+        store_dir: &'a Path,
+        ade_tasks_file: &'a Path,
+        agent_cfg_file: &'a Path,
+        integrations_file: &'a Path,
+        mut assignments: Vec<AdeTaskAssignment>,
+        idx: usize,
+        simulate_quota_failover: bool,
+        bound_skill_ids: Option<&'a [String]>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, CommandError>> + Send + 'a>>
+    {
+        Box::pin(async move {
 
         let pdir = PathBuf::from(&assignments[idx].project_dir);
         if !pdir.is_dir() {
@@ -4524,7 +4610,7 @@ impl CommandBus {
 
         // 2. Load Agent config (failover accounts + enabled plugins/skills)
         let agent_configs: Vec<AgentExtendedConfig> = if agent_cfg_file.is_file() {
-            serde_json::from_str(&fs::read_to_string(&agent_cfg_file).unwrap_or_default())
+            serde_json::from_str(&fs::read_to_string(agent_cfg_file).unwrap_or_default())
                 .unwrap_or_default()
         } else {
             Vec::new()
@@ -4602,7 +4688,7 @@ impl CommandBus {
             accounts.insert(0, format!("{agent_id}-acct1-5h-quota-exhausted"));
         }
 
-        let int_store = self.load_integrations_store_pub(&integrations_file)?;
+        let int_store = self.load_integrations_store_pub(integrations_file)?;
         let extra_secrets = vec![
             int_store.oss_secret_key,
             int_store.r2_secret_key,
@@ -4618,7 +4704,7 @@ impl CommandBus {
         assignments[idx].interactions.push(format!(
             "[{start_ts}] 开始在隔离 Worktree 执行外部 Agent `{agent_id}`"
         ));
-        let _ = atomic_write_json(&ade_tasks_file, &assignments);
+        let _ = atomic_write_json(ade_tasks_file, &assignments);
 
         // 4. Execute headless Agent & collect real Git unified diff + run worktree tests
         let exec_mode = if item_kind == "doc_spec" { "doc_spec" } else { "ade" };
@@ -4650,7 +4736,7 @@ impl CommandBus {
                 ));
                 let _ = self.upsert_linked_fade_task_from_ade(&assignments[idx]);
                 let _ = self.rewrite_ade_task_markdown(&assignments[idx]);
-                let _ = atomic_write_json(&ade_tasks_file, &assignments);
+                let _ = atomic_write_json(ade_tasks_file, &assignments);
                 return Err(err);
             }
         };
@@ -4666,7 +4752,7 @@ impl CommandBus {
                     err.message
                 ));
                 let _ = self.rewrite_ade_task_markdown(&assignments[idx]);
-                let _ = atomic_write_json(&ade_tasks_file, &assignments);
+                let _ = atomic_write_json(ade_tasks_file, &assignments);
                 return Err(err);
             }
         };
@@ -4685,7 +4771,7 @@ impl CommandBus {
             ));
             let _ = self.upsert_linked_fade_task_from_ade(&assignments[idx]);
             let _ = self.rewrite_ade_task_markdown(&assignments[idx]);
-            let _ = atomic_write_json(&ade_tasks_file, &assignments);
+            let _ = atomic_write_json(ade_tasks_file, &assignments);
             return Err(CommandError {
                 code: ErrorCode::ValidationFailed,
                 message: format!(
@@ -4738,7 +4824,7 @@ impl CommandBus {
                 .map_err(|e| io_err(format!("写入测试失败反馈 REVIEW_FEEDBACK.md 失败: {e}")))?;
             let updated = assignments[idx].clone();
             self.rewrite_ade_task_markdown(&updated)?;
-            atomic_write_json(&ade_tasks_file, &assignments)
+            atomic_write_json(ade_tasks_file, &assignments)
                 .map_err(|e| io_err(format!("保存 ADE 测试失败状态失败: {e}")))?;
             return Err(CommandError {
                 code: ErrorCode::ValidationFailed,
@@ -4778,7 +4864,7 @@ impl CommandBus {
 
         let updated = assignments[idx].clone();
         self.rewrite_ade_task_markdown(&updated)?;
-        atomic_write_json(&ade_tasks_file, &assignments)
+        atomic_write_json(ade_tasks_file, &assignments)
             .map_err(|e| io_err(format!("保存 ADE 执行结果失败: {e}")))?;
 
         Ok(json!({
@@ -4789,6 +4875,7 @@ impl CommandBus {
             "diff_sha256": review_lock.diff_sha256,
             "base_sha": review_lock.base_head_sha,
         }))
+        })
     }
 
     /// Collect deterministic worktree diff + baseline snapshot and persist `review_lock.json` (`F03`).
@@ -7699,6 +7786,29 @@ mod tests {
 
     #[tokio::test]
     async fn kanban_ade_worktree_quota_failover_diff_review_and_merge_closed_loop() {
+        run_kanban_ade_closed_loop_impl().await;
+    }
+
+    #[test]
+    fn b7_kanban_ade_passes_under_512kib_stack() {
+        let handle = std::thread::Builder::new()
+            .name("b7-512k-kanban-ade".to_string())
+            .stack_size(512 * 1024)
+            .spawn(|| {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("build runtime under 512 KiB stack");
+                rt.block_on(Box::pin(run_kanban_ade_closed_loop_impl()));
+            })
+            .expect("spawn 512 KiB thread");
+        handle
+            .join()
+            .expect("kanban_ade_worktree_quota_failover_diff_review_and_merge_closed_loop overflowed or panicked under 512 KiB stack");
+    }
+
+    #[inline(never)]
+    async fn run_kanban_ade_closed_loop_impl() {
         let tmp = std::env::temp_dir().join(format!("wpmmcc-wave6-{}", Uuid::new_v4().simple()));
         fs::create_dir_all(&tmp).unwrap();
         let prof = ProfileConfig::resolve_with_home(&tmp, Some("wave6"));

@@ -814,3 +814,57 @@ exit 1
         ]
     );
 }
+
+#[test]
+fn b7_batch4_dispatch_passes_under_512kib_stack() {
+    let handle = std::thread::Builder::new()
+        .name("b7-512k-batch4".to_string())
+        .stack_size(512 * 1024)
+        .spawn(|| {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("build runtime under 512 KiB stack");
+            rt.block_on(async {
+                let tmp = TempDirGuard::new("b7-512k-stack");
+                let profile = ProfileConfig::resolve_with_home(&tmp.0, Some("b7-batch4"));
+                let bus = CommandBus::new(profile);
+                let caller = CallerContext::HumanUi;
+
+                let plan = bus
+                    .dispatch(
+                        &caller,
+                        None,
+                        CommandRequest::AgentSoftwarePlan {
+                            agent_id: "claude-code".into(),
+                            binary_name: None,
+                            wsl_distro: None,
+                            selected_binary_path: None,
+                        },
+                    )
+                    .await;
+                assert!(plan.ok, "AgentSoftwarePlan failed under 512 KiB stack: {:?}", plan.error);
+
+                let preflight = bus
+                    .dispatch(
+                        &caller,
+                        None,
+                        CommandRequest::ContainerImagePreflight {
+                            image_ref: "docker.io/library/alpine:3.20".into(),
+                            platform: Some("linux/amd64".into()),
+                            expected_digest: None,
+                            registry_base_url: None,
+                            registry_username: None,
+                            registry_secret: None,
+                        },
+                    )
+                    .await;
+                // Preflight may return network/env error offline, but must never stack-overflow!
+                let _ = preflight.ok;
+            });
+        })
+        .expect("spawn 512 KiB thread");
+    handle
+        .join()
+        .expect("batch4 dispatch overflowed or panicked under 512 KiB stack");
+}

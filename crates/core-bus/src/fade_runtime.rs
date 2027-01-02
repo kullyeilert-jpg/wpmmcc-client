@@ -4033,11 +4033,11 @@ impl CommandBus {
                 | CommandRequest::FadeChannelContainersList { .. }
                 | CommandRequest::FadeChannelContainerSetStatus { .. }
                 | CommandRequest::FadeChannelAdminRequest { .. }) => {
-                self.handle_channel_project_command(&mut reg, caller, request).await
+                Box::pin(self.handle_channel_project_command(&mut reg, caller, request)).await
             }
             request @ (CommandRequest::ProjectStatusSet { .. }
                 | CommandRequest::ProjectStatusClear { .. }) => {
-                self.handle_project_status_command(&mut reg, caller, request).await
+                Box::pin(self.handle_project_status_command(&mut reg, caller, request)).await
             }
             request @ (CommandRequest::ChannelDirectory { .. }
                 | CommandRequest::ChannelJoined
@@ -4045,12 +4045,63 @@ impl CommandBus {
                 | CommandRequest::ChannelEnter { .. }
                 | CommandRequest::ChannelBind { .. }
                 | CommandRequest::ChannelUnbind { .. }) => {
-                self.channel_request(&mut reg, request).await
+                Box::pin(self.channel_request(&mut reg, request)).await
             }
+            request @ (CommandRequest::FadeWorkspaceList
+                | CommandRequest::FadeWorkspaceProbeOrgInfo { .. }
+                | CommandRequest::FadeWorkspaceConnectOrg { .. }
+                | CommandRequest::FadeWorkspaceAcceptInviteAndConnect { .. }
+                | CommandRequest::FadeWorkspaceSwitch { .. }
+                | CommandRequest::FadeWorkspaceDisconnect { .. }
+                | CommandRequest::FadeRevocationSync { .. }
+                | CommandRequest::FadeLegacyMigrate { .. }) => {
+                self.handle_fade_workspace_group(&mut reg, caller, request).await
+            }
+            request @ (CommandRequest::FadeAppList { .. }
+                | CommandRequest::FadeAppRegisterTyped { .. }
+                | CommandRequest::FadeAppShortcutLaunch { .. }
+                | CommandRequest::FadeAppInstallDirect { .. }
+                | CommandRequest::FadeProjectPublishRelease { .. }) => {
+                self.handle_fade_app_registry_group(&mut reg, caller, request).await
+            }
+            request @ CommandRequest::FadeAppDeployManage { .. } => {
+                self.handle_fade_app_deploy_manage(&mut reg, caller, request).await
+            }
+            request @ (CommandRequest::FadeAppConvertToProject { .. }
+                | CommandRequest::FadeTemplateCatalogQuery { .. }
+                | CommandRequest::FadeOrgTemplateManage { .. }
+                | CommandRequest::OrgTemplateSubmit { .. }
+                | CommandRequest::OrgTemplateReview { .. }
+                | CommandRequest::OrgTemplatePolicyUpdate { .. }
+                | CommandRequest::OrgTemplateMaterialize { .. }) => {
+                self.handle_fade_app_convert_and_templates(&mut reg, caller, request).await
+            }
+            request @ (CommandRequest::FadeTaskQueueList { .. }
+                | CommandRequest::FadeTaskQueueManage { .. }
+                | CommandRequest::FadeTaskProjectKanbanSummary { .. }
+                | CommandRequest::DataConnectionList { .. }
+                | CommandRequest::FadeProjectExportGuard { .. }) => {
+                self.handle_fade_tasks_and_export(&mut reg, caller, request).await
+            }
+            _ => unreachable!("non-fade command routed to handle_fade_command"),
+        }
+    }
+
+    #[inline(never)]
+    fn handle_fade_workspace_group<'a>(
+        &'a self,
+        reg: &'a mut PersistedFadeRegistry,
+        caller: &'a CallerContext,
+        req: CommandRequest,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, CommandError>> + Send + 'a>>
+    {
+        Box::pin(async move {
+        let _ = caller;
+        match req {
             CommandRequest::FadeWorkspaceList => {
                 let mut assets: Vec<FadeAssetEnvelope> = Vec::new();
                 let mut channel_projects = Vec::new();
-                let claims = self.unique_project_claims(&reg)?;
+                let claims = self.unique_project_claims(reg)?;
                 for w in &reg.workspaces {
                     let unlocked = matches!(
                         w.connection_state,
@@ -4070,7 +4121,7 @@ impl CommandBus {
                                     ))
                                 && self
                                     .check_workspace_auth(
-                                        &reg,
+                                        reg,
                                         &w.workspace_id,
                                         Some(pr.envelope.clone()),
                                         FadeAction::ProjectReadMeta,
@@ -4123,7 +4174,7 @@ impl CommandBus {
                                         "status_override": pr.status_override.map(|s| s.as_str()),
                                         "can_sync": !pr.envelope.remote_only
                                             && w.connection_state == FadeConnectionState::ActiveOnline
-                                            && self.check_workspace_auth(&reg, &w.workspace_id, Some(pr.envelope.clone()),
+                                            && self.check_workspace_auth(reg, &w.workspace_id, Some(pr.envelope.clone()),
                                                 FadeAction::ProjectSourceRead, caller, false).is_ok(),
                                     }));
                                 }
@@ -4183,14 +4234,14 @@ impl CommandBus {
                 device_label,
                 request_offline_lease,
             } => {
-                self.connect_org_workspace_inner(
-                    &mut reg,
+                Box::pin(self.connect_org_workspace_inner(
+                    &mut *reg,
                     &org_server_url,
                     &login_handle,
                     &password,
                     device_label,
                     request_offline_lease,
-                )
+                ))
                 .await
             }
 
@@ -4280,16 +4331,15 @@ impl CommandBus {
                         "请填写频道成员账号并重试。",
                     ));
                 }
-                let connected = self
-                    .connect_org_workspace_inner(
-                        &mut reg,
-                        &base,
-                        accepted_handle,
-                        &password,
-                        device_label,
-                        request_offline_lease,
-                    )
-                    .await?;
+                let connected = Box::pin(self.connect_org_workspace_inner(
+                    &mut *reg,
+                    &base,
+                    accepted_handle,
+                    &password,
+                    device_label,
+                    request_offline_lease,
+                ))
+                .await?;
                 Ok(json!({
                     "ok": true,
                     "member": body["member"],
@@ -4315,7 +4365,7 @@ impl CommandBus {
                     return Err(fade_err(ErrorCode::AuthScopeViolation, "工作空间已撤权锁定", ""));
                 }
                 reg.active_workspace_id = ws.workspace_id.clone();
-                self.save_fade_registry(&reg)?;
+                self.save_fade_registry(reg)?;
                 let part = self.load_workspace_partition(&ws.workspace_id)?;
                 Ok(json!({
                     "active_workspace": ws,
@@ -4344,7 +4394,7 @@ impl CommandBus {
                 if mode.trim() == "leave_org"
                     && let Some(pending) = reg.pending_revocations.get(workspace_id.trim()).cloned()
                 {
-                    let order = Box::pin(self.apply_five_step_revocation(&mut reg, pending, None)).await?;
+                    let order = Box::pin(self.apply_five_step_revocation(&mut *reg, pending, None)).await?;
                     return Ok(json!({
                         "mode": mode, "revocation": order, "active_workspace_id": reg.active_workspace_id,
                     }));
@@ -4387,7 +4437,7 @@ impl CommandBus {
                             "频道后台未确认退组，不执行本地删除",
                             "请联网同步撤权状态后重试。",
                         ))?;
-                    let final_ord = Box::pin(self.apply_five_step_revocation(&mut reg, rev_order, None))
+                    let final_ord = Box::pin(self.apply_five_step_revocation(&mut *reg, rev_order, None))
                         .await?;
                     return Ok(json!({
                         "mode": "leave_org",
@@ -4407,7 +4457,7 @@ impl CommandBus {
                 if reg.active_workspace_id == workspace_id.trim() {
                     reg.active_workspace_id = PERSONAL_WORKSPACE_ID.to_string();
                 }
-                self.save_fade_registry(&reg)?;
+                self.save_fade_registry(reg)?;
                 if let Some(tok) = token {
                     let failed = || fade_err(ErrorCode::EnvUnavailable,
                         "本机已锁定，但频道后台未确认注销", "请在频道后台核对并撤销该设备会话。");
@@ -4435,7 +4485,7 @@ impl CommandBus {
                 workspace_id,
                 simulate_fail_asset_id,
             } => {
-                self.sync_org_workspace(&mut reg, workspace_id.trim(), simulate_fail_asset_id.as_deref()).await
+                Box::pin(self.sync_org_workspace(&mut *reg, workspace_id.trim(), simulate_fail_asset_id.as_deref())).await
             }
 
             CommandRequest::FadeLegacyMigrate {
@@ -4491,7 +4541,7 @@ impl CommandBus {
                 let mut migrated_org = 0usize;
                 let mut quarantined_ambiguous = Vec::new();
                 let mut total_input = 0usize;
-                let claims = self.project_claims(&reg)?;
+                let claims = self.project_claims(reg)?;
                 let indexed = self.index.list_projects().map_err(crate::pm_err_to_cmd_err)?;
                 let mut seed_ids = BTreeSet::new();
 
@@ -4691,12 +4741,26 @@ impl CommandBus {
                 write_secret_json_0600(&marker_path, &report)?;
                 Ok(json!({ "report": report }))
             }
+            _ => unreachable!("non-fade-workspace command"),
+        }
+        })
+    }
 
+    #[inline(never)]
+    fn handle_fade_app_registry_group<'a>(
+        &'a self,
+        reg: &'a mut PersistedFadeRegistry,
+        caller: &'a CallerContext,
+        req: CommandRequest,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, CommandError>> + Send + 'a>>
+    {
+        Box::pin(async move {
+        match req {
             CommandRequest::FadeAppList { workspace_id } => {
                 let ws_id = workspace_id
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or_else(|| reg.active_workspace_id.clone());
-                let ws = self.check_workspace_active_member_for_read(&reg, &ws_id)?;
+                let ws = self.check_workspace_active_member_for_read(reg, &ws_id)?;
                 if ws.workspace_type == FadeWorkspaceType::Organization
                     && ws.connection_state == FadeConnectionState::ActiveOnline
                 {
@@ -4870,7 +4934,7 @@ impl CommandBus {
                     }
                     apps_out.push(app_val);
                 }
-                let targets = self.app_target_choices(&reg, &ws_id, caller);
+                let targets = self.app_target_choices(reg, &ws_id, caller);
                 Ok(json!({
                     "workspace_id": ws_id,
                     "remote_targets_available": targets.is_ok(),
@@ -4934,7 +4998,7 @@ impl CommandBus {
                             .map(|a| a.envelope)
                     });
                 let ws = self.check_workspace_auth(
-                    &reg,
+                    reg,
                     &ws_id,
                     existing_app_env,
                     needed_action,
@@ -5139,7 +5203,7 @@ impl CommandBus {
                 workspace_id,
                 app_id,
             } => {
-                self.launch_shortcut_application(&reg, caller, &workspace_id, &app_id)
+                self.launch_shortcut_application(reg, caller, &workspace_id, &app_id)
             }
 
             CommandRequest::FadeAppInstallDirect {
@@ -5157,10 +5221,10 @@ impl CommandBus {
                     self.remote_action_for_target(target_host_id.trim())?
                 };
                 if target_host_id.trim() != "local" {
-                    self.require_remote_app_host(&reg, &workspace_id, target_host_id.trim(), caller)?;
+                    self.require_remote_app_host(reg, &workspace_id, target_host_id.trim(), caller)?;
                 }
                 let ws = self.check_workspace_auth(
-                    &reg,
+                    reg,
                     &workspace_id,
                     None,
                     action_needed,
@@ -5257,7 +5321,7 @@ impl CommandBus {
                         target_agents: vec![],
                     };
                     return self
-                        .handle_org_template_materialize(&reg, caller, &mat_req, driver_kind.as_deref())
+                        .handle_org_template_materialize(reg, caller, &mat_req, driver_kind.as_deref())
                         .await;
                 }
                 let tier = tpl.effective_maturity_for(&tpl.version, &plat);
@@ -5613,14 +5677,14 @@ impl CommandBus {
                 }
 
                 let mut part = self.load_workspace_partition(&workspace_id)?;
-                self.require_project_claim(&reg, &workspace_id, project_id.trim())?;
+                self.require_project_claim(reg, &workspace_id, project_id.trim())?;
                 let proj_env = part
                     .projects
                     .iter()
                     .find(|p| p.envelope.asset_id == project_id.trim())
                     .map(|p| p.envelope.clone());
                 let ws = self.check_workspace_auth(
-                    &reg,
+                    reg,
                     &workspace_id,
                     proj_env.clone(),
                     FadeAction::ProjectDevWrite,
@@ -5922,7 +5986,21 @@ impl CommandBus {
                     "deployed": false,
                 }))
             }
+            _ => unreachable!("non-fade-app-registry command"),
+        }
+        })
+    }
 
+    #[inline(never)]
+    fn handle_fade_app_deploy_manage<'a>(
+        &'a self,
+        reg: &'a mut PersistedFadeRegistry,
+        caller: &'a CallerContext,
+        req: CommandRequest,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, CommandError>> + Send + 'a>>
+    {
+        Box::pin(async move {
+        match req {
             CommandRequest::FadeAppDeployManage {
                 workspace_id,
                 action,
@@ -5943,7 +6021,7 @@ impl CommandBus {
                 let emergency = is_emergency_recovery.unwrap_or(false);
                 let action_trimmed = action.trim();
                 if action_trimmed == "launch_shortcut" {
-                    return self.launch_shortcut_application(&reg, caller, &workspace_id, app_id.trim());
+                    return self.launch_shortcut_application(reg, caller, &workspace_id, app_id.trim());
                 }
                 let mut part = self.load_workspace_partition(&workspace_id)?;
                 let app_opt = part
@@ -5957,7 +6035,7 @@ impl CommandBus {
 
                 // T2-5 (REQ-20 / §9.4): Dry-run deploy plan returning canonical target & plan_digest.
                 if action_trimmed == "deploy_plan" {
-                    let ws = self.check_workspace_active_member_for_read(&reg, &workspace_id)?;
+                    let ws = self.check_workspace_active_member_for_read(reg, &workspace_id)?;
                     if ws.workspace_type == FadeWorkspaceType::Organization
                         && let Some(mg) = reg.member_grants.get(&workspace_id)
                         && !mg.is_owner_or_admin()
@@ -6056,7 +6134,7 @@ impl CommandBus {
                 };
                 let asset_env = app_opt.as_ref().map(|a| a.envelope.clone());
                 let ws = self.check_workspace_auth(
-                    &reg,
+                    reg,
                     &workspace_id,
                     asset_env.clone(),
                     req_action,
@@ -6111,17 +6189,17 @@ impl CommandBus {
                         .ok_or_else(|| fade_err(ErrorCode::InvalidParams, "必须指定目标主机 (local 或已批准远程主机) 并确认地址变化", ""))?;
                     let did = deployment_id.as_deref().ok_or_else(|| fade_err(ErrorCode::InvalidParams, "缺少 deployment_id", ""))?;
                     if target == "local" {
-                        self.check_workspace_auth(&reg, &workspace_id, Some(app.envelope.clone()), FadeAction::LocalRuntimeExec, caller, false)?;
+                        self.check_workspace_auth(reg, &workspace_id, Some(app.envelope.clone()), FadeAction::LocalRuntimeExec, caller, false)?;
                     } else {
-                        self.require_remote_app_host(&reg, &workspace_id, target, caller)?;
+                        self.require_remote_app_host(reg, &workspace_id, target, caller)?;
                     }
                     if let Some(src_dep) = part.deployments.iter().find(|d| d.app_id == app.app_id && d.target_host_id != "local")
                         && src_dep.target_host_id != target
                     {
-                        self.require_remote_app_host(&reg, &workspace_id, &src_dep.target_host_id, caller)?;
+                        self.require_remote_app_host(reg, &workspace_id, &src_dep.target_host_id, caller)?;
                     }
                     for required in [FadeAction::AppOperate, FadeAction::LocalRuntimeExec, FadeAction::BackupCreate, FadeAction::BackupRestore] {
-                        self.check_workspace_auth(&reg, &workspace_id, Some(app.envelope.clone()), required, caller, false)?;
+                        self.check_workspace_auth(reg, &workspace_id, Some(app.envelope.clone()), required, caller, false)?;
                     }
                     let request = direct_move::MoveRequest {
                         target, deployment: did, port: host_port, rollback: action_trimmed == "rollback",
@@ -6420,10 +6498,10 @@ impl CommandBus {
                 if !fixture && action_trimmed == "restore" {
                     let target = target_host_id.as_deref().unwrap_or("local");
                     if target == "local" {
-                        self.check_workspace_auth(&reg, &workspace_id, asset_env,
+                        self.check_workspace_auth(reg, &workspace_id, asset_env,
                             FadeAction::LocalRuntimeExec, caller, emergency)?;
                     } else {
-                        self.require_remote_app_host(&reg, &workspace_id, target, caller)?;
+                        self.require_remote_app_host(reg, &workspace_id, target, caller)?;
                     }
                     let bid = backup_id.as_deref().ok_or_else(|| fade_err(ErrorCode::InvalidParams, "缺少 backup_id", ""))?;
                     if app_opt.is_none() && !app_id.trim().is_empty()
@@ -6468,7 +6546,7 @@ impl CommandBus {
                         if action_trimmed != "probe_health" && target_host_id.as_deref() != Some(dep.target_host_id.as_str()) {
                             return Err(fade_err(ErrorCode::AuthScopeViolation, "远端写操作必须明确指定部署登记的目标主机", ""));
                         }
-                        self.require_remote_app_host(&reg, &workspace_id, &dep.target_host_id, caller)?;
+                        self.require_remote_app_host(reg, &workspace_id, &dep.target_host_id, caller)?;
                     }
                 }
                 if !fixture && action_trimmed == "backup" {
@@ -6506,7 +6584,7 @@ impl CommandBus {
                 if !fixture && matches!(action.trim(), "deploy" | "upgrade") {
                     return self
                         .deploy_or_upgrade_production_app(
-                            &reg,
+                            reg,
                             &ws,
                             &mut part,
                             &app,
@@ -6561,7 +6639,7 @@ impl CommandBus {
                         })?;
                     let mut out = self
                         .deploy_or_upgrade_production_app(
-                            &reg,
+                            reg,
                             &ws,
                             &mut part,
                             &app,
@@ -6605,7 +6683,7 @@ impl CommandBus {
                                     && d.runtime_state != "runtime_running"
                             })
                         {
-                            self.local_start_port_conflict(&reg, target_dep)?;
+                            self.local_start_port_conflict(reg, target_dep)?;
                         }
                         Box::pin(self.manage_compose_app(&mut part, &app, action.trim(), deployment_id.as_deref())).await?;
                         if action.trim() != "uninstall" {
@@ -6616,7 +6694,7 @@ impl CommandBus {
                     } else if action.trim() != "uninstall" {
                         return self
                             .manage_non_template_production_deployment(
-                                &reg,
+                                reg,
                                 &ws,
                                 &mut part,
                                 &app,
@@ -7471,7 +7549,21 @@ impl CommandBus {
                 }
                 manage_res
             }
+            _ => unreachable!("non-fade-app-deploy command"),
+        }
+        })
+    }
 
+    #[inline(never)]
+    fn handle_fade_app_convert_and_templates<'a>(
+        &'a self,
+        reg: &'a mut PersistedFadeRegistry,
+        caller: &'a CallerContext,
+        req: CommandRequest,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, CommandError>> + Send + 'a>>
+    {
+        Box::pin(async move {
+        match req {
             CommandRequest::FadeAppConvertToProject {
                 workspace_id,
                 app_id,
@@ -7522,7 +7614,7 @@ impl CommandBus {
 
                 let auth_res = self
                     .check_workspace_auth(
-                        &reg,
+                        reg,
                         ws_id,
                         Some(app.envelope.clone()),
                         FadeAction::ProjectCreate,
@@ -7685,7 +7777,7 @@ impl CommandBus {
                 let base_slug = slugify_derive_dir_name(clean_name);
 
                 let existing_claim_roots: Vec<PathBuf> = self
-                    .project_claims(&reg)?
+                    .project_claims(reg)?
                     .into_iter()
                     .filter_map(|p| ownership::root_key(&p.project_dir))
                     .collect();
@@ -7907,7 +7999,7 @@ impl CommandBus {
                         .unwrap_or_else(|| "local_user".into());
                     let pub_res = self
                         .submit_channel_direct_publication(
-                            &reg,
+                            reg,
                             &ws,
                             &staging_dir,
                             &pid,
@@ -8004,7 +8096,7 @@ impl CommandBus {
                     && !mg.granted_project_ids.contains(&pid)
                 {
                     mg.granted_project_ids.push(pid.clone());
-                    if let Err(err) = self.save_fade_registry(&reg) {
+                    if let Err(err) = self.save_fade_registry(reg) {
                         part.projects.retain(|p| p.envelope.asset_id != pid);
                         let _ = self.save_workspace_partition(&ws.workspace_id, &part);
                         let _ = self.index.remove_project(&pid);
@@ -8030,7 +8122,7 @@ impl CommandBus {
                 target_platform,
                 direct_template_id,
             } => {
-                let ws = self.check_workspace_active_member_for_read(&reg, &workspace_id)?;
+                let ws = self.check_workspace_active_member_for_read(reg, &workspace_id)?;
                 let plat = target_platform.unwrap_or_else(native_platform);
                 let mut entries = builtin_fade_public_templates();
                 entries.extend(self.project_synced_oss_into_fade_templates(&plat));
@@ -8301,7 +8393,7 @@ impl CommandBus {
                     _ => FadeAction::TemplateAuthorInternal,
                 };
                 let ws =
-                    self.check_workspace_auth(&reg, &workspace_id, None, needed, caller, false)?;
+                    self.check_workspace_auth(reg, &workspace_id, None, needed, caller, false)?;
                 let url = ws
                     .org_server_url
                     .ok_or_else(|| fade_err(ErrorCode::EnvUnavailable, "缺少频道服务地址", ""))?;
@@ -8370,7 +8462,7 @@ impl CommandBus {
             }
 
             CommandRequest::OrgTemplateSubmit { req } => {
-                self.handle_org_template_submit(&reg, caller, &req).await
+                self.handle_org_template_submit(reg, caller, &req).await
             }
             CommandRequest::OrgTemplateReview {
                 req,
@@ -8380,7 +8472,7 @@ impl CommandBus {
                 allow_scope_escalation,
             } => {
                 self.handle_org_template_review(
-                    &reg,
+                    reg,
                     caller,
                     &req,
                     decision.as_deref(),
@@ -8394,19 +8486,33 @@ impl CommandBus {
                 workspace_id,
                 policy,
             } => {
-                self.handle_org_template_policy_update(&reg, caller, &workspace_id, &policy)
+                self.handle_org_template_policy_update(reg, caller, &workspace_id, &policy)
                     .await
             }
             CommandRequest::OrgTemplateMaterialize { req } => {
-                self.handle_org_template_materialize(&reg, caller, &req, None).await
+                self.handle_org_template_materialize(reg, caller, &req, None).await
             }
+            _ => unreachable!("non-fade-convert-template command"),
+        }
+        })
+    }
 
+    #[inline(never)]
+    fn handle_fade_tasks_and_export<'a>(
+        &'a self,
+        reg: &'a mut PersistedFadeRegistry,
+        caller: &'a CallerContext,
+        req: CommandRequest,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, CommandError>> + Send + 'a>>
+    {
+        Box::pin(async move {
+        match req {
             CommandRequest::FadeTaskQueueList { workspace_id } => {
                 let ws_id = workspace_id
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or_else(|| reg.active_workspace_id.clone());
                 self.check_workspace_auth(
-                    &reg,
+                    reg,
                     &ws_id,
                     None,
                     FadeAction::ProjectReadMeta,
@@ -8431,7 +8537,7 @@ impl CommandBus {
                 external_agent_bin,
             } => {
                 // `F01-02` & `Q06`: Queue pins `(workspace_id, member_id, device_id, target_asset_id, policy_version)`!
-                let status = self.sync_org_workspace(&mut reg, &workspace_id, None).await?;
+                let status = Box::pin(self.sync_org_workspace(&mut *reg, &workspace_id, None)).await?;
                 if status["revoked"] == true {
                     return Err(fade_err(ErrorCode::AuthScopeViolation, "任务所属空间已撤权", ""));
                 }
@@ -8458,12 +8564,12 @@ impl CommandBus {
                             .find(|p| p.envelope.asset_id == asset_id)
                             .map(|p| p.envelope.clone());
                         if needed == FadeAction::ProjectDevWrite {
-                            self.require_project_claim(&reg, &workspace_id, &asset_id)?;
+                            self.require_project_claim(reg, &workspace_id, &asset_id)?;
                         }
 
                         // Check 1: Enqueue-time authorization
                         let ws = self.check_workspace_auth(
-                            &reg,
+                            reg,
                             &workspace_id,
                             asset_env.clone(),
                             needed,
@@ -8605,14 +8711,14 @@ impl CommandBus {
                             .find(|p| p.envelope.asset_id == asset_id)
                             .map(|p| p.envelope.clone());
                         self.check_workspace_auth(
-                            &reg,
+                            reg,
                             &workspace_id,
                             asset_env,
                             FadeAction::ProjectDevWrite,
                             caller,
                             false,
                         )?;
-                        self.require_project_claim(&reg, &workspace_id, &asset_id)?;
+                        self.require_project_claim(reg, &workspace_id, &asset_id)?;
                         Err(fade_err(ErrorCode::EnvUnavailable,
                             "没有已验证的任务重试结果，保留原任务状态", ""))
                     }
@@ -8633,7 +8739,7 @@ impl CommandBus {
                     .map(str::to_string)
                     .unwrap_or_else(|| reg.active_workspace_id.clone());
                 let ws = self.check_workspace_auth(
-                    &reg,
+                    reg,
                     &ws_id,
                     None,
                     FadeAction::ProjectReadMeta,
@@ -8727,7 +8833,7 @@ impl CommandBus {
                     .map(str::to_string)
                     .unwrap_or_else(|| reg.active_workspace_id.clone());
                 let ws = self.check_workspace_auth(
-                    &reg,
+                    reg,
                     &ws_id,
                     None,
                     FadeAction::ProjectReadMeta,
@@ -8785,7 +8891,7 @@ impl CommandBus {
                 project_id,
                 output_path,
             } => {
-                self.require_project_claim(&reg, &workspace_id, project_id.trim())?;
+                self.require_project_claim(reg, &workspace_id, project_id.trim())?;
                 let part = self.load_workspace_partition(&workspace_id)?;
                 let proj = part
                     .projects
@@ -8796,7 +8902,7 @@ impl CommandBus {
                         fade_err(ErrorCode::ProjectNotFound, "当前空间中未找到该项目", "")
                     })?;
                 self.check_workspace_auth(
-                    &reg,
+                    reg,
                     &workspace_id,
                     Some(proj.envelope.clone()),
                     FadeAction::ProjectExport,
@@ -8863,9 +8969,9 @@ impl CommandBus {
                     "size_bytes": size_bytes,
                 }))
             }
-
-            _ => unreachable!("non-fade command routed to handle_fade_command"),
+            _ => unreachable!("non-fade-tasks-export command"),
         }
+        })
     }
 
     async fn handle_org_template_submit(

@@ -3305,16 +3305,94 @@ impl CommandBus {
         req: &CommandRequest,
     ) -> Result<Value, CommandError> {
         let store = self.v2_store_dir()?;
-        let servers_file = store.join("servers.json");
-        let containers_file = store.join("containers.json");
-        let tpl_tasks_file = store.join("template-install-tasks.json");
-        let ade_tasks_file = store.join("ade-assignments.json");
-        let agent_cfg_file = store.join("agent-configs.json");
-        let integrations_file = store.join("integrations-vault.json");
-        let tunnels_file = store.join("tunnel-routes.json");
-        let backups_file = store.join("backups-ledger.json");
-
         match req {
+            CommandRequest::ServerList
+            | CommandRequest::ServerUpsert { .. }
+            | CommandRequest::ServerProbe { .. }
+            | CommandRequest::ServerRemove { .. } => self.handle_v2_servers(&store, caller, req).await,
+            CommandRequest::ContainerPresetsList
+            | CommandRequest::ContainerList { .. }
+            | CommandRequest::ContainerCreate { .. }
+            | CommandRequest::ContainerAction { .. }
+            | CommandRequest::OssCatalogSearch { .. }
+            | CommandRequest::OssRepoProbe { .. }
+            | CommandRequest::OssRepoInstall { .. } => {
+                self.handle_v2_containers_and_oss(&store, caller, project_dir, req)
+                    .await
+            }
+            CommandRequest::TemplateTaskList
+            | CommandRequest::TemplateTaskUpsert { .. }
+            | CommandRequest::SkillCatalogSearch { .. }
+            | CommandRequest::SkillVerifyAndMount { .. }
+            | CommandRequest::SkillUpgrade { .. }
+            | CommandRequest::SkillUninstall { .. } => {
+                self.handle_v2_tasks_and_skills(&store, caller, project_dir, req)
+                    .await
+            }
+            CommandRequest::ProjectTemplateExport { .. } => {
+                self.handle_v2_template_export(caller, project_dir, req).await
+            }
+            CommandRequest::ProjectTemplateRestore { .. } => {
+                self.handle_v2_template_restore(caller, req).await
+            }
+            CommandRequest::AdeTaskList { .. }
+            | CommandRequest::AdeTaskAssign { .. }
+            | CommandRequest::AgentToolsProbe
+            | CommandRequest::AgentConfigGet { .. }
+            | CommandRequest::AgentConfigSave { .. } => {
+                self.handle_v2_ade_and_agent_cfg(&store, caller, project_dir, req).await
+            }
+            CommandRequest::AgentInventoryList { .. }
+            | CommandRequest::AgentMcpList { .. }
+            | CommandRequest::AgentMcpUpsert { .. }
+            | CommandRequest::AgentMcpDelete { .. }
+            | CommandRequest::AgentPluginList { .. }
+            | CommandRequest::AgentPluginToggle { .. }
+            | CommandRequest::AgentPluginRemove { .. }
+            | CommandRequest::AgentSkillList { .. }
+            | CommandRequest::AgentSkillInstall { .. }
+            | CommandRequest::AgentSkillRemove { .. }
+            | CommandRequest::AgentSessionList { .. }
+            | CommandRequest::AgentSessionCleanup { .. }
+            | CommandRequest::AgentOpenPath { .. } => {
+                self.handle_v2_agent_v11(project_dir, req).await
+            }
+            CommandRequest::AgentSoftwarePlan { .. }
+            | CommandRequest::AgentSoftwareInstall { .. }
+            | CommandRequest::AgentSoftwareUpgrade { .. }
+            | CommandRequest::AgentSoftwareUninstall { .. } => {
+                self.handle_v2_agent_software(project_dir, req).await
+            }
+            CommandRequest::IntegrationsGet
+            | CommandRequest::IntegrationsSave { .. }
+            | CommandRequest::TunnelRouteList
+            | CommandRequest::TunnelRouteBind { .. }
+            | CommandRequest::BackupList => {
+                self.handle_v2_integrations_and_tunnels(&store, caller, req).await
+            }
+            CommandRequest::BackupCreate { .. } => {
+                self.handle_v2_backup_create(&store, caller, project_dir, req)
+                    .await
+            }
+            _ => {
+                self.handle_v2_ops_and_bindings(&store, caller, project_dir, req)
+                    .await
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn handle_v2_servers<'a>(
+        &'a self,
+        store: &'a Path,
+        caller: &'a CallerContext,
+        req: &'a CommandRequest,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, CommandError>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            let servers_file = store.join("servers.json");
+            let containers_file = store.join("containers.json");
+            match req {
             CommandRequest::ServerList => {
                 let ws = self.enforce_v2_active_workspace_member_read()?;
                 let mut denied_categories: Vec<&'static str> = Vec::new();
@@ -4005,7 +4083,25 @@ impl CommandBus {
                 }
                 Ok(json!({ "removed": server_id }))
             }
+            _ => unreachable!(),
+            }
+        })
+    }
 
+    #[inline(never)]
+    fn handle_v2_containers_and_oss<'a>(
+        &'a self,
+        store: &'a Path,
+        caller: &'a CallerContext,
+        project_dir: Option<&'a Path>,
+        req: &'a CommandRequest,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, CommandError>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            let _ = project_dir;
+            let servers_file = store.join("servers.json");
+            let containers_file = store.join("containers.json");
+            match req {
             CommandRequest::ContainerPresetsList => {
                 Ok(json!({ "presets": builtin_container_presets() }))
             }
@@ -4018,7 +4114,7 @@ impl CommandBus {
             } => {
                 Box::pin(self.handle_container_list(
                     caller,
-                    &store,
+                    store,
                     &servers_file,
                     &containers_file,
                     server_id.as_deref(),
@@ -4046,7 +4142,7 @@ impl CommandBus {
                 Box::pin(self.handle_container_create(
                     caller,
                     project_dir,
-                    &store,
+                    store,
                     &servers_file,
                     &containers_file,
                     name,
@@ -4073,7 +4169,7 @@ impl CommandBus {
             } => {
                 Box::pin(self.handle_container_action(
                     caller,
-                    &store,
+                    store,
                     &servers_file,
                     &containers_file,
                     container_id,
@@ -4698,7 +4794,24 @@ impl CommandBus {
                     "delegated_task": created_task,
                 }))
             }
+            _ => unreachable!(),
+            }
+        })
+    }
 
+    #[inline(never)]
+    fn handle_v2_tasks_and_skills<'a>(
+        &'a self,
+        store: &'a Path,
+        caller: &'a CallerContext,
+        project_dir: Option<&'a Path>,
+        req: &'a CommandRequest,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, CommandError>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            let _ = project_dir;
+            let tpl_tasks_file = store.join("template-install-tasks.json");
+            match req {
             CommandRequest::TemplateTaskList => {
                 let tasks: Vec<TemplateInstallTask> = read_json_vec(&tpl_tasks_file)?;
                 Ok(json!({ "tasks": tasks }))
@@ -5002,7 +5115,22 @@ impl CommandBus {
                 )
                 .await
             }
+            _ => unreachable!(),
+            }
+        })
+    }
 
+    #[inline(never)]
+    fn handle_v2_template_export<'a>(
+        &'a self,
+        caller: &'a CallerContext,
+        project_dir: Option<&'a Path>,
+        req: &'a CommandRequest,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, CommandError>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            let _ = project_dir;
+            match req {
             CommandRequest::ProjectTemplateExport {
                 target_project_dir,
                 output_path,
@@ -5215,6 +5343,20 @@ impl CommandBus {
                 };
                 Ok(serde_json::to_value(report).unwrap_or_default())
             }
+            _ => unreachable!(),
+            }
+        })
+    }
+
+    #[inline(never)]
+    fn handle_v2_template_restore<'a>(
+        &'a self,
+        _caller: &'a CallerContext,
+        req: &'a CommandRequest,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, CommandError>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            match req {
             CommandRequest::ProjectTemplateRestore {
                 archive_path,
                 dest_dir,
@@ -5605,7 +5747,25 @@ impl CommandBus {
                     "template_meta": template_meta,
                 }))
             }
+            _ => unreachable!(),
+            }
+        })
+    }
 
+    #[inline(never)]
+    fn handle_v2_ade_and_agent_cfg<'a>(
+        &'a self,
+        store: &'a Path,
+        caller: &'a CallerContext,
+        project_dir: Option<&'a Path>,
+        req: &'a CommandRequest,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, CommandError>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            let ade_tasks_file = store.join("ade-assignments.json");
+            let agent_cfg_file = store.join("agent-configs.json");
+            let containers_file = store.join("containers.json");
+            match req {
             CommandRequest::AdeTaskList {
                 filter_project_id,
                 filter_scope_kind,
@@ -5898,7 +6058,7 @@ impl CommandBus {
                     .map(|r| r.active_workspace_id)
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or_else(|| "personal".to_string());
-                let _ade_lock = Self::lock_ade_assignments_store(&store)?;
+                let _ade_lock = Self::lock_ade_assignments_store(store)?;
                 let mut items: Vec<AdeTaskAssignment> = read_json_vec(&ade_tasks_file)?;
                 let key_kind = match item_kind.trim() {
                     "test_bug" => "test_bug",
@@ -6245,7 +6405,20 @@ impl CommandBus {
                 }
                 Ok(json!({ "config": rec, "synced_mcp_paths": synced_mcp_paths }))
             }
+            _ => unreachable!(),
+            }
+        })
+    }
 
+    #[inline(never)]
+    fn handle_v2_agent_v11<'a>(
+        &'a self,
+        project_dir: Option<&'a Path>,
+        req: &'a CommandRequest,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, CommandError>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            match req {
             CommandRequest::AgentInventoryList {
                 project_dir: pd_override,
             } => {
@@ -6624,6 +6797,21 @@ impl CommandBus {
                     "opened": opened,
                 }))
             }
+            _ => unreachable!(),
+            }
+        })
+    }
+
+    #[inline(never)]
+    fn handle_v2_agent_software<'a>(
+        &'a self,
+        project_dir: Option<&'a Path>,
+        req: &'a CommandRequest,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, CommandError>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            let _ = project_dir;
+            match req {
             CommandRequest::AgentSoftwarePlan {
                 agent_id,
                 binary_name,
@@ -6927,7 +7115,26 @@ impl CommandBus {
                 }
                 Ok(serde_json::to_value(&res).unwrap_or_else(|_| json!({ "ok": true })))
             }
+            _ => unreachable!(),
+            }
+        })
+    }
 
+    #[inline(never)]
+    fn handle_v2_integrations_and_tunnels<'a>(
+        &'a self,
+        store: &'a Path,
+        caller: &'a CallerContext,
+        req: &'a CommandRequest,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, CommandError>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            let _ = caller;
+            let containers_file = store.join("containers.json");
+            let integrations_file = store.join("integrations-vault.json");
+            let tunnels_file = store.join("tunnel-routes.json");
+            let backups_file = store.join("backups-ledger.json");
+            match req {
             CommandRequest::IntegrationsGet => {
                 let view = self.load_integrations_view_only(&integrations_file)?;
                 Ok(serde_json::to_value(view).unwrap_or_default())
@@ -7107,6 +7314,23 @@ impl CommandBus {
                 let backups: Vec<BackupSnapshotRecord> = read_json_vec(&backups_file)?;
                 Ok(json!({ "backups": backups }))
             }
+            _ => unreachable!(),
+            }
+        })
+    }
+
+    #[inline(never)]
+    fn handle_v2_backup_create<'a>(
+        &'a self,
+        store: &'a Path,
+        caller: &'a CallerContext,
+        project_dir: Option<&'a Path>,
+        req: &'a CommandRequest,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, CommandError>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            let backups_file = store.join("backups-ledger.json");
+            match req {
             CommandRequest::BackupCreate {
                 scope,
                 target_project_dir,
@@ -7292,343 +7516,443 @@ impl CommandBus {
                     "scope_coverage": strict_res.manifest.scope_coverage,
                 }))
             }
-            CommandRequest::TemplateTaskExecute {
-                task_id,
-                simulate_quota_failover,
-            } => {
-                self.handle_template_task_execute(
+            _ => unreachable!(),
+            }
+        })
+    }
+
+    #[inline(never)]
+    fn handle_v2_ops_and_bindings<'a>(
+        &'a self,
+        store: &'a Path,
+        caller: &'a CallerContext,
+        project_dir: Option<&'a Path>,
+        req: &'a CommandRequest,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, CommandError>> + Send + 'a>>
+    {
+        match req {
+            CommandRequest::TemplateTaskExecute { .. }
+            | CommandRequest::AdeTaskExecute { .. }
+            | CommandRequest::AdeTaskDiff { .. }
+            | CommandRequest::AdeTaskReview { .. }
+            | CommandRequest::TaskAgentLaunch { .. }
+            | CommandRequest::AdeTaskClaim { .. }
+            | CommandRequest::AdeTaskProgress { .. }
+            | CommandRequest::AdeTaskSubmit { .. } => {
+                self.handle_v2_ade_ops(store, caller, project_dir, req)
+            }
+            CommandRequest::DeployRecipeSubmit { .. }
+            | CommandRequest::DeployContinuationConfirmApp { .. }
+            | CommandRequest::MockServicesControl { .. }
+            | CommandRequest::IntegrationVerify { .. }
+            | CommandRequest::BackupRestore { .. }
+            | CommandRequest::TunnelReverseBind { .. }
+            | CommandRequest::TunnelReverseUnbind { .. }
+            | CommandRequest::TunnelCaddyDeploy { .. }
+            | CommandRequest::BackupPlanUpsert { .. }
+            | CommandRequest::BackupPlanList { .. }
+            | CommandRequest::BackupPlanRun { .. }
+            | CommandRequest::GitRepoOperate { .. }
+            | CommandRequest::GitOrgGiteaDeploy { .. } => {
+                self.handle_v2_deploy_mock_tunnel_git(caller, project_dir, req)
+            }
+            CommandRequest::ProjectResourceBindingsGet { .. }
+            | CommandRequest::ProjectResourceBindingsSave { .. } => {
+                self.handle_v2_resource_bindings(caller, project_dir, req)
+            }
+            _ => Box::pin(async { Err(bad_req("未知的 v2 指令")) }),
+        }
+    }
+
+    #[inline(never)]
+    fn handle_v2_ade_ops<'a>(
+        &'a self,
+        _store: &'a Path,
+        caller: &'a CallerContext,
+        project_dir: Option<&'a Path>,
+        req: &'a CommandRequest,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, CommandError>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            match req {
+                CommandRequest::TemplateTaskExecute {
                     task_id,
-                    simulate_quota_failover.unwrap_or(false),
-                )
-                .await
-            }
-            CommandRequest::AdeTaskExecute {
-                assignment_id,
-                simulate_quota_failover,
-                bound_skill_ids,
-            } => {
-                self.handle_ade_task_execute(
+                    simulate_quota_failover,
+                } => {
+                    Box::pin(self.handle_template_task_execute(
+                        task_id,
+                        simulate_quota_failover.unwrap_or(false),
+                    ))
+                    .await
+                }
+                CommandRequest::AdeTaskExecute {
                     assignment_id,
-                    simulate_quota_failover.unwrap_or(false),
-                    bound_skill_ids.as_deref(),
-                )
-                .await
-            }
-            CommandRequest::AdeTaskDiff { assignment_id } => {
-                self.enforce_v2_active_workspace_auth(caller, FadeAction::ProjectDevWrite, None)?;
-                let dir = project_dir.ok_or_else(|| bad_req("审阅差异需要指定项目目录"))?;
-                self.ade_task_diff_for_project(assignment_id, Some(dir)).await
-            }
-            CommandRequest::AdeTaskReview {
-                assignment_id,
-                decision,
-                reviewer_note,
-                line_comments,
-                expected_diff_sha256,
-                expected_base_sha,
-            } => {
-                self.handle_ade_task_review_with_lock(
+                    simulate_quota_failover,
+                    bound_skill_ids,
+                } => {
+                    self.handle_ade_task_execute(
+                        assignment_id,
+                        simulate_quota_failover.unwrap_or(false),
+                        bound_skill_ids.as_deref(),
+                    )
+                    .await
+                }
+                CommandRequest::AdeTaskDiff { assignment_id } => {
+                    self.enforce_v2_active_workspace_auth(
+                        caller,
+                        FadeAction::ProjectDevWrite,
+                        None,
+                    )?;
+                    let dir = project_dir.ok_or_else(|| bad_req("审阅差异需要指定项目目录"))?;
+                    Box::pin(self.ade_task_diff_for_project(assignment_id, Some(dir))).await
+                }
+                CommandRequest::AdeTaskReview {
                     assignment_id,
                     decision,
-                    reviewer_note.as_deref(),
+                    reviewer_note,
                     line_comments,
-                    expected_diff_sha256.as_deref(),
-                    expected_base_sha.as_deref(),
-                )
-                .await
-            }
-            CommandRequest::TaskAgentLaunch {
-                task_id,
-                assignment_id,
-                agent_id,
-                worktree_path,
-                prompt,
-                bound_skill_ids,
-            } => {
-                self.handle_task_agent_launch(
-                    project_dir,
-                    task_id.as_deref(),
-                    assignment_id.as_deref(),
-                    agent_id,
-                    worktree_path.as_deref(),
-                    prompt.as_deref(),
-                    bound_skill_ids,
-                )
-                .await
-            }
-            CommandRequest::AdeTaskClaim {
-                assignment_id,
-                agent_id,
-                note,
-            } => {
-                self.handle_ade_task_claim_scoped(
-                    project_dir,
+                    expected_diff_sha256,
+                    expected_base_sha,
+                } => {
+                    Box::pin(self.handle_ade_task_review_with_lock(
+                        assignment_id,
+                        decision,
+                        reviewer_note.as_deref(),
+                        line_comments,
+                        expected_diff_sha256.as_deref(),
+                        expected_base_sha.as_deref(),
+                    ))
+                    .await
+                }
+                CommandRequest::TaskAgentLaunch {
+                    task_id,
                     assignment_id,
                     agent_id,
-                    note.as_deref(),
-                )
-                .await
-            }
-            CommandRequest::AdeTaskProgress {
-                assignment_id,
-                progress_note,
-                progress_pct,
-            } => {
-                self.handle_ade_task_progress_scoped(
-                    project_dir,
+                    worktree_path,
+                    prompt,
+                    bound_skill_ids,
+                } => {
+                    Box::pin(self.handle_task_agent_launch(
+                        project_dir,
+                        task_id.as_deref(),
+                        assignment_id.as_deref(),
+                        agent_id,
+                        worktree_path.as_deref(),
+                        prompt.as_deref(),
+                        bound_skill_ids,
+                    ))
+                    .await
+                }
+                CommandRequest::AdeTaskClaim {
+                    assignment_id,
+                    agent_id,
+                    note,
+                } => {
+                    Box::pin(self.handle_ade_task_claim_scoped(
+                        project_dir,
+                        assignment_id,
+                        agent_id,
+                        note.as_deref(),
+                    ))
+                    .await
+                }
+                CommandRequest::AdeTaskProgress {
                     assignment_id,
                     progress_note,
-                    *progress_pct,
-                )
-                .await
-            }
-            CommandRequest::AdeTaskSubmit {
-                assignment_id,
-                summary,
-                changed_files,
-                worktree_path,
-            } => {
-                self.handle_ade_task_submit_scoped(
-                    project_dir,
+                    progress_pct,
+                } => {
+                    Box::pin(self.handle_ade_task_progress_scoped(
+                        project_dir,
+                        assignment_id,
+                        progress_note,
+                        *progress_pct,
+                    ))
+                    .await
+                }
+                CommandRequest::AdeTaskSubmit {
                     assignment_id,
                     summary,
                     changed_files,
-                    worktree_path.as_deref(),
-                )
-                .await
+                    worktree_path,
+                } => {
+                    Box::pin(self.handle_ade_task_submit_scoped(
+                        project_dir,
+                        assignment_id,
+                        summary,
+                        changed_files,
+                        worktree_path.as_deref(),
+                    ))
+                    .await
+                }
+                _ => unreachable!(),
             }
-            CommandRequest::DeployRecipeSubmit {
-                task_id,
-                worktree_path,
-                compose_yaml,
-                dockerfile,
-                run_json,
-                summary,
-            } => {
-                self.handle_deploy_recipe_submit(
+        })
+    }
+
+    #[inline(never)]
+    fn handle_v2_deploy_mock_tunnel_git<'a>(
+        &'a self,
+        caller: &'a CallerContext,
+        project_dir: Option<&'a Path>,
+        req: &'a CommandRequest,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, CommandError>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            match req {
+                CommandRequest::DeployRecipeSubmit {
                     task_id,
-                    worktree_path.as_deref(),
-                    compose_yaml.as_deref(),
-                    dockerfile.as_deref(),
-                    run_json.as_deref(),
-                    summary.as_deref(),
-                )
-                .await
-            }
-            CommandRequest::DeployContinuationConfirmApp {
-                workspace_id,
-                task_id,
-                app_name,
-                target_host_id,
-                host_port,
-                worktree_path,
-                compose_yaml,
-            } => {
-                self.handle_deploy_continuation_confirm_app(
-                    caller,
+                    worktree_path,
+                    compose_yaml,
+                    dockerfile,
+                    run_json,
+                    summary,
+                } => {
+                    Box::pin(self.handle_deploy_recipe_submit(
+                        task_id,
+                        worktree_path.as_deref(),
+                        compose_yaml.as_deref(),
+                        dockerfile.as_deref(),
+                        run_json.as_deref(),
+                        summary.as_deref(),
+                    ))
+                    .await
+                }
+                CommandRequest::DeployContinuationConfirmApp {
                     workspace_id,
                     task_id,
                     app_name,
                     target_host_id,
-                    *host_port,
-                    worktree_path.as_deref(),
-                    compose_yaml.as_deref(),
-                )
-                .await
-            }
-            CommandRequest::MockServicesControl {
-                action,
-                port,
-                auto_bind_integrations,
-            } => {
-                let status = self
-                    .control_mock_services(action, *port, *auto_bind_integrations)
+                    host_port,
+                    worktree_path,
+                    compose_yaml,
+                } => {
+                    Box::pin(self.handle_deploy_continuation_confirm_app(
+                        caller,
+                        workspace_id,
+                        task_id,
+                        app_name,
+                        target_host_id,
+                        *host_port,
+                        worktree_path.as_deref(),
+                        compose_yaml.as_deref(),
+                    ))
+                    .await
+                }
+                CommandRequest::MockServicesControl {
+                    action,
+                    port,
+                    auto_bind_integrations,
+                } => {
+                    let status = Box::pin(self.control_mock_services(
+                        action,
+                        *port,
+                        *auto_bind_integrations,
+                    ))
                     .await?;
-                Ok(serde_json::to_value(status).unwrap_or_default())
-            }
-            CommandRequest::IntegrationVerify { target } => {
-                let results = self.verify_integrations_live(target).await?;
-                let all_ok = !results.is_empty() && results.iter().all(|r| r.ok);
-                Ok(json!({
-                    "all_ok": all_ok,
-                    "results": results,
-                }))
-            }
-            CommandRequest::BackupRestore {
-                backup_id,
-                target_dir,
-                prefer_remote_download,
-                passphrase,
-            } => {
-                self.enforce_v2_active_workspace_auth(
-                    caller,
-                    FadeAction::BackupRestore,
-                    None,
-                )?;
-                let (report, encryption_format, decrypted) = self
-                    .restore_backup_phase2d_aware(
-                        project_dir,
-                        backup_id,
-                        target_dir.as_deref(),
-                        prefer_remote_download.unwrap_or(true),
-                        passphrase.as_deref(),
-                    )
-                    .await?;
-                Ok(json!({
-                    "report": report,
-                    "encryption_format": encryption_format,
-                    "decrypted": decrypted,
-                }))
-            }
-            CommandRequest::TunnelReverseBind { req } => {
-                Box::pin(self.handle_tunnel_reverse_bind(caller, req)).await
-            }
-            CommandRequest::TunnelReverseUnbind {
-                workspace_id,
-                route_id,
-            } => {
-                Box::pin(self.handle_tunnel_reverse_unbind(
-                    caller,
-                    workspace_id.as_deref(),
+                    Ok(serde_json::to_value(status).unwrap_or_default())
+                }
+                CommandRequest::IntegrationVerify { target } => {
+                    let results = Box::pin(self.verify_integrations_live(target)).await?;
+                    let all_ok = !results.is_empty() && results.iter().all(|r| r.ok);
+                    Ok(json!({
+                        "all_ok": all_ok,
+                        "results": results,
+                    }))
+                }
+                CommandRequest::BackupRestore {
+                    backup_id,
+                    target_dir,
+                    prefer_remote_download,
+                    passphrase,
+                } => {
+                    self.enforce_v2_active_workspace_auth(
+                        caller,
+                        FadeAction::BackupRestore,
+                        None,
+                    )?;
+                    let (report, encryption_format, decrypted) =
+                        Box::pin(self.restore_backup_phase2d_aware(
+                            project_dir,
+                            backup_id,
+                            target_dir.as_deref(),
+                            prefer_remote_download.unwrap_or(true),
+                            passphrase.as_deref(),
+                        ))
+                        .await?;
+                    Ok(json!({
+                        "report": report,
+                        "encryption_format": encryption_format,
+                        "decrypted": decrypted,
+                    }))
+                }
+                CommandRequest::TunnelReverseBind { req } => {
+                    Box::pin(self.handle_tunnel_reverse_bind(caller, req)).await
+                }
+                CommandRequest::TunnelReverseUnbind {
+                    workspace_id,
                     route_id,
-                ))
-                .await
-            }
-            CommandRequest::TunnelCaddyDeploy { req } => {
-                Box::pin(self.handle_tunnel_caddy_deploy(caller, req)).await
-            }
-            CommandRequest::BackupPlanUpsert { req } => {
-                Box::pin(self.handle_backup_plan_upsert(caller, req)).await
-            }
-            CommandRequest::BackupPlanList { workspace_id } => {
-                self.handle_backup_plan_list(caller, workspace_id.as_deref())
-            }
-            CommandRequest::BackupPlanRun { req } => {
-                Box::pin(self.handle_backup_plan_run(caller, project_dir, req)).await
-            }
-            CommandRequest::GitRepoOperate { req } => {
-                Box::pin(self.handle_git_repo_operate(caller, req)).await
-            }
-            CommandRequest::GitOrgGiteaDeploy { req } => {
-                Box::pin(self.handle_git_org_gitea_deploy(caller, req)).await
-            }
-            CommandRequest::ProjectResourceBindingsGet {
-                project_dir: req_proj_dir,
-            } => {
-                self.enforce_v2_active_workspace_auth(
-                    caller,
-                    FadeAction::ProjectReadMeta,
-                    None,
-                )?;
-                let raw_root = req_proj_dir
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(PathBuf::from)
-                    .or_else(|| project_dir.map(Path::to_path_buf))
-                    .ok_or_else(|| bad_req("读取项目资源绑定需要提供 project_dir"))?;
-                let root = crate::sandbox::find_project_root(&raw_root).ok_or_else(|| {
-                    CommandError {
-                        code: ErrorCode::ProjectNotFound,
-                        message: format!(
-                            "目标目录不是有效的 WPMMCC 项目（缺少 wpmmcc.json）: {}",
-                            raw_root.display()
-                        ),
-                        hint: "请先初始化项目或选择包含 wpmmcc.json 的项目目录。".into(),
-                        retryable: false,
-                        trace_id: None,
-                    }
-                })?;
-                let project = crate::load_project(&root)?;
-                let bindings_path = crate::sandbox::safe_join_in_sandbox(
-                    &root,
-                    ".wpmmcc-dev/resource-bindings.json",
-                )?;
-                let mut dto = if bindings_path.is_file() {
-                    let raw = fs::read_to_string(&bindings_path)
-                        .map_err(|e| io_err(format!("读取 resource-bindings.json 失败: {e}")))?;
-                    serde_json::from_str::<wpmmcc_protocol::ProjectResourceBindingsDto>(&raw)
-                        .map_err(|e| bad_req(format!("解析 resource-bindings.json 失败: {e}")))?
-                } else {
-                    wpmmcc_protocol::ProjectResourceBindingsDto::default()
-                };
-                dto.project_dir = root.to_string_lossy().to_string();
-                if dto.project_id.is_none() {
-                    dto.project_id = Some(project.project_id);
+                } => {
+                    Box::pin(self.handle_tunnel_reverse_unbind(
+                        caller,
+                        workspace_id.as_deref(),
+                        route_id,
+                    ))
+                    .await
                 }
-                Ok(json!({ "bindings": dto }))
-            }
-            CommandRequest::ProjectResourceBindingsSave { bindings } => {
-                self.enforce_v2_active_workspace_auth(
-                    caller,
-                    FadeAction::ProjectDevWrite,
-                    None,
-                )?;
-                let raw_root = if !bindings.project_dir.trim().is_empty() {
-                    PathBuf::from(bindings.project_dir.trim())
-                } else if let Some(p) = project_dir {
-                    p.to_path_buf()
-                } else {
-                    return Err(bad_req("保存项目资源绑定需要提供 project_dir"));
-                };
-                if !raw_root.is_dir() {
-                    return Err(bad_req(format!(
-                        "项目目录不存在: {}",
-                        raw_root.display()
-                    )));
+                CommandRequest::TunnelCaddyDeploy { req } => {
+                    Box::pin(self.handle_tunnel_caddy_deploy(caller, req)).await
                 }
-                let root = crate::sandbox::find_project_root(&raw_root).ok_or_else(|| {
-                    CommandError {
-                        code: ErrorCode::ProjectNotFound,
-                        message: format!(
-                            "目标目录不是有效的 WPMMCC 项目（缺少 wpmmcc.json），已拒绝写入资源绑定: {}",
-                            raw_root.display()
-                        ),
-                        hint: "仅允许在包含 wpmmcc.json 的有效项目目录中保存资源绑定。".into(),
-                        retryable: false,
-                        trace_id: None,
-                    }
-                })?;
-                let project = crate::load_project(&root)?;
-                let meta_dir = crate::sandbox::safe_join_in_sandbox(&root, ".wpmmcc-dev")?;
-                fs::create_dir_all(&meta_dir)
-                    .map_err(|e| io_err(format!("创建 .wpmmcc-dev 目录失败: {e}")))?;
-                let dedup = |items: &[String]| -> Vec<String> {
-                    let mut out = Vec::new();
-                    for item in items {
-                        let t = item.trim();
-                        if !t.is_empty() && !out.iter().any(|x| x == t) {
-                            out.push(t.to_string());
+                CommandRequest::BackupPlanUpsert { req } => {
+                    Box::pin(self.handle_backup_plan_upsert(caller, req)).await
+                }
+                CommandRequest::BackupPlanList { workspace_id } => {
+                    self.handle_backup_plan_list(caller, workspace_id.as_deref())
+                }
+                CommandRequest::BackupPlanRun { req } => {
+                    Box::pin(self.handle_backup_plan_run(caller, project_dir, req)).await
+                }
+                CommandRequest::GitRepoOperate { req } => {
+                    Box::pin(self.handle_git_repo_operate(caller, req)).await
+                }
+                CommandRequest::GitOrgGiteaDeploy { req } => {
+                    Box::pin(self.handle_git_org_gitea_deploy(caller, req)).await
+                }
+                _ => unreachable!(),
+            }
+        })
+    }
+
+    #[inline(never)]
+    fn handle_v2_resource_bindings<'a>(
+        &'a self,
+        caller: &'a CallerContext,
+        project_dir: Option<&'a Path>,
+        req: &'a CommandRequest,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, CommandError>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            match req {
+                CommandRequest::ProjectResourceBindingsGet {
+                    project_dir: req_proj_dir,
+                } => {
+                    self.enforce_v2_active_workspace_auth(
+                        caller,
+                        FadeAction::ProjectReadMeta,
+                        None,
+                    )?;
+                    let raw_root = req_proj_dir
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(PathBuf::from)
+                        .or_else(|| project_dir.map(Path::to_path_buf))
+                        .ok_or_else(|| bad_req("读取项目资源绑定需要提供 project_dir"))?;
+                    let root = crate::sandbox::find_project_root(&raw_root).ok_or_else(|| {
+                        CommandError {
+                            code: ErrorCode::ProjectNotFound,
+                            message: format!(
+                                "目标目录不是有效的 WPMMCC 项目（缺少 wpmmcc.json）: {}",
+                                raw_root.display()
+                            ),
+                            hint: "请先初始化项目或选择包含 wpmmcc.json 的项目目录。".into(),
+                            retryable: false,
+                            trace_id: None,
                         }
+                    })?;
+                    let project = crate::load_project(&root)?;
+                    let bindings_path = crate::sandbox::safe_join_in_sandbox(
+                        &root,
+                        ".wpmmcc-dev/resource-bindings.json",
+                    )?;
+                    let mut dto = if bindings_path.is_file() {
+                        let raw = fs::read_to_string(&bindings_path).map_err(|e| {
+                            io_err(format!("读取 resource-bindings.json 失败: {e}"))
+                        })?;
+                        serde_json::from_str::<wpmmcc_protocol::ProjectResourceBindingsDto>(&raw)
+                            .map_err(|e| {
+                                bad_req(format!("解析 resource-bindings.json 失败: {e}"))
+                            })?
+                    } else {
+                        wpmmcc_protocol::ProjectResourceBindingsDto::default()
+                    };
+                    dto.project_dir = root.to_string_lossy().to_string();
+                    if dto.project_id.is_none() {
+                        dto.project_id = Some(project.project_id);
                     }
-                    out
-                };
-                let project_id = bindings
-                    .project_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .or(Some(project.project_id));
-                let saved = wpmmcc_protocol::ProjectResourceBindingsDto {
-                    project_dir: root.to_string_lossy().to_string(),
-                    project_id,
-                    container_ids: dedup(&bindings.container_ids),
-                    app_ids: dedup(&bindings.app_ids),
-                    data_connection_ids: dedup(&bindings.data_connection_ids),
-                    server_ids: dedup(&bindings.server_ids),
-                    updated_at: Utc::now().to_rfc3339(),
-                };
-                let bindings_path = crate::sandbox::safe_join_in_sandbox(
-                    &root,
-                    ".wpmmcc-dev/resource-bindings.json",
-                )?;
-                atomic_write_json(&bindings_path, &saved)
-                    .map_err(|e| io_err(format!("保存 resource-bindings.json 失败: {e}")))?;
-                Ok(json!({ "bindings": saved }))
+                    Ok(json!({ "bindings": dto }))
+                }
+                CommandRequest::ProjectResourceBindingsSave { bindings } => {
+                    self.enforce_v2_active_workspace_auth(
+                        caller,
+                        FadeAction::ProjectDevWrite,
+                        None,
+                    )?;
+                    let raw_root = if !bindings.project_dir.trim().is_empty() {
+                        PathBuf::from(bindings.project_dir.trim())
+                    } else if let Some(p) = project_dir {
+                        p.to_path_buf()
+                    } else {
+                        return Err(bad_req("保存项目资源绑定需要提供 project_dir"));
+                    };
+                    if !raw_root.is_dir() {
+                        return Err(bad_req(format!(
+                            "项目目录不存在: {}",
+                            raw_root.display()
+                        )));
+                    }
+                    let root = crate::sandbox::find_project_root(&raw_root).ok_or_else(|| {
+                        CommandError {
+                            code: ErrorCode::ProjectNotFound,
+                            message: format!(
+                                "目标目录不是有效的 WPMMCC 项目（缺少 wpmmcc.json），已拒绝写入资源绑定: {}",
+                                raw_root.display()
+                            ),
+                            hint: "仅允许在包含 wpmmcc.json 的有效项目目录中保存资源绑定。".into(),
+                            retryable: false,
+                            trace_id: None,
+                        }
+                    })?;
+                    let project = crate::load_project(&root)?;
+                    let meta_dir = crate::sandbox::safe_join_in_sandbox(&root, ".wpmmcc-dev")?;
+                    fs::create_dir_all(&meta_dir)
+                        .map_err(|e| io_err(format!("创建 .wpmmcc-dev 目录失败: {e}")))?;
+                    let dedup = |items: &[String]| -> Vec<String> {
+                        let mut out = Vec::new();
+                        for item in items {
+                            let t = item.trim();
+                            if !t.is_empty() && !out.iter().any(|x| x == t) {
+                                out.push(t.to_string());
+                            }
+                        }
+                        out
+                    };
+                    let project_id = bindings
+                        .project_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .or(Some(project.project_id));
+                    let saved = wpmmcc_protocol::ProjectResourceBindingsDto {
+                        project_dir: root.to_string_lossy().to_string(),
+                        project_id,
+                        container_ids: dedup(&bindings.container_ids),
+                        app_ids: dedup(&bindings.app_ids),
+                        data_connection_ids: dedup(&bindings.data_connection_ids),
+                        server_ids: dedup(&bindings.server_ids),
+                        updated_at: Utc::now().to_rfc3339(),
+                    };
+                    let bindings_path = crate::sandbox::safe_join_in_sandbox(
+                        &root,
+                        ".wpmmcc-dev/resource-bindings.json",
+                    )?;
+                    atomic_write_json(&bindings_path, &saved)
+                        .map_err(|e| io_err(format!("保存 resource-bindings.json 失败: {e}")))?;
+                    Ok(json!({ "bindings": saved }))
+                }
+                _ => unreachable!(),
             }
-            _ => Err(bad_req("未知的 v2 指令")),
-        }
+        })
     }
 
     pub(crate) fn integrations_scope_from_path(path: &Path) -> String {
