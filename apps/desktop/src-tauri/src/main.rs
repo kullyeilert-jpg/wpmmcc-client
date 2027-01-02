@@ -83,32 +83,6 @@ fn parse_arg_value(args: &[String], flag: &str) -> Option<String> {
     None
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{has_arg_flag, parse_arg_value};
-
-    #[test]
-    fn b02_arg_flag_detection_catches_bare_and_valued_test_flags() {
-        let bare: Vec<String> = vec!["wpmmcc-desktop".into(), "--ui-e2e".into()];
-        assert!(has_arg_flag(&bare, "--ui-e2e"));
-        assert_eq!(parse_arg_value(&bare, "--ui-e2e"), None);
-        assert!(!has_arg_flag(&bare, "--ui-bridge"));
-
-        let valued: Vec<String> = vec![
-            "wpmmcc-desktop".into(),
-            "--ui-bridge=127.0.0.1:0".into(),
-            "--profile".into(),
-            "demo".into(),
-        ];
-        assert!(has_arg_flag(&valued, "--ui-bridge"));
-        assert_eq!(
-            parse_arg_value(&valued, "--ui-bridge").as_deref(),
-            Some("127.0.0.1:0")
-        );
-        assert_eq!(parse_arg_value(&valued, "--profile").as_deref(), Some("demo"));
-    }
-}
-
 #[cfg(target_os = "linux")]
 fn should_reexec_with_dmabuf_disabled() -> bool {
     if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_some()
@@ -137,5 +111,31 @@ fn reexec_without_dmabuf() {
             .env("WEBKIT_DISABLE_DMABUF_RENDERER", "1")
             .env("WPMMCC_WEBKIT_GUARD", "1")
             .exec();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{has_arg_flag, parse_arg_value};
+
+    #[test]
+    fn b02_arg_flag_detection_catches_bare_and_valued_test_flags() {
+        let bare: Vec<String> = vec!["wpmmcc-desktop".into(), "--ui-e2e".into()];
+        assert!(has_arg_flag(&bare, "--ui-e2e"));
+        assert_eq!(parse_arg_value(&bare, "--ui-e2e"), None);
+        assert!(!has_arg_flag(&bare, "--ui-bridge"));
+
+        let valued: Vec<String> = vec![
+            "wpmmcc-desktop".into(),
+            "--ui-bridge=127.0.0.1:0".into(),
+            "--profile".into(),
+            "demo".into(),
+        ];
+        assert!(has_arg_flag(&valued, "--ui-bridge"));
+        assert_eq!(
+            parse_arg_value(&valued, "--ui-bridge").as_deref(),
+            Some("127.0.0.1:0")
+        );
+        assert_eq!(parse_arg_value(&valued, "--profile").as_deref(), Some("demo"));
     }
 }

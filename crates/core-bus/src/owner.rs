@@ -989,6 +989,65 @@ fn reconcile_startup_orphans(bus: &CommandBus, current_owner_instance_id: &str, 
     }
 }
 
+async fn log_owner_http_request(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    use tracing::Instrument as _;
+
+    let started = std::time::Instant::now();
+    let incoming = req
+        .headers()
+        .get(wpmmcc_protocol::channel::CHANNEL_TRACE_ID_HEADER)
+        .and_then(|v| v.to_str().ok());
+    let trace_id = crate::trace_ctx::resolve_or_generate(incoming);
+    let method = req.method().clone();
+    let path = req
+        .extensions()
+        .get::<axum::extract::MatchedPath>()
+        .map(|m| m.as_str().to_string())
+        .unwrap_or_else(|| req.uri().path().to_string());
+    let req_span = tracing::info_span!(
+        target: "wpmmcc_core_bus::owner_http",
+        "owner.http.request",
+        trace_id = %trace_id,
+        method = %method,
+        path = %path
+    );
+    let mut resp = crate::trace_ctx::with_trace_id(
+        trace_id.clone(),
+        next.run(req).instrument(req_span),
+    )
+    .await;
+    let effective_trace = resp
+        .headers()
+        .get(wpmmcc_protocol::channel::CHANNEL_TRACE_ID_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(wpmmcc_protocol::channel::normalize_trace_id)
+        .unwrap_or_else(|| trace_id.clone());
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    tracing::info!(
+        target: "wpmmcc_core_bus::owner_http",
+        trace_id = %effective_trace,
+        method = %method,
+        path = %path,
+        status = resp.status().as_u16(),
+        elapsed_ms = elapsed_ms,
+        "owner.http.request"
+    );
+    if !resp
+        .headers()
+        .contains_key(wpmmcc_protocol::channel::CHANNEL_TRACE_ID_HEADER)
+        && let Ok(hv) = HeaderValue::from_str(&effective_trace)
+    {
+        resp.headers_mut().insert(
+            axum::http::header::HeaderName::from_static("x-wpmmcc-trace"),
+            hv,
+        );
+    }
+    resp
+}
+
 fn build_owner_router(state: OwnerState) -> Router {
     Router::new()
         .route("/health", get(handle_health))
@@ -1019,6 +1078,7 @@ fn build_owner_router(state: OwnerState) -> Router {
         .route("/v1/watcher/unwatch", post(handle_watcher_unwatch))
         .route("/v1/owner/shutdown", post(handle_owner_shutdown))
         .route("/notify", post(handle_owner_notify))
+        .route_layer(axum::middleware::from_fn(log_owner_http_request))
         .with_state(state)
 }
 
@@ -1226,7 +1286,10 @@ async fn handle_dispatch(
         .get(wpmmcc_protocol::channel::CHANNEL_TRACE_ID_HEADER)
         .and_then(|v| v.to_str().ok())
         .or(payload.trace_id.as_deref());
-    let trace_id = crate::trace_ctx::resolve_or_generate(incoming_trace);
+    let trace_id = incoming_trace
+        .and_then(wpmmcc_protocol::channel::normalize_trace_id)
+        .or_else(crate::trace_ctx::current_trace_id)
+        .unwrap_or_else(|| crate::trace_ctx::resolve_or_generate(None));
     let mut resp = handle_dispatch_inner(state, headers, query, payload, trace_id.clone()).await;
     if let Ok(hv) = HeaderValue::from_str(&trace_id) {
         resp.headers_mut().insert(
@@ -3159,13 +3222,14 @@ impl OwnerClient {
         client_version: &str,
     ) -> Result<ProtocolHandshake, CommandError> {
         let url = format!("http://{}/v1/handshake", self.info.listen_addr);
-        let resp = self
-            .http
-            .get(&url)
-            .header("X-Wpmmcc-Protocol-Version", client_version)
-            .send()
-            .await
-            .map_err(|e| owner_unavailable(&format!("Owner handshake 请求失败: {e}")))?;
+        let resp = with_owner_trace_header(
+            self.http
+                .get(&url)
+                .header("X-Wpmmcc-Protocol-Version", client_version),
+        )
+        .send()
+        .await
+        .map_err(|e| owner_unavailable(&format!("Owner handshake 请求失败: {e}")))?;
         decode_json_or_cmd_err(resp).await
     }
 
@@ -3413,13 +3477,12 @@ impl OwnerClient {
             "http://{}/v1/operations/by-idempotency-key/{encoded}",
             self.info.listen_addr
         );
-        let resp = self
-            .http
-            .get(&url)
-            .bearer_auth(&self.info.token)
-            .send()
-            .await
-            .map_err(|e| owner_unavailable(&format!("按幂等键查询 operation 失败: {e}")))?;
+        let resp = with_owner_trace_header(
+            self.http.get(&url).bearer_auth(&self.info.token),
+        )
+        .send()
+        .await
+        .map_err(|e| owner_unavailable(&format!("按幂等键查询 operation 失败: {e}")))?;
         if resp.status() == StatusCode::NOT_FOUND {
             return Ok(None);
         }
@@ -3439,14 +3502,15 @@ impl OwnerClient {
             self.info.listen_addr,
             encode_url_path_segment(operation_id)
         );
-        let resp = self
-            .http
-            .get(&url)
-            .bearer_auth(&self.info.token)
-            .timeout(Duration::from_millis((clamped as u64) + 15_000))
-            .send()
-            .await
-            .map_err(|e| owner_unavailable(&format!("等待 operation 完成失败: {e}")))?;
+        let resp = with_owner_trace_header(
+            self.http
+                .get(&url)
+                .bearer_auth(&self.info.token)
+                .timeout(Duration::from_millis((clamped as u64) + 15_000)),
+        )
+        .send()
+        .await
+        .map_err(|e| owner_unavailable(&format!("等待 operation 完成失败: {e}")))?;
         decode_json_or_cmd_err(resp).await
     }
 
@@ -3460,26 +3524,26 @@ impl OwnerClient {
         if let Some(pid) = project_id.map(str::trim).filter(|s| !s.is_empty()) {
             params.push(("project_id", pid));
         }
-        let resp = self
-            .http
-            .get(&url)
-            .bearer_auth(&self.info.token)
-            .query(&params)
-            .send()
-            .await
-            .map_err(|e| owner_unavailable(&format!("查询 operations 失败: {e}")))?;
+        let resp = with_owner_trace_header(
+            self.http
+                .get(&url)
+                .bearer_auth(&self.info.token)
+                .query(&params),
+        )
+        .send()
+        .await
+        .map_err(|e| owner_unavailable(&format!("查询 operations 失败: {e}")))?;
         decode_json_or_cmd_err(resp).await
     }
 
     pub async fn get_operation(&self, operation_id: &str) -> Result<OperationRecord, CommandError> {
         let url = format!("http://{}/v1/operations/{operation_id}", self.info.listen_addr);
-        let resp = self
-            .http
-            .get(&url)
-            .bearer_auth(&self.info.token)
-            .send()
-            .await
-            .map_err(|e| owner_unavailable(&format!("查询 operation 失败: {e}")))?;
+        let resp = with_owner_trace_header(
+            self.http.get(&url).bearer_auth(&self.info.token),
+        )
+        .send()
+        .await
+        .map_err(|e| owner_unavailable(&format!("查询 operation 失败: {e}")))?;
         decode_json_or_cmd_err(resp).await
     }
 
@@ -3491,13 +3555,12 @@ impl OwnerClient {
             "http://{}/v1/operations/{operation_id}/cancel",
             self.info.listen_addr
         );
-        let resp = self
-            .http
-            .post(&url)
-            .bearer_auth(&self.info.token)
-            .send()
-            .await
-            .map_err(|e| owner_unavailable(&format!("取消 operation 失败: {e}")))?;
+        let resp = with_owner_trace_header(
+            self.http.post(&url).bearer_auth(&self.info.token),
+        )
+        .send()
+        .await
+        .map_err(|e| owner_unavailable(&format!("取消 operation 失败: {e}")))?;
         decode_json_or_cmd_err(resp).await
     }
 
@@ -3507,7 +3570,9 @@ impl OwnerClient {
         epoch: Option<&str>,
     ) -> Result<EventsPollResponse, CommandError> {
         let url = format!("http://{}/v1/events", self.info.listen_addr);
-        let mut req = self.http.get(&url).bearer_auth(&self.info.token);
+        let mut req = with_owner_trace_header(
+            self.http.get(&url).bearer_auth(&self.info.token),
+        );
         let mut params: Vec<(&str, String)> = Vec::new();
         if let Some(seq) = since_seq {
             params.push(("since_seq", seq.to_string()));
@@ -3527,13 +3592,12 @@ impl OwnerClient {
 
     pub async fn l3_pending(&self) -> Result<Vec<L3PendingRequest>, CommandError> {
         let url = format!("http://{}/v1/l3/pending", self.info.listen_addr);
-        let resp = self
-            .http
-            .get(&url)
-            .bearer_auth(&self.info.token)
-            .send()
-            .await
-            .map_err(|e| owner_unavailable(&format!("查询 L3 待审批列表失败: {e}")))?;
+        let resp = with_owner_trace_header(
+            self.http.get(&url).bearer_auth(&self.info.token),
+        )
+        .send()
+        .await
+        .map_err(|e| owner_unavailable(&format!("查询 L3 待审批列表失败: {e}")))?;
         decode_json_or_cmd_err(resp).await
     }
 
@@ -3543,14 +3607,15 @@ impl OwnerClient {
         ttl_secs: u64,
     ) -> Result<String, CommandError> {
         let url = format!("http://{}/v1/l3/approve", self.info.listen_addr);
-        let mut req = self
-            .http
-            .post(&url)
-            .bearer_auth(&self.info.token)
-            .json(&L3ApproveRequest {
-                request_id: request_id.to_string(),
-                ttl_secs: Some(ttl_secs),
-            });
+        let mut req = with_owner_trace_header(
+            self.http
+                .post(&url)
+                .bearer_auth(&self.info.token)
+                .json(&L3ApproveRequest {
+                    request_id: request_id.to_string(),
+                    ttl_secs: Some(ttl_secs),
+                }),
+        );
         if let Some(ref secret) = self.ui_secret {
             req = req.header("X-Wpmmcc-Ui-Secret", secret);
         }
@@ -3572,15 +3637,16 @@ impl OwnerClient {
         ttl_secs: u64,
     ) -> Result<String, CommandError> {
         let url = format!("http://{}/v1/l3/issue-ticket", self.info.listen_addr);
-        let mut req = self
-            .http
-            .post(&url)
-            .bearer_auth(&self.info.token)
-            .json(&L3IssueTicketRequest {
-                project_dir: project_dir.map(|p| p.to_string_lossy().to_string()),
-                request: request.clone(),
-                ttl_secs: Some(ttl_secs),
-            });
+        let mut req = with_owner_trace_header(
+            self.http
+                .post(&url)
+                .bearer_auth(&self.info.token)
+                .json(&L3IssueTicketRequest {
+                    project_dir: project_dir.map(|p| p.to_string_lossy().to_string()),
+                    request: request.clone(),
+                    ttl_secs: Some(ttl_secs),
+                }),
+        );
         if let Some(ref secret) = self.ui_secret {
             req = req.header("X-Wpmmcc-Ui-Secret", secret);
         }
@@ -3600,16 +3666,17 @@ impl OwnerClient {
         project_dir: &str,
     ) -> Result<Vec<RunTargetDef>, CommandError> {
         let url = format!("http://{}/v1/projects/run-targets", self.info.listen_addr);
-        let resp = self
-            .http
-            .post(&url)
-            .bearer_auth(&self.info.token)
-            .json(&ProjectDirRequest {
-                project_dir: project_dir.to_string(),
-            })
-            .send()
-            .await
-            .map_err(|e| owner_unavailable(&format!("查询 run_targets 失败: {e}")))?;
+        let resp = with_owner_trace_header(
+            self.http
+                .post(&url)
+                .bearer_auth(&self.info.token)
+                .json(&ProjectDirRequest {
+                    project_dir: project_dir.to_string(),
+                }),
+        )
+        .send()
+        .await
+        .map_err(|e| owner_unavailable(&format!("查询 run_targets 失败: {e}")))?;
         decode_json_or_cmd_err(resp).await
     }
 
@@ -3621,16 +3688,17 @@ impl OwnerClient {
             "http://{}/v1/projects/workspace-services",
             self.info.listen_addr
         );
-        let resp = self
-            .http
-            .post(&url)
-            .bearer_auth(&self.info.token)
-            .json(&ProjectDirRequest {
-                project_dir: project_dir.to_string(),
-            })
-            .send()
-            .await
-            .map_err(|e| owner_unavailable(&format!("查询 workspace_services 失败: {e}")))?;
+        let resp = with_owner_trace_header(
+            self.http
+                .post(&url)
+                .bearer_auth(&self.info.token)
+                .json(&ProjectDirRequest {
+                    project_dir: project_dir.to_string(),
+                }),
+        )
+        .send()
+        .await
+        .map_err(|e| owner_unavailable(&format!("查询 workspace_services 失败: {e}")))?;
         decode_json_or_cmd_err(resp).await
     }
 
@@ -3641,18 +3709,19 @@ impl OwnerClient {
         project_dir: Option<&str>,
     ) -> Result<PreviewProxyInfo, CommandError> {
         let url = format!("http://{}/v1/preview/start", self.info.listen_addr);
-        let resp = self
-            .http
-            .post(&url)
-            .bearer_auth(&self.info.token)
-            .json(&PreviewStartRequest {
-                service_id: service_id.to_string(),
-                upstream_url: upstream_url.to_string(),
-                project_dir: project_dir.map(ToString::to_string),
-            })
-            .send()
-            .await
-            .map_err(|e| owner_unavailable(&format!("启动预览代理失败: {e}")))?;
+        let resp = with_owner_trace_header(
+            self.http
+                .post(&url)
+                .bearer_auth(&self.info.token)
+                .json(&PreviewStartRequest {
+                    service_id: service_id.to_string(),
+                    upstream_url: upstream_url.to_string(),
+                    project_dir: project_dir.map(ToString::to_string),
+                }),
+        )
+        .send()
+        .await
+        .map_err(|e| owner_unavailable(&format!("启动预览代理失败: {e}")))?;
         decode_json_or_cmd_err(resp).await
     }
 
@@ -3662,17 +3731,18 @@ impl OwnerClient {
         project_dir: Option<&str>,
     ) -> Result<PreviewProxyInfo, CommandError> {
         let url = format!("http://{}/v1/preview/stop", self.info.listen_addr);
-        let resp = self
-            .http
-            .post(&url)
-            .bearer_auth(&self.info.token)
-            .json(&PreviewStopRequest {
-                service_id: service_id.to_string(),
-                project_dir: project_dir.map(ToString::to_string),
-            })
-            .send()
-            .await
-            .map_err(|e| owner_unavailable(&format!("停止预览代理失败: {e}")))?;
+        let resp = with_owner_trace_header(
+            self.http
+                .post(&url)
+                .bearer_auth(&self.info.token)
+                .json(&PreviewStopRequest {
+                    service_id: service_id.to_string(),
+                    project_dir: project_dir.map(ToString::to_string),
+                }),
+        )
+        .send()
+        .await
+        .map_err(|e| owner_unavailable(&format!("停止预览代理失败: {e}")))?;
         decode_json_or_cmd_err(resp).await
     }
 
@@ -3686,14 +3756,15 @@ impl OwnerClient {
         if let Some(pd) = project_dir {
             params.push(("project_dir", pd.to_string()));
         }
-        let resp = self
-            .http
-            .get(&url)
-            .bearer_auth(&self.info.token)
-            .query(&params)
-            .send()
-            .await
-            .map_err(|e| owner_unavailable(&format!("获取预览遥测失败: {e}")))?;
+        let resp = with_owner_trace_header(
+            self.http
+                .get(&url)
+                .bearer_auth(&self.info.token)
+                .query(&params),
+        )
+        .send()
+        .await
+        .map_err(|e| owner_unavailable(&format!("获取预览遥测失败: {e}")))?;
         decode_json_or_cmd_err(resp).await
     }
 
@@ -3704,17 +3775,18 @@ impl OwnerClient {
         project_dir: Option<&str>,
     ) -> Result<bool, CommandError> {
         let url = format!("http://{}/v1/preview/lease", self.info.listen_addr);
-        let resp = self
-            .http
-            .post(&url)
-            .bearer_auth(&self.info.token)
-            .json(&PreviewLeaseRequest {
-                service_id: service_id.to_string(),
-                project_dir: project_dir.map(ToString::to_string),
-            })
-            .send()
-            .await
-            .map_err(|e| owner_unavailable(&format!("续租预览代理失败: {e}")))?;
+        let resp = with_owner_trace_header(
+            self.http
+                .post(&url)
+                .bearer_auth(&self.info.token)
+                .json(&PreviewLeaseRequest {
+                    service_id: service_id.to_string(),
+                    project_dir: project_dir.map(ToString::to_string),
+                }),
+        )
+        .send()
+        .await
+        .map_err(|e| owner_unavailable(&format!("续租预览代理失败: {e}")))?;
         let val: serde_json::Value = decode_json_or_cmd_err(resp).await?;
         Ok(val
             .get("renewed")
@@ -3725,16 +3797,17 @@ impl OwnerClient {
     /// K22: Register a project directory for in-owner echo-suppressed file watching.
     pub async fn watch_project(&self, project_dir: &str) -> Result<(), CommandError> {
         let url = format!("http://{}/v1/watcher/watch", self.info.listen_addr);
-        let resp = self
-            .http
-            .post(&url)
-            .bearer_auth(&self.info.token)
-            .json(&ProjectDirRequest {
-                project_dir: project_dir.to_string(),
-            })
-            .send()
-            .await
-            .map_err(|e| owner_unavailable(&format!("注册项目监听失败: {e}")))?;
+        let resp = with_owner_trace_header(
+            self.http
+                .post(&url)
+                .bearer_auth(&self.info.token)
+                .json(&ProjectDirRequest {
+                    project_dir: project_dir.to_string(),
+                }),
+        )
+        .send()
+        .await
+        .map_err(|e| owner_unavailable(&format!("注册项目监听失败: {e}")))?;
         let _: serde_json::Value = decode_json_or_cmd_err(resp).await?;
         Ok(())
     }
@@ -3742,16 +3815,17 @@ impl OwnerClient {
     /// K22: Unregister a project directory from the in-owner file watcher.
     pub async fn unwatch_project(&self, project_dir: &str) -> Result<bool, CommandError> {
         let url = format!("http://{}/v1/watcher/unwatch", self.info.listen_addr);
-        let resp = self
-            .http
-            .post(&url)
-            .bearer_auth(&self.info.token)
-            .json(&ProjectDirRequest {
-                project_dir: project_dir.to_string(),
-            })
-            .send()
-            .await
-            .map_err(|e| owner_unavailable(&format!("取消项目监听失败: {e}")))?;
+        let resp = with_owner_trace_header(
+            self.http
+                .post(&url)
+                .bearer_auth(&self.info.token)
+                .json(&ProjectDirRequest {
+                    project_dir: project_dir.to_string(),
+                }),
+        )
+        .send()
+        .await
+        .map_err(|e| owner_unavailable(&format!("取消项目监听失败: {e}")))?;
         let val: serde_json::Value = decode_json_or_cmd_err(resp).await?;
         Ok(val
             .get("removed")
@@ -3771,11 +3845,12 @@ impl OwnerClient {
 
     pub async fn shutdown_if_idle(&self) -> Result<(), CommandError> {
         let url = format!("http://{}/v1/owner/shutdown", self.info.listen_addr);
-        let mut req = self
-            .http
-            .post(&url)
-            .bearer_auth(&self.info.token)
-            .header(reqwest::header::CONNECTION, "close");
+        let mut req = with_owner_trace_header(
+            self.http
+                .post(&url)
+                .bearer_auth(&self.info.token)
+                .header(reqwest::header::CONNECTION, "close"),
+        );
         if let Some(ref secret) = self.ui_secret {
             req = req.header("X-Wpmmcc-Ui-Secret", secret);
         }
@@ -3786,6 +3861,14 @@ impl OwnerClient {
         let _: serde_json::Value = decode_json_or_cmd_err(resp).await?;
         self.release_parent_stdin();
         Ok(())
+    }
+}
+
+fn with_owner_trace_header(req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+    if let Some(tid) = crate::trace_ctx::current_trace_id() {
+        req.header(wpmmcc_protocol::channel::CHANNEL_TRACE_ID_HEADER, tid)
+    } else {
+        req
     }
 }
 

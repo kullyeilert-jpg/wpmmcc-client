@@ -3130,7 +3130,7 @@ impl CommandBus {
                 };
             }
             CommandRequest::AgentUninstall { agent_id, scope } => {
-                let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+                let home = self.resolve_agent_home_dir();
                 let adapters_override = self.profile.resolve_registry_asset("agent-adapters.json");
                 let resolved_proj = project_dir.and_then(sandbox::find_project_root);
                 let _ = fs::create_dir_all(self.membership_backups_dir());
@@ -8511,7 +8511,7 @@ impl CommandBus {
     }
 
     async fn handle_agent_scan(&self, project_dir: Option<&Path>) -> Vec<AgentAdapterStatus> {
-        let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+        let home = self.resolve_agent_home_dir();
         let mcp_bin = self.resolve_effective_mcp_bin();
         let extra_args = self.mcp_extra_args();
         let adapters_override = self.profile.resolve_registry_asset("agent-adapters.json");
@@ -8539,7 +8539,7 @@ impl CommandBus {
         agent_id: &str,
         scope: &str,
     ) -> Result<AgentAdapterStatus, String> {
-        let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+        let home = self.resolve_agent_home_dir();
         let mcp_bin = self.resolve_effective_mcp_bin();
         let extra_args = self.mcp_extra_args();
         let adapters_override = self.profile.resolve_registry_asset("agent-adapters.json");
@@ -14888,7 +14888,7 @@ impl CommandBus {
         scope: &str,
         uninstall: bool,
     ) -> Result<wpmmcc_protocol::AdapterChangePreview, String> {
-        let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+        let home = self.resolve_agent_home_dir();
         let adapters_override = self.profile.resolve_registry_asset("agent-adapters.json");
         let resolved_proj = project_dir.and_then(sandbox::find_project_root);
         let proj_arg = resolved_proj.as_deref().or(project_dir);
@@ -39971,7 +39971,7 @@ compose_service = "db"
         }
 
         // 4. Genuine internal I/O errors (e.g. hardware EIO / Other) must NOT be masked
-        let genuine_io = std::io::Error::new(std::io::ErrorKind::Other, "simulated bus i/o failure");
+        let genuine_io = std::io::Error::other("simulated bus i/o failure");
         let mapped = project_init_io_err("写入失败", Path::new("/tmp/x"), &genuine_io);
         assert_eq!(mapped.code, ErrorCode::InternalError);
 

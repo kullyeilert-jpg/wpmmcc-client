@@ -397,6 +397,135 @@ describe("Batch 4 Client Wiring & UX02", () => {
     });
   });
 
+  it("WorkflowsView (b12_wf_save_run_race): stale workflow_list from mount or refreshToken never disables wf-publish-app-btn after save nor wipes wf-run-history-item-* after Save & Run", async () => {
+    const ws = createDefaultPersonalWorkspace();
+    const listResolvers: Array<(v: unknown) => void> = [];
+    let savedWorkflowId = "";
+    let triggeredRunId = "";
+
+    vi.spyOn(bridge, "runHardwareDoctor").mockResolvedValue({
+      cpu_cores: 8,
+      ram_total_mb: 16384,
+      tools: [],
+    } as never);
+
+    vi.spyOn(bridge, "dispatch").mockImplementation(async (_dir, req) => {
+      const { command, params } = req as unknown as {
+        command: string;
+        params?: Record<string, unknown>;
+      };
+      if (command === "workflow_list") {
+        return (await new Promise((resolve) => {
+          listResolvers.push(resolve);
+        })) as never;
+      }
+      if (command === "workflow_save") {
+        const def = (params?.definition ?? {}) as Record<string, unknown>;
+        savedWorkflowId = String(def.workflow_id ?? "wf_saved");
+        return ok({
+          workflow: def,
+          revision_id: "rev_1",
+          published_revision_id: "rev_1",
+          definition_sha256: "sha_1",
+        });
+      }
+      if (command === "workflow_trigger") {
+        triggeredRunId = "wfrun_b12_race_1";
+        return ok({
+          run: {
+            run_id: triggeredRunId,
+            workflow_id: savedWorkflowId,
+            workspace_id: ws.workspace_id,
+            status: "succeeded",
+            trigger_kind: "manual",
+            started_at: "2027-01-02T00:00:00Z",
+            finished_at: "2027-01-02T00:00:01Z",
+            node_logs: [],
+          },
+          revision_id: "rev_1",
+        });
+      }
+      return ok({
+        applications: [],
+        releases: [],
+        deployments: [],
+        backups: [],
+        retained_app_data: [],
+        connections: [],
+        servers: [],
+        adapters: [],
+        items: [],
+        org_templates: [],
+        configs: [],
+        tools: [],
+      });
+    });
+
+    const { rerender } = render(
+      <I18nProvider initialLocale="en">
+        <WorkflowsView activeWorkspace={ws} refreshToken={0} />
+      </I18nProvider>
+    );
+
+    // 1. Mount launched workflow_list #0 (still pending). Create blank draft, fill name, click Save!
+    fireEvent.click(await screen.findByTestId("wf-create-btn"));
+    const nameInput = await screen.findByTestId("wf-name-input");
+    fireEvent.change(nameInput, { target: { value: "QA Closure Workflow" } });
+    fireEvent.click(await screen.findByTestId("wf-save-btn"));
+
+    const publishBtn = (await screen.findByTestId("wf-publish-app-btn")) as HTMLButtonElement;
+    await waitFor(() => {
+      expect(publishBtn.disabled).toBe(false);
+    });
+
+    // Resolve stale workflow_list #0 AFTER save completed -> wf-publish-app-btn MUST remain enabled!
+    expect(listResolvers.length).toBeGreaterThanOrEqual(1);
+    listResolvers[0]?.(
+      ok({
+        workflows: [],
+        runs: [],
+        capabilities: { can_manage: true, can_run: true },
+      })
+    );
+    await waitFor(() => {
+      expect((screen.getByTestId("wf-publish-app-btn") as HTMLButtonElement).disabled).toBe(false);
+    });
+
+    // 2. Edit name -> dirty -> click Run -> Save & Run while refreshToken bumps workflow_list #1 before trigger finishes!
+    fireEvent.change(screen.getByTestId("wf-name-input"), {
+      target: { value: "QA Closure Workflow Edited" },
+    });
+    rerender(
+      <I18nProvider initialLocale="en">
+        <WorkflowsView activeWorkspace={ws} refreshToken={1} />
+      </I18nProvider>
+    );
+    await waitFor(() => {
+      expect(listResolvers.length).toBeGreaterThanOrEqual(2);
+    });
+
+    fireEvent.click(screen.getByTestId("wf-run-btn"));
+    fireEvent.click(await screen.findByTestId("wf-run-save-and-run-btn"));
+
+    await waitFor(() => {
+      expect(screen.queryByTestId("wf-run-unsaved-modal")).toBeNull();
+      expect(screen.getByTestId(`wf-run-history-item-${triggeredRunId}`)).toBeTruthy();
+    });
+
+    // Now resolve stale workflow_list #1 (which saw runs: [] before trigger!) -> MUST NOT wipe wf-run-history-item-*!
+    listResolvers[1]?.(
+      ok({
+        workflows: [],
+        runs: [],
+        capabilities: { can_manage: true, can_run: true },
+      })
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId(`wf-run-history-item-${triggeredRunId}`)).toBeTruthy();
+      expect((screen.getByTestId("wf-publish-app-btn") as HTMLButtonElement).disabled).toBe(false);
+    });
+  });
+
   it("REQ-38: MachineView wires image preflight, pull progress/digest verify, and cooperative cancel", async () => {
     const calls: Call[] = [];
     let releaseSlowPull: (() => void) | null = null;

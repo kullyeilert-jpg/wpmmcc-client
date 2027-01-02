@@ -254,3 +254,78 @@ async fn b10_headless_env_and_bus_flag_prevent_external_spawn_without_ui_secret_
 
     owner.shutdown().await;
 }
+
+#[tokio::test]
+async fn r4_prod_01_adapter_user_scope_install_uninstall_preview_respect_isolated_agent_home() {
+    let guard = TempDirGuard::new("r4-prod-01");
+    let isolated_home = guard.0.join("isolated-home");
+    std::fs::create_dir_all(&isolated_home).unwrap();
+    let cfg = ProfileConfig::resolve_with_home(&isolated_home, Some("r4-prod-01"));
+    cfg.ensure_dirs().unwrap();
+    let bus = CommandBus::new(cfg);
+
+    // 1. agent.adapter.preview (scope="user") must target isolated_home/.claude.json, NOT real $HOME!
+    let prev = bus
+        .dispatch(
+            &CallerContext::HumanUi,
+            None,
+            CommandRequest::AdapterPreview {
+                agent_id: "claude-code".into(),
+                scope: "user".into(),
+                uninstall: false,
+            },
+        )
+        .await;
+    assert!(prev.ok, "AdapterPreview failed: {:?}", prev.error);
+    let prev_path = prev.data.unwrap()["target_path"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        prev_path.starts_with(isolated_home.to_string_lossy().as_ref()),
+        "AdapterPreview scope=user escaped isolated_home: {prev_path}"
+    );
+
+    // 2. adapter.install (scope="user") writes inside isolated_home/.claude.json
+    let inst = bus
+        .dispatch(
+            &CallerContext::HumanUi,
+            None,
+            CommandRequest::AgentInstall {
+                agent_id: "claude-code".into(),
+                scope: "user".into(),
+            },
+        )
+        .await;
+    assert!(inst.ok, "AgentInstall scope=user failed: {:?}", inst.error);
+    let inst_path = inst.data.unwrap()["config_path"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        inst_path.starts_with(isolated_home.to_string_lossy().as_ref()),
+        "AgentInstall scope=user escaped isolated_home: {inst_path}"
+    );
+    assert!(isolated_home.join(".claude.json").is_file());
+
+    // 3. adapter.uninstall (scope="user") removes entry inside isolated_home/.claude.json
+    let uninst = bus
+        .dispatch(
+            &CallerContext::HumanUi,
+            None,
+            CommandRequest::AgentUninstall {
+                agent_id: "claude-code".into(),
+                scope: "user".into(),
+            },
+        )
+        .await;
+    assert!(uninst.ok, "AgentUninstall scope=user failed: {:?}", uninst.error);
+    let uninst_path = uninst.data.unwrap()["config_path"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        uninst_path.starts_with(isolated_home.to_string_lossy().as_ref()),
+        "AgentUninstall scope=user escaped isolated_home: {uninst_path}"
+    );
+}

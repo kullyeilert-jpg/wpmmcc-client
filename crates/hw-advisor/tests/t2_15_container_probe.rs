@@ -45,7 +45,7 @@ case "$1" in
 esac
 "#,
         );
-        let st = probe_docker_engine_status("linux", "x86_64", 16384, 8, None, &[dir.0.clone()]);
+        let st = probe_docker_engine_status("linux", "x86_64", 16384, 8, None, std::slice::from_ref(&dir.0));
         assert_eq!(st.state, "ready");
         assert_eq!(st.detailed_state.as_deref(), Some("ready"));
         assert_eq!(st.server_version.as_deref(), Some("26.1.0"));
@@ -71,7 +71,7 @@ case "$1" in
 esac
 "#,
         );
-        let st = probe_docker_engine_status("linux", "x86_64", 16384, 8, None, &[dir.0.clone()]);
+        let st = probe_docker_engine_status("linux", "x86_64", 16384, 8, None, std::slice::from_ref(&dir.0));
         assert_eq!(st.detailed_state.as_deref(), Some("permission_denied"));
         let err = st.stderr_redacted.as_deref().unwrap_or("");
         assert!(err.contains("permission denied"), "stderr={err}");
@@ -92,7 +92,7 @@ fi
 exit 0
 "#,
         );
-        let st = probe_docker_engine_status("linux", "x86_64", 16384, 8, None, &[dir.0.clone()]);
+        let st = probe_docker_engine_status("linux", "x86_64", 16384, 8, None, std::slice::from_ref(&dir.0));
         assert!(st.podman_available);
         assert!(st.podman_daemon_reachable);
         assert!(st.detected_providers.iter().any(|p| p == "podman"));

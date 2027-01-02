@@ -62,7 +62,7 @@ fn t2_9_cas_restore_preserves_currently_ignored_files_when_restoring_older_gitig
     assert!(!root.join("src/extra.rs").exists());
     // Currently ignored file MUST be preserved (not wiped because historical .gitignore lacked the rule)!
     assert_eq!(
-        fs::read(&root.join("local_secret_cache/weights.bin")).unwrap(),
+        fs::read(root.join("local_secret_cache/weights.bin")).unwrap(),
         b"DO_NOT_DELETE_ME"
     );
 }

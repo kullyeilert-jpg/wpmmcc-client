@@ -258,20 +258,22 @@ impl CommandBus {
         Ok(())
     }
 
-    // Only explicit creation/import operations may establish a new personal claim.
-    pub(crate) fn register_personal_project(&self, id: &str) -> Result<(), CommandError> {
-        let reg = self.load_fade_registry()?;
-        if reg.active_workspace_id != PERSONAL_WORKSPACE_ID {
-            return Err(scope_error());
-        }
+    // Only explicit creation/import or personal publish of an unclaimed local project may establish a new personal claim.
+    pub(crate) fn claim_unclaimed_local_project_in_personal(
+        &self,
+        reg: &PersistedFadeRegistry,
+        id: &str,
+    ) -> Result<(), CommandError> {
         let project = self.index.get_project(id).map_err(pm_err_to_cmd_err)?.ok_or_else(scope_error)?;
         let root = root_key(&project.root_path).ok_or_else(scope_error)?;
         let managed = self.fade_root_dir().join("workspaces");
-        if root.starts_with(managed.canonicalize().unwrap_or(managed)) {
+        if root.starts_with(managed.canonicalize().unwrap_or(managed))
+            || self.quarantined_ids()?.contains(id)
+        {
             return Err(scope_error());
         }
         let mut existing = false;
-        for p in self.project_claims(&reg)? {
+        for p in self.project_claims(reg)? {
             let same_root = root_key(&p.project_dir).as_ref() == Some(&root);
             if p.envelope.asset_id == id || same_root {
                 if existing || !same_root || p.envelope.asset_id != id
@@ -318,6 +320,14 @@ impl CommandBus {
             status_override_reason: None,
         });
         self.save_workspace_partition(PERSONAL_WORKSPACE_ID, &part)
+    }
+
+    pub(crate) fn register_personal_project(&self, id: &str) -> Result<(), CommandError> {
+        let reg = self.load_fade_registry()?;
+        if reg.active_workspace_id != PERSONAL_WORKSPACE_ID {
+            return Err(scope_error());
+        }
+        self.claim_unclaimed_local_project_in_personal(&reg, id)
     }
 }
 
@@ -399,6 +409,165 @@ mod tests {
         assert_eq!(err_empty.code, ErrorCode::AuthScopeViolation);
         let err_blank = bus.check_personal_destination(Path::new("   ")).unwrap_err();
         assert_eq!(err_blank.code, ErrorCode::AuthScopeViolation);
+
+        drop(bus);
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[tokio::test]
+    async fn b11_reg_02_personal_claims_init_smart_init_and_unclaimed_publish() {
+        let home = std::env::temp_dir().join(format!("fade-b11-reg-02-{}", Uuid::new_v4()));
+        fs::create_dir_all(&home).unwrap();
+        let bus = CommandBus::new_test_unlocked(ProfileConfig::resolve_with_home(&home, Some("reg02")));
+        let ui = CallerContext::HumanUi;
+
+        // 1. ProjectInit in personal claims into fade/workspaces/personal/workspace.json
+        let p1 = home.join("init-proj");
+        let r1 = bus
+            .dispatch(
+                &ui,
+                None,
+                CommandRequest::ProjectInit {
+                    dir: p1.to_string_lossy().into_owned(),
+                    name: "InitProj".into(),
+                    profile: ProjectProfile::Web,
+                    overwrite: false,
+                },
+            )
+            .await;
+        assert!(r1.ok, "{:?}", r1.error);
+        let pid1 = r1.project_id.unwrap();
+        assert!(
+            bus.load_workspace_partition(PERSONAL_WORKSPACE_ID)
+                .unwrap()
+                .projects
+                .iter()
+                .any(|p| p.envelope.asset_id == pid1)
+        );
+
+        // 2. ProjectSmartInit in personal claims into fade/workspaces/personal/workspace.json
+        let p2 = home.join("smart-proj");
+        let r2 = bus
+            .dispatch(
+                &ui,
+                None,
+                CommandRequest::ProjectSmartInit {
+                    dir: p2.to_string_lossy().into_owned(),
+                    input: wpmmcc_protocol::ContainerSynthesisInput {
+                        project_name: "SmartProj".into(),
+                        profile: ProjectProfile::Web,
+                        archetype: None,
+                        capabilities: vec![],
+                        scan_dir: None,
+                        runtime_preference: None,
+                        include_compose: Some(false),
+                    },
+                    overwrite: false,
+                },
+            )
+            .await;
+        assert!(r2.ok, "{:?}", r2.error);
+        let pid2 = r2.project_id.unwrap();
+        assert!(
+            bus.load_workspace_partition(PERSONAL_WORKSPACE_ID)
+                .unwrap()
+                .projects
+                .iter()
+                .any(|p| p.envelope.asset_id == pid2)
+        );
+
+        // 3. Unclaimed local project in index.sqlite -> FadeProjectPublishRelease(personal) auto-claims & succeeds
+        let mut part = bus.load_workspace_partition(PERSONAL_WORKSPACE_ID).unwrap();
+        part.projects.retain(|p| p.envelope.asset_id != pid1);
+        bus.save_workspace_partition(PERSONAL_WORKSPACE_ID, &part).unwrap();
+        let pub_ok = bus
+            .dispatch(
+                &ui,
+                None,
+                CommandRequest::FadeProjectPublishRelease {
+                    workspace_id: PERSONAL_WORKSPACE_ID.into(),
+                    project_id: pid1.clone(),
+                    app_id: None,
+                    app_name: "Init App".into(),
+                    version: "1.0.0".into(),
+                    default_port: 18080,
+                    license_spdx: Some("MIT".into()),
+                    license: Some("MIT".into()),
+                    build_target: None,
+                    notes: None,
+                },
+            )
+            .await;
+        assert!(pub_ok.ok, "unclaimed personal publish failed: {:?}", pub_ok.error);
+        assert!(
+            bus.load_workspace_partition(PERSONAL_WORKSPACE_ID)
+                .unwrap()
+                .projects
+                .iter()
+                .any(|p| p.envelope.asset_id == pid1)
+        );
+
+        // 4. Org-claimed project still fails personal publish with AuthScopeViolation
+        let org_ws = "org_demo_inst_demo";
+        let mut reg = bus.load_fade_registry().unwrap();
+        reg.workspaces.push(FadeWorkspace {
+            workspace_id: org_ws.into(),
+            workspace_type: FadeWorkspaceType::Organization,
+            display_name: "Org Demo".into(),
+            organization_id: Some("org_demo".into()),
+            org_instance_id: Some("inst_demo".into()),
+            org_server_url: Some("http://127.0.0.1:9".into()),
+            department_id: None,
+            active_member_id: Some("mem_1".into()),
+            active_member_login: Some("owner@demo.test".into()),
+            active_role_id: Some("owner".into()),
+            active_role_name: Some("Owner".into()),
+            device_id: reg.device_id.clone(),
+            connection_state: FadeConnectionState::ActiveOnline,
+            license_state: FadeLicenseState::Active,
+            offline_allowed: false,
+            offline_lease_expires_at: None,
+            policy_version: 1,
+            updated_at: Utc::now().to_rfc3339(),
+        });
+        bus.save_fade_registry(&reg).unwrap();
+        let mut org_part = bus.load_workspace_partition(org_ws).unwrap();
+        let mut claimed = bus
+            .load_workspace_partition(PERSONAL_WORKSPACE_ID)
+            .unwrap()
+            .projects
+            .into_iter()
+            .find(|p| p.envelope.asset_id == pid2)
+            .unwrap();
+        claimed.envelope.workspace_id = org_ws.into();
+        claimed.envelope.workspace_type = FadeWorkspaceType::Organization;
+        claimed.envelope.organization_id = Some("org_demo".into());
+        org_part.projects.push(claimed);
+        bus.save_workspace_partition(org_ws, &org_part).unwrap();
+        let mut p_part = bus.load_workspace_partition(PERSONAL_WORKSPACE_ID).unwrap();
+        p_part.projects.retain(|p| p.envelope.asset_id != pid2);
+        bus.save_workspace_partition(PERSONAL_WORKSPACE_ID, &p_part).unwrap();
+
+        let pub_denied = bus
+            .dispatch(
+                &ui,
+                None,
+                CommandRequest::FadeProjectPublishRelease {
+                    workspace_id: PERSONAL_WORKSPACE_ID.into(),
+                    project_id: pid2,
+                    app_id: None,
+                    app_name: "Org App".into(),
+                    version: "1.0.0".into(),
+                    default_port: 18081,
+                    license_spdx: Some("MIT".into()),
+                    license: Some("MIT".into()),
+                    build_target: None,
+                    notes: None,
+                },
+            )
+            .await;
+        assert!(!pub_denied.ok);
+        assert_eq!(pub_denied.error.unwrap().code, ErrorCode::AuthScopeViolation);
 
         drop(bus);
         let _ = fs::remove_dir_all(home);

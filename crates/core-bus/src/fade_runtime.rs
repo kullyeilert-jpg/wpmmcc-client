@@ -5722,8 +5722,14 @@ impl CommandBus {
                     ));
                 }
 
+                let trimmed_pid = project_id.trim();
+                if workspace_id == PERSONAL_WORKSPACE_ID
+                    && self.require_project_claim(reg, &workspace_id, trimmed_pid).is_err()
+                {
+                    let _ = self.claim_unclaimed_local_project_in_personal(reg, trimmed_pid);
+                }
                 let mut part = self.load_workspace_partition(&workspace_id)?;
-                self.require_project_claim(reg, &workspace_id, project_id.trim())?;
+                self.require_project_claim(reg, &workspace_id, trimmed_pid)?;
                 let proj_env = part
                     .projects
                     .iter()
@@ -19017,14 +19023,12 @@ role_id: (FadeOrgRole::Developer).as_str().to_string(),
             bus.workflow_schedules_path(),
         )
         .unwrap();
-        assert_eq!(
-            after_disc.get_schedule("sched_org_1").unwrap().enabled,
-            false,
+        assert!(
+            !after_disc.get_schedule("sched_org_1").unwrap().enabled,
             "FadeWorkspaceDisconnect must immediately pause org schedules"
         );
-        assert_eq!(
-            after_disc.get_schedule("sched_personal_1").unwrap().enabled,
-            true
+        assert!(
+            after_disc.get_schedule("sched_personal_1").unwrap().enabled
         );
 
         // 2. Five-step revocation purges org schedules from global workflow-schedules.json.

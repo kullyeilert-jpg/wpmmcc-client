@@ -873,9 +873,11 @@ mod tests {
 
     use crate::{CallerContext, profile::ProfileConfig};
 
+    type CapturedSubmissions = Arc<Mutex<Vec<(Option<String>, Value)>>>;
+
     #[derive(Clone, Default)]
     struct MockPortalCapture {
-        submissions: Arc<Mutex<Vec<(Option<String>, Value)>>>,
+        submissions: CapturedSubmissions,
         lookups: Arc<Mutex<Vec<Value>>>,
     }
 

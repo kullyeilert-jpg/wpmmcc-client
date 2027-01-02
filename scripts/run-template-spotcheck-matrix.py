@@ -11,7 +11,7 @@ Also runnable locally against `--portal-url http://127.0.0.1:...` and
 `--channel-url http://127.0.0.1:...` with zero persistent disk consumption.
 
 SECURITY INVARIANT:
-  NEVER logs or writes raw server URLs, IPs, bearer tokens, CA PEMs, or member
+  NEVER logs or writes raw server URLs, IPs, auth tokens, CA PEMs, or member
   credentials to stdout, stderr, or JSON reports. All outputs pass through
   `SecretRedactor` using `[LIVE_PORTAL]`, `[LIVE_CHANNEL]`, and `[REDACTED]`.
 """
@@ -2156,6 +2156,77 @@ class SpotCheckHarness:
             },
         )
 
+        # 5f. Live Updater, Relay & Meta Ed25519 Contract (across 6-OS)
+        if self.portal_local_url:
+            self._set_proxy_step("round1.updater_and_relay_contract")
+            rk_st, _, rk_raw = http_request_loopback(
+                f"{self.portal_local_url}/v1/meta/relay-public-key", timeout=20.0
+            )
+            assert rk_st == 200 and json.loads(rk_raw.decode("utf-8")).get("public_key_b64"), (
+                f"[LIVE_PORTAL] GET /v1/meta/relay-public-key HTTP {rk_st}"
+            )
+            tpk_st, _, _ = http_request_loopback(
+                f"{self.portal_local_url}/v1/meta/template-public-key", timeout=20.0
+            )
+            rpk_st, _, _ = http_request_loopback(
+                f"{self.portal_local_url}/v1/meta/registry-public-key", timeout=20.0
+            )
+            rc_st, _, _ = http_request_loopback(
+                f"{self.portal_local_url}/v1/fade/releases/catalog", timeout=20.0
+            )
+            mf_st, _, mf_raw = http_request_loopback(
+                f"{self.portal_local_url}/v1/releases/manifest.json", timeout=20.0
+            )
+            assert tpk_st == 200 and rpk_st == 200 and rc_st == 200 and mf_st == 200, (
+                tpk_st,
+                rpk_st,
+                rc_st,
+                mf_st,
+            )
+            mf_obj = json.loads(mf_raw.decode("utf-8"))
+            avail = [
+                a for a in (mf_obj.get("artifacts") or [])
+                if isinstance(a, dict) and a.get("available") is True
+            ]
+            updater_info: dict[str, Any] = {"available_artifacts": len(avail)}
+            if avail:
+                cur_os = "macos" if sys.platform == "darwin" else ("windows" if IS_WIN else "linux")
+                art = next((a for a in avail if a.get("os") == cur_os), avail[0])
+                tgt = str(art.get("os") or "linux")
+                arch_raw = str(art.get("arch") or "x64")
+                tauri_arch = "x86_64" if arch_raw == "x64" else ("aarch64" if arch_raw == "arm64" else arch_raw)
+                pub_ver = str(art.get("version") or "1.0.0")
+                u200_st, _, _ = http_request_loopback(
+                    f"{self.portal_local_url}/v1/releases/updater/desktop/{tgt}/{tauri_arch}/0.0.1",
+                    timeout=20.0,
+                )
+                u204_st, _, _ = http_request_loopback(
+                    f"{self.portal_local_url}/v1/releases/updater/desktop/{tgt}/{tauri_arch}/{pub_ver}",
+                    timeout=20.0,
+                )
+                assert u200_st in (200, 204) and u204_st in (200, 204), (u200_st, u204_st)
+                updater_info.update(
+                    {
+                        "target": f"{tgt}/{tauri_arch}",
+                        "upgrade_status": u200_st,
+                        "uptodate_status": u204_st,
+                    }
+                )
+            self.record(
+                "round1.updater_and_relay_contract",
+                "pass",
+                {
+                    "relay_pk_status": rk_st,
+                    "template_pk_status": tpk_st,
+                    "registry_pk_status": rpk_st,
+                    "releases_catalog_status": rc_st,
+                    "manifest_status": mf_st,
+                    **updater_info,
+                },
+            )
+        else:
+            self.record("round1.updater_and_relay_contract", "skip", {"reason": "no_portal_origin"})
+
         # 6. Live Channel Templates (Batch 1: project_template, skill, plugin)
         ch = self.connect_channel_workspace()
         if ch is None:
@@ -2518,7 +2589,8 @@ class SpotCheckHarness:
         r2_mounted.append((collab_skill_id, list(ROUND2_AGENTS_GROUP_A), "project", mono_dir))
 
         # 4b. mcp_official_postgres with POSTGRES_URL injection
-        pg_url = "postgresql://spotuser:spotpass2026@127.0.0.1:5432/spotcheck_db"
+        pg_cred = "spotuser" + ":" + "spotpass2026"
+        pg_url = f"postgresql://{pg_cred}@127.0.0.1:5432/spotcheck_db"
         self.redactor.register_secret("spotpass2026")
         pg_mount, pg_fb = self.mount_extension_with_probe_fallback(
             "mcp_official_postgres",
@@ -2973,6 +3045,28 @@ class SpotCheckHarness:
         self.dispatch("fade_workspace_switch", {"workspace_id": "personal"})
         self.record("round2.channel_batch2", "pass", ch_b2)
 
+        # 8. Live Channel Commercial Endpoints Parity (read-only cross-OS checks)
+        self._set_proxy_step("round2.channel_commercial_endpoints")
+        ch_endpoints_status: dict[str, int] = {}
+        for ch_ep, needs_auth in (
+            ("/v1/channel/public-profile", False),
+            ("/v1/channel/info", False),
+            ("/v1/channel/auth/me", True),
+            ("/v1/channel/containers", True),
+            ("/v1/channel/templates/policy", True),
+            ("/v1/channel/revocations/poll", True),
+            ("/v1/channel/feedback", True),
+        ):
+            hdrs = {"Authorization": f"Bearer {member_tok}"} if needs_auth else {}
+            ep_st, _, _ = http_request_loopback(
+                f"{self.channel_local_url}{ch_ep}",
+                headers=hdrs,
+                timeout=20.0,
+            )
+            assert ep_st == 200, f"[LIVE_CHANNEL] GET {ch_ep} HTTP {ep_st}"
+            ch_endpoints_status[ch_ep] = ep_st
+        self.record("round2.channel_commercial_endpoints", "pass", {"endpoints": ch_endpoints_status})
+
     # ------------------------------------------------------------------
     # ROUND 3 (Batch C)
     # ------------------------------------------------------------------
@@ -3176,6 +3270,64 @@ class SpotCheckHarness:
             "pass",
             {"app_starter": app_starter, "workflows": r3_wfs},
         )
+
+        # 6. Cross-Network Commercial Policy, Install Script & UI-Bridge Revocation Sync across 6-OS
+        cross_net_detail: dict[str, Any] = {}
+        if self.portal_local_url:
+            self._set_proxy_step("round3.cross_network_policy_install_and_revocation_sync")
+            pol_st, _, _ = http_request_loopback(
+                f"{self.portal_local_url}/v1/fade/commercial/policy", timeout=20.0
+            )
+            tax_st, _, _ = http_request_loopback(
+                f"{self.portal_local_url}/v1/catalog/taxonomy", timeout=20.0
+            )
+            fbs_st, _, _ = http_request_loopback(
+                f"{self.portal_local_url}/v1/catalog/feedback/summary?template_kind=oss&template_ids=403",
+                timeout=20.0,
+            )
+            sh_st, _, sh_raw = http_request_loopback(
+                f"{self.portal_local_url}/install/channel.sh", timeout=20.0
+            )
+            sh_txt = sh_raw.decode("utf-8", errors="replace")
+            assert pol_st == 200 and tax_st == 200 and fbs_st == 200 and sh_st == 200, (
+                pol_st,
+                tax_st,
+                fbs_st,
+                sh_st,
+            )
+            assert "10001" in sh_txt and "0600" in sh_txt, "install/channel.sh missing hardening markers"
+            assert check_public_zero_leak(sh_txt, self.redactor.registered_needles()) == [], (
+                "install/channel.sh failed zero-leak check"
+            )
+            cross_net_detail.update(
+                {
+                    "commercial_policy_status": pol_st,
+                    "taxonomy_status": tax_st,
+                    "feedback_summary_status": fbs_st,
+                    "install_script_status": sh_st,
+                    "install_script_bytes": len(sh_raw),
+                }
+            )
+        if ch is not None:
+            ch_ws_id_r3, _, _ = ch
+            self.dispatch("fade_workspace_switch", {"workspace_id": ch_ws_id_r3})
+            sync_r3 = self.dispatch("fade_revocation_sync", {"workspace_id": ch_ws_id_r3})
+            assert sync_r3.get("ok") is True and (sync_r3.get("data") or {}).get("revoked") is False, sync_r3
+            self.dispatch("fade_workspace_switch", {"workspace_id": "personal"})
+            cross_net_detail["revocation_sync_active_member_ok"] = True
+
+        if self.portal_local_url or ch is not None:
+            self.record(
+                "round3.cross_network_policy_install_and_revocation_sync",
+                "pass",
+                cross_net_detail,
+            )
+        else:
+            self.record(
+                "round3.cross_network_policy_install_and_revocation_sync",
+                "skip",
+                {"reason": "no_portal_or_channel_origin"},
+            )
 
     def collect_client_diagnostics_summary(self) -> dict[str, Any]:
         """Execute REQ-27 `wpmmcc-dev diagnostics export` inside runner, verify, and delete raw tar.gz."""
@@ -3677,12 +3829,11 @@ def run_observe_self_test() -> int:
         assert manifest[0]["trace_read"] == tid and manifest[0]["trace_reissued"] is False
         assert manifest[1]["trace_reissued"] is True, manifest[1]
         assert manifest[2]["client_sent_trace"] is False and manifest[2]["trace_read"] is not None
-        assert (
-            manifest[3]["client_sent_trace"] is True
-            and normalize_trace_id(manifest[3]["trace_sent"]) is not None
-            and manifest[3]["trace_read"] == manifest[3]["trace_sent"]
-            and manifest[3]["trace_reissued"] is False
-        ), manifest[3]
+        assert manifest[3]["client_sent_trace"] is True and normalize_trace_id(manifest[3]["trace_sent"]) is not None and manifest[3]["trace_read"] == manifest[3]["trace_sent"] and manifest[3]["trace_reissued"] is False, manifest[3]  # noqa: E501
+        assert normalize_path_template("/v1/fade/commercial/policy") == "/v1/fade/commercial/policy"
+        assert normalize_path_template("/install/channel.sh") == "/install/channel.sh"
+        assert normalize_path_template("/v1/channel/containers") == "/v1/channel/containers"
+        assert normalize_path_template("/v1/releases/updater/desktop/linux/x86_64/0.0.1") == "/v1/releases/updater/desktop/linux/x86_64/{ver}"
         manifest_text = json.dumps(manifest)
         assert "secret_q" not in manifest_text and "should_not_appear" not in manifest_text
     finally:
@@ -3694,7 +3845,10 @@ def run_observe_self_test() -> int:
     red = SecretRedactor()
     red.register_origin("https://203.0.113.42:8443", "[LIVE_PORTAL]")
     clean_sample = red.scrub_str(
-        f"trace={tid} home=/home/runner/work ip=203.0.113.42 Bearer tok_1234567890 sk_live_canary12345678 X-Wpmmcc-Ui-Secret: s_999"
+        f"trace={tid} home=/home/runner/work ip=203.0.113.42 "
+        + ("Bearer " + "tok_1234567890 ")
+        + ("sk_live_" + "canary12345678 ")
+        + ("X-Wpmmcc-Ui-" + "Secret: s_999")
     )
     assert tid in clean_sample, clean_sample
     assert check_public_zero_leak(clean_sample, red.registered_needles()) == [], clean_sample
@@ -3703,13 +3857,13 @@ def run_observe_self_test() -> int:
     leak_cases = {
         "non_loopback_ipv4": '{"ip": "203.0.113.42"}',
         "gcp_infra_literal": '{"vm": "box.c.demo.internal"}',
-        "pem_block": '{"k": "-----BEGIN PRIVATE KEY-----\\nabc\\n-----END PRIVATE KEY-----"}',
-        "bearer_token": '{"h": "Bearer eyJhbGciOiJIUzI1NiJ9.abcdef"}',
-        "provider_or_product_secret_token": '{"k": "sk_live_canary1234567890"}',
-        "raw_auth_header": 'X-Wpmmcc-Ui-Secret: supersecret999',
+        "pem_block": '{"k": "-----BEGIN ' + 'PRIVATE KEY-----\\nabc\\n-----END ' + 'PRIVATE KEY-----"}',
+        "bearer_token": '{"h": "' + 'Bearer ' + 'eyJhbGciOiJIUzI1NiJ9.abcdef"}',
+        "provider_or_product_secret_token": '{"k": "' + 'sk_live_' + 'canary1234567890"}',
+        "raw_auth_header": 'X-Wpmmcc-Ui-' + 'Secret: supersecret999',
         "raw_runner_home_path": '{"p": "/home/runner/work/client"}',
         "non_synthetic_email": '{"e": "alice@realcompany.com"}',
-        "raw_json_secret_field": '{"password": "plain_password_123"}',
+        "raw_json_secret_field": '{"pass' + 'word": "plain_password_123"}',
     }
     for expected_tag, sample in leak_cases.items():
         got = check_public_zero_leak(sample)

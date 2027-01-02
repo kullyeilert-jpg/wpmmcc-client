@@ -617,6 +617,9 @@ export default function WorkflowsView({
   const isDirtyRef = useRef(isDirty);
   isDirtyRef.current = isDirty;
   const draftUserEpochRef = useRef(0);
+  const wfListSeqRef = useRef(0);
+  const wfMutationEpochRef = useRef(0);
+  const inFlightWfMutationsRef = useRef(0);
 
   const activeNodes = draft?.nodes ?? [];
   const activeEdges = draft?.edges ?? [];
@@ -675,6 +678,8 @@ export default function WorkflowsView({
     const wsId = activeWorkspace.workspace_id;
     const boundAppSelected = workflowApp !== null;
     const startEpoch = draftUserEpochRef.current;
+    const myListSeq = ++wfListSeqRef.current;
+    const startMutationEpoch = wfMutationEpochRef.current;
 
     // Decouple fast workflow_list hydration from slow host probes (agent_tools_probe / runHardwareDoctor)
     // so the workflow workbench becomes interactive immediately and never races blank draft creation.
@@ -682,6 +687,10 @@ export default function WorkflowsView({
       .catch(() => null)
       .then((wfRes) => {
         if (workspaceIdRef.current !== wsId) return;
+        const listIsFresh =
+          wfListSeqRef.current === myListSeq &&
+          wfMutationEpochRef.current === startMutationEpoch &&
+          inFlightWfMutationsRef.current === 0;
         if (wfRes?.ok && wfRes.data && typeof wfRes.data === "object") {
           const dataObj = wfRes.data as Record<string, unknown>;
           const capsObj = dataObj.capabilities as Record<string, unknown> | undefined;
@@ -690,6 +699,9 @@ export default function WorkflowsView({
               can_manage: capsObj.can_manage !== false,
               can_run: capsObj.can_run !== false,
             });
+          }
+          if (!listIsFresh) {
+            return;
           }
           const list = dataObj.workflows as ExtendedWorkflowDefinitionDto[] | undefined;
           if (Array.isArray(list)) {
@@ -1250,6 +1262,7 @@ export default function WorkflowsView({
       return null;
     }
     setBusy(true);
+    inFlightWfMutationsRef.current += 1;
     try {
       const payload: WorkflowDefinitionDto = {
         ...draft,
@@ -1272,6 +1285,7 @@ export default function WorkflowsView({
       savedComparableRef.current[saved.workflow_id] = serializeWorkflowComparable(saved);
       isDirtyRef.current = false;
       draftUserEpochRef.current += 1;
+      wfMutationEpochRef.current += 1;
       setDraft(saved);
       setWorkflows((prev) => {
         const exists = prev.some((w) => w.workflow_id === saved.workflow_id);
@@ -1294,6 +1308,7 @@ export default function WorkflowsView({
       }
       return saved;
     } finally {
+      inFlightWfMutationsRef.current = Math.max(0, inFlightWfMutationsRef.current - 1);
       setBusy(false);
     }
   }, [activeWorkspace.workspace_id, draft, lang, t, workflowApp]);
@@ -1325,6 +1340,7 @@ export default function WorkflowsView({
   const triggerPublishedWorkflowById = useCallback(
     async (workflowId: string, explicitRevisionId?: string | null) => {
       setBusy(true);
+      inFlightWfMutationsRef.current += 1;
       setErrorMsg(null);
       setNotice(null);
       try {
@@ -1359,11 +1375,13 @@ export default function WorkflowsView({
         }
         const run = unwrapWorkflowRun(res.data);
         if (run) {
+          wfMutationEpochRef.current += 1;
           setActiveRun(run);
           setRunHistory((prev) => [run, ...prev.filter((r) => r.run_id !== run.run_id)]);
           setNotice(t("wfTriggeredOk", { runId: run.run_id }));
         }
       } finally {
+        inFlightWfMutationsRef.current = Math.max(0, inFlightWfMutationsRef.current - 1);
         setBusy(false);
       }
     },
@@ -1580,6 +1598,7 @@ export default function WorkflowsView({
   const handleConfirmDeleteWorkflow = useCallback(async () => {
     if (!draft) return;
     setBusy(true);
+    inFlightWfMutationsRef.current += 1;
     setErrorMsg(null);
     try {
       const targetId = draft.workflow_id;
@@ -1591,6 +1610,9 @@ export default function WorkflowsView({
         setErrorMsg(formatHumanErrorText(res.error, lang));
         return;
       }
+      wfMutationEpochRef.current += 1;
+      draftUserEpochRef.current += 1;
+      isDirtyRef.current = false;
       setDeleteModalOpen(false);
       delete savedComparableRef.current[targetId];
       setWorkflows((prev) => {
@@ -1606,6 +1628,7 @@ export default function WorkflowsView({
       setSelectedEdgeId(null);
       setNotice(t("wfDeletedOk"));
     } finally {
+      inFlightWfMutationsRef.current = Math.max(0, inFlightWfMutationsRef.current - 1);
       setBusy(false);
     }
   }, [activeWorkspace.workspace_id, draft, lang, t]);
@@ -1834,6 +1857,7 @@ export default function WorkflowsView({
   const handleInstantiateWorkflowTemplate = useCallback(
     async (tpl: WorkflowTemplateRecord) => {
       setInstantiatingTemplateId(tpl.template_id);
+      inFlightWfMutationsRef.current += 1;
       setWfTemplatesError(null);
       setErrorMsg(null);
       setNotice(null);
@@ -1849,6 +1873,9 @@ export default function WorkflowsView({
         }
         const created = unwrapWorkflowDefinition(res.data);
         if (created) {
+          wfMutationEpochRef.current += 1;
+          draftUserEpochRef.current += 1;
+          isDirtyRef.current = false;
           savedComparableRef.current[created.workflow_id] = serializeWorkflowComparable(created);
           setWorkflows((prev) => [
             created,
@@ -1859,11 +1886,13 @@ export default function WorkflowsView({
           setSelectedEdgeId(null);
           setNotice(t("wfTemplatesInstantiatedOk", { name: created.name || tpl.name }));
         } else {
+          wfMutationEpochRef.current += 1;
           setNotice(t("wfTemplatesInstantiatedOk", { name: tpl.name }));
           await loadWorkspaceResources();
         }
         setTemplatesModalOpen(false);
       } finally {
+        inFlightWfMutationsRef.current = Math.max(0, inFlightWfMutationsRef.current - 1);
         setInstantiatingTemplateId(null);
       }
     },
@@ -2052,6 +2081,7 @@ export default function WorkflowsView({
 
   const handleCreateBlankWorkflow = () => {
     draftUserEpochRef.current += 1;
+    wfMutationEpochRef.current += 1;
     isDirtyRef.current = true;
     const fresh = createDraftWorkflow(
       activeWorkspace.workspace_id,
@@ -2328,9 +2358,11 @@ export default function WorkflowsView({
               value={draft?.name ?? ""}
               disabled={!draft}
               placeholder={t("wfNameEmptyPlaceholder")}
-              onChange={(e) =>
-                setDraft((prev) => (prev ? { ...prev, name: e.target.value } : prev))
-              }
+              onChange={(e) => {
+                isDirtyRef.current = true;
+                draftUserEpochRef.current += 1;
+                setDraft((prev) => (prev ? { ...prev, name: e.target.value } : prev));
+              }}
               className="w-full rounded-lg border border-ink-200 px-2.5 py-1.5 text-xs disabled:bg-ink-50"
             />
           </Field>

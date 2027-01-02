@@ -128,11 +128,17 @@ pub(super) fn build_remote_env_override_yaml(compose_yaml: &str) -> Option<Strin
     Some(out)
 }
 
+pub(super) type RemoteEnvSyncMaps = (
+    BTreeMap<String, String>,
+    BTreeMap<String, String>,
+    Option<String>,
+);
+
 pub(super) fn build_remote_env_payload(
     runtime: &Runtime,
     target: &StoredRemoteTarget,
     compose_yaml: Option<&str>,
-) -> Result<(BTreeMap<String, String>, BTreeMap<String, String>, Option<String>), CommandError> {
+) -> Result<RemoteEnvSyncMaps, CommandError> {
     let url = access_url(target, runtime.port);
     let user_env = load_local_dotenv_map(&runtime.ctx.project_root);
     let mut merged = user_env.clone();

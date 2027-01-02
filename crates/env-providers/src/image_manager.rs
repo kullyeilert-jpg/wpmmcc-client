@@ -1609,7 +1609,7 @@ exit 0
         let mut base_env = BTreeMap::new();
         base_env.insert("PATH".into(), bin.to_string_lossy().to_string());
         let prune_preview = preview_and_prune_images_with_refs(
-            &[bin.clone()],
+            std::slice::from_ref(&bin),
             &base_env,
             &["project-custom:2.0".into()],
             false,

@@ -4258,12 +4258,12 @@ mod tests {
         fs::write(local.join("version.txt"), b"r1").unwrap();
         fs::write(next.join("version.txt"), b"r2").unwrap();
         restore_working_copy_dirs(&local, &transaction).unwrap();
-        assert_eq!(fs::read(&local.join("version.txt")).unwrap(), b"r1");
+        assert_eq!(fs::read(local.join("version.txt")).unwrap(), b"r1");
 
         move_working_copy_dir(&local, &previous).unwrap();
         restore_working_copy_dirs(&local, &transaction).unwrap();
-        assert_eq!(fs::read(&local.join("version.txt")).unwrap(), b"r1");
-        assert_eq!(fs::read(&next.join("version.txt")).unwrap(), b"r2");
+        assert_eq!(fs::read(local.join("version.txt")).unwrap(), b"r1");
+        assert_eq!(fs::read(next.join("version.txt")).unwrap(), b"r2");
 
         move_working_copy_dir(&local, &previous).unwrap();
         fs::create_dir(&local).unwrap();
@@ -4406,7 +4406,7 @@ mod tests {
         let mut state = 0x1234_5678_9abc_def0_u64;
         let mut bytes = vec![0; 16 * MIB];
         for i in 0..4 {
-            for chunk in bytes.chunks_exact_mut(8) {
+            for chunk in bytes.as_chunks_mut::<8>().0 {
                 // Deterministic high-entropy fixture, not security-sensitive randomness.
                 state ^= state << 13;
                 state ^= state >> 7;
@@ -5473,7 +5473,7 @@ mod tests {
             header.set_mode(0o644);
             header.set_mtime(0);
             header.set_cksum();
-            tar.append_data(&mut header, "src/app.txt", &data[..])
+            tar.append_data(&mut header, "src/app.txt", data)
                 .unwrap();
             header.set_size(manifest_bytes.len() as u64);
             header.set_cksum();

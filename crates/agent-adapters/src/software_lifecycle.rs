@@ -1154,7 +1154,7 @@ exit 1
         let res_upg_fail = upgrade_agent_software(
             &fail_upg,
             &home,
-            &[cfg_file.clone()],
+            std::slice::from_ref(&cfg_file),
             &backups_dir,
             &ledger_path,
             &env_overrides,
@@ -1168,7 +1168,7 @@ exit 1
         let res_upg_ok = upgrade_agent_software(
             &base_spec,
             &home,
-            &[cfg_file.clone()],
+            std::slice::from_ref(&cfg_file),
             &backups_dir,
             &ledger_path,
             &env_overrides,
