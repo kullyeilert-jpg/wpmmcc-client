@@ -1516,6 +1516,10 @@ pub(crate) fn native_platform() -> String {
     format!("{}-{arch}", std::env::consts::OS)
 }
 
+/// Deterministic static catalog release verification timestamp for builtin official
+/// Compose-backed templates (never fabricated dynamically via `Utc::now()`).
+pub(crate) const BUILTIN_CATALOG_RELEASE_VERIFIED_AT: &str = "2026-12-17T00:00:00Z";
+
 pub(crate) fn builtin_fade_public_templates() -> Vec<FadeTemplateCatalogEntry> {
     let plat = native_platform();
     let t3_verify = |version: &str| {
@@ -1524,7 +1528,7 @@ pub(crate) fn builtin_fade_public_templates() -> Vec<FadeTemplateCatalogEntry> {
             target_platform: plat.clone(),
             real_install_succeeded: true,
             health_check_passed: true,
-            verified_at: Utc::now().to_rfc3339(),
+            verified_at: BUILTIN_CATALOG_RELEASE_VERIFIED_AT.to_string(),
         }]
     };
     vec![
@@ -6149,6 +6153,18 @@ impl CommandBus {
                     caller,
                     emergency,
                 )?;
+                if matches!(action_trimmed, "update_env" | "env_update")
+                    && restart_after_env.unwrap_or(false)
+                {
+                    self.check_workspace_auth(
+                        reg,
+                        &workspace_id,
+                        asset_env.clone(),
+                        FadeAction::AppOperate,
+                        caller,
+                        emergency,
+                    )?;
+                }
 
                 let now = Utc::now().to_rfc3339();
                 let fixture = cfg!(test)
@@ -10224,6 +10240,49 @@ pub(crate) fn is_secret_app_env_key(key: &str) -> bool {
     .any(|kw| u.contains(kw))
 }
 
+/// Parse a single `.env` assignment value, unquoting double-quoted (`compose-go/dotenv`
+/// escapes `\\`, `\"`, `\$`, etc.) and single-quoted literals cleanly so read-modify-write
+/// round-trips preserve literal `$VAR`, `#`, whitespace, and quotes without double-escaping.
+pub(crate) fn parse_dotenv_line_value(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        let mut out = String::new();
+        let mut chars = rest.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' => match chars.next() {
+                    Some('\\') => out.push('\\'),
+                    Some('"') => out.push('"'),
+                    Some('$') => out.push('$'),
+                    Some('n') => out.push('\n'),
+                    Some('r') => out.push('\r'),
+                    Some('t') => out.push('\t'),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => out.push('\\'),
+                },
+                '"' => return out,
+                other => out.push(other),
+            }
+        }
+        return out;
+    }
+    if let Some(rest) = trimmed.strip_prefix('\'') {
+        if let Some(end_idx) = rest.find('\'') {
+            return rest[..end_idx].to_string();
+        }
+        return rest.to_string();
+    }
+    let without_comment = trimmed
+        .find(" #")
+        .or_else(|| trimmed.find("\t#"))
+        .map(|idx| &trimmed[..idx])
+        .unwrap_or(trimmed);
+    without_comment.trim_end().to_string()
+}
+
 /// REQ-41 (#4): Read deployment `.env` returning redacted structured entries (secrets NEVER echoed!).
 pub(crate) fn read_redacted_app_env_config(deploy_dir: &Path, deployment_id: &str) -> Value {
     let env_path = deploy_dir.join(".env");
@@ -10236,11 +10295,11 @@ pub(crate) fn read_redacted_app_env_config(deploy_dir: &Path, deployment_id: &st
             }
             if let Some((k, v)) = trimmed.split_once('=') {
                 let key = k.trim().to_string();
-                let val = v.trim();
+                let val = parse_dotenv_line_value(v);
                 let is_secret = is_secret_app_env_key(&key);
                 entries.push(json!({
                     "key": key,
-                    "value": if is_secret { "[REDACTED]".to_string() } else { val.to_string() },
+                    "value": if is_secret { "[REDACTED]".to_string() } else { val.clone() },
                     "is_secret": is_secret,
                     "is_set": !val.is_empty(),
                 }));
@@ -10294,7 +10353,7 @@ pub fn update_validated_app_env_config(
                 continue;
             }
             if let Some((k, v)) = t.split_once('=') {
-                current.insert(k.trim().to_string(), v.trim().to_string());
+                current.insert(k.trim().to_string(), parse_dotenv_line_value(v));
             }
         }
     }
@@ -10305,10 +10364,10 @@ pub fn update_validated_app_env_config(
         let existed = current.contains_key(k);
         match new_opt {
             Some(val) => {
-                if val.contains('\n') || val.contains('\r') {
+                if val.contains('\n') || val.contains('\r') || val.contains('\0') {
                     return Err(fade_err(
                         ErrorCode::ValidationFailed,
-                        format!("环境变量 `{k}` 不允许包含未转义换行符"),
+                        format!("环境变量 `{k}` 不允许包含未转义换行符或空字节"),
                         "",
                     ));
                 }
@@ -10333,7 +10392,8 @@ pub fn update_validated_app_env_config(
 
     let mut rendered = String::new();
     for (k, v) in &current {
-        rendered.push_str(&format!("{k}={v}\n"));
+        let quoted = wpmmcc_remote_deploy::drivers::ssh_container::quote_dotenv_value(v);
+        rendered.push_str(&format!("{k}={quoted}\n"));
     }
     let tmp_path = deploy_dir.join(format!(".env.tmp-{}", Uuid::new_v4().simple()));
     fs::write(&tmp_path, rendered.as_bytes()).map_err(|e| {
@@ -17435,5 +17495,390 @@ role_id: (FadeOrgRole::Developer).as_str().to_string(),
 
         let _ = stop_live_deployment_process(&dep_id);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn req41_req15_update_env_restart_requires_app_operate_and_dotenv_roundtrip() {
+        let base = std::env::temp_dir().join(format!("wpmmcc-req41-env-{}", Uuid::new_v4().simple()));
+        fs::create_dir_all(&base).unwrap();
+        let prof = ProfileConfig::resolve_with_home(&base, Some("req41env"));
+        prof.ensure_dirs().unwrap();
+        let bus = CommandBus::new_test_unlocked(prof);
+
+        let now = Utc::now().to_rfc3339();
+        let ws_id = "org_env_auth".to_string();
+        let app_id = "app_env_auth".to_string();
+        let dep_id = "dep_env_auth".to_string();
+
+        let mut reg = bus.load_fade_registry().unwrap();
+        reg.workspaces.push(FadeWorkspace {
+            workspace_id: ws_id.clone(),
+            workspace_type: FadeWorkspaceType::Organization,
+            display_name: "Env Auth Org".into(),
+            organization_id: Some("org_ea".into()),
+            org_instance_id: Some("oinst_ea".into()),
+            org_server_url: Some("https://org.example.com".into()),
+            department_id: None,
+            active_member_id: Some("mem_cfg_only".into()),
+            active_member_login: Some("cfg@ea.test".into()),
+            active_role_id: Some("custom_config".into()),
+            active_role_name: Some("ConfigOnly".into()),
+            device_id: reg.device_id.clone(),
+            connection_state: FadeConnectionState::ActiveOnline,
+            license_state: FadeLicenseState::Active,
+            offline_allowed: false,
+            offline_lease_expires_at: None,
+            policy_version: 1,
+            updated_at: now.clone(),
+        });
+        reg.device_records.insert(
+            ws_id.clone(),
+            FadeDeviceRecord {
+                device_id: reg.device_id.clone(),
+                organization_id: "org_ea".into(),
+                member_id: "mem_cfg_only".into(),
+                device_label: "test-dev".into(),
+                platform_os: native_platform(),
+                status: "active".into(),
+                local_exec_authorized: true,
+                offline_lease_allowed: false,
+                offline_lease_ttl_hours: 0,
+                last_seen_at: now.clone(),
+            },
+        );
+        // Member grant has AppConfigure ONLY — deliberately lacks AppOperate!
+        reg.member_grants.insert(
+            ws_id.clone(),
+            FadeOrgMemberGrant {
+                member_id: "mem_cfg_only".into(),
+                org_instance_id: "oinst_ea".into(),
+                organization_id: "org_ea".into(),
+                login_handle: "cfg@ea.test".into(),
+                display_name: "Config Only".into(),
+                department_id: None,
+                role_id: "custom_config".into(),
+                role_name: "ConfigOnly".into(),
+                effective_actions: vec![
+                    FadeAction::ProjectReadMeta,
+                    FadeAction::AppConfigure,
+                ],
+                status: "active".into(),
+                extra_actions: vec![],
+                denied_actions: vec![],
+                granted_project_ids: vec![],
+                export_authorized_project_ids: vec![],
+                granted_host_ids: vec!["local".into()],
+                granted_container_ids: vec![],
+                granted_app_ids: vec![app_id.clone()],
+                authorized_device_ids: vec![reg.device_id.clone()],
+                policy_version: 1,
+                updated_at: now.clone(),
+            },
+        );
+        bus.save_fade_registry(&reg).unwrap();
+
+        let app_env = FadeAssetEnvelope {
+            workspace_id: ws_id.clone(),
+            workspace_type: FadeWorkspaceType::Organization,
+            organization_id: Some("org_ea".into()),
+            asset_type: FadeAssetType::Application,
+            asset_id: app_id.clone(),
+            display_name: "Env App".into(),
+            owner_id: "mem_cfg_only".into(),
+            created_by: "mem_cfg_only".into(),
+            policy_version: 1,
+            host_id: Some("local".into()),
+            remote_only: false,
+            export_allowed: true,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        };
+        let mut part = bus.load_workspace_partition(&ws_id).unwrap();
+        part.applications.push(FadeApplication {
+            envelope: app_env.clone(),
+            app_id: app_id.clone(),
+            name: "Env App".into(),
+            app_type: wpmmcc_protocol::FadeAppType::ContainerService,
+            origin_kind: "project_release".into(),
+            source_template_id: None,
+            source_project_id: None,
+            source_project_root_path: None,
+            source_archive_path: None,
+            has_source_code: false,
+            license_spdx: "MIT".into(),
+            license_allows_modification: true,
+            active_release_id: Some("rel_1".into()),
+            shortcut_spec: None,
+            data_connection_spec: None,
+            workflow_app_spec: None,
+            workflow_node_capable: false,
+            workflow_node_descriptor: None,
+        });
+        part.releases.push(FadeRelease {
+            envelope: app_env.clone(),
+            release_id: "rel_1".into(),
+            app_id: app_id.clone(),
+            version: "1.0.0".into(),
+            artifact_sha256: "deadbeef".into(),
+            source_project_id: None,
+            source_checkpoint_id: None,
+            entrypoint_spec: "docker-compose.yml".into(),
+            default_port: 18080,
+            notes: String::new(),
+        });
+        part.deployments.push(FadeDeployment {
+            envelope: app_env,
+            deployment_id: dep_id.clone(),
+            app_id: app_id.clone(),
+            release_id: "rel_1".into(),
+            previous_release_id: None,
+            target_host_id: "local".into(),
+            host_port: 18080,
+            driver_kind: "project_output".into(),
+            runtime_state: "stopped".into(),
+            business_health_state: "unknown".into(),
+            runtime_pid: None,
+            access_url: None,
+            container_id: None,
+            attached_volume_ids: vec![],
+            last_health_checked_at: None,
+            last_error: None,
+        });
+        bus.save_workspace_partition(&ws_id, &part).unwrap();
+
+        let deploy_dir = bus
+            .fade_workspace_dir(&ws_id)
+            .join("deployments")
+            .join(&dep_id);
+        fs::create_dir_all(&deploy_dir).unwrap();
+
+        // 1. Org member with AppConfigure ONLY (without AppOperate) MUST get AuthScopeViolation
+        //    when `restart_after_env == Some(true)` for both `update_env` and `env_update`.
+        for act in ["update_env", "env_update"] {
+            let mut denied_up = BTreeMap::new();
+            denied_up.insert("SHOULD_NOT_WRITE".into(), "1".into());
+            let denied = bus
+                .dispatch(
+                    &CallerContext::HumanUi,
+                    None,
+                    CommandRequest::FadeAppDeployManage {
+                        workspace_id: ws_id.clone(),
+                        action: act.into(),
+                        app_id: app_id.clone(),
+                        deployment_id: Some(dep_id.clone()),
+                        release_id: None,
+                        target_host_id: Some("local".into()),
+                        host_port: None,
+                        driver_kind: None,
+                        container_id: None,
+                        backup_id: None,
+                        delete_volumes: None,
+                        delete_project: None,
+                        is_emergency_recovery: None,
+                        expected_plan_digest: None,
+                        env_updates: Some(denied_up),
+                        env_delete_keys: None,
+                        restart_after_env: Some(true),
+                    },
+                )
+                .await;
+            assert!(!denied.ok, "{act} with restart_after_env=true must fail without AppOperate");
+            assert_eq!(denied.error.unwrap().code, ErrorCode::AuthScopeViolation);
+            assert!(
+                !deploy_dir.join(".env").exists(),
+                "denied {act} must not write .env"
+            );
+        }
+
+        // 2. Same member with `restart_after_env: Some(false)` succeeds, and dotenv quoting +
+        //    readback cleanly round-trips `$VAR`, `#comment`, spaces, quotes, and backslashes!
+        let mut updates = BTreeMap::new();
+        updates.insert("VAR_DOLLAR".into(), "prefix-$VAR-${OTHER}".into());
+        updates.insert("VAR_HASH".into(), "val #comment not truncated".into());
+        updates.insert("VAR_QUOTES".into(), "say \"hello\" and 'hi' \\path".into());
+        updates.insert("VAR_SPACES".into(), "two words".into());
+        updates.insert("API_SECRET_TOKEN".into(), "tok_$1 #keep \"q\"".into());
+
+        let ok_no_restart = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::FadeAppDeployManage {
+                    workspace_id: ws_id.clone(),
+                    action: "update_env".into(),
+                    app_id: app_id.clone(),
+                    deployment_id: Some(dep_id.clone()),
+                    release_id: None,
+                    target_host_id: Some("local".into()),
+                    host_port: None,
+                    driver_kind: None,
+                    container_id: None,
+                    backup_id: None,
+                    delete_volumes: None,
+                    delete_project: None,
+                    is_emergency_recovery: None,
+                    expected_plan_digest: None,
+                    env_updates: Some(updates.clone()),
+                    env_delete_keys: None,
+                    restart_after_env: Some(false),
+                },
+            )
+            .await;
+        assert!(ok_no_restart.ok, "update_env without restart should succeed: {:?}", ok_no_restart.error);
+
+        let raw_dotenv = fs::read_to_string(deploy_dir.join(".env")).unwrap();
+        assert!(
+            raw_dotenv.contains(r#"VAR_DOLLAR="prefix-\$VAR-\${OTHER}""#),
+            "expected escaped $VAR in .env, got:\n{raw_dotenv}"
+        );
+        assert!(
+            raw_dotenv.contains(r#"VAR_HASH="val #comment not truncated""#),
+            "expected quoted #comment in .env, got:\n{raw_dotenv}"
+        );
+        assert!(
+            raw_dotenv.contains(r#"VAR_QUOTES="say \"hello\" and 'hi' \\path""#),
+            "expected escaped quotes/backslash in .env, got:\n{raw_dotenv}"
+        );
+        assert!(
+            raw_dotenv.contains(r#"VAR_SPACES="two words""#),
+            "expected quoted spaces in .env, got:\n{raw_dotenv}"
+        );
+
+        // Readback via `env_config` must unquote/unescape cleanly while redacting secrets.
+        let env_cfg = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::FadeAppDeployManage {
+                    workspace_id: ws_id.clone(),
+                    action: "env_config".into(),
+                    app_id: app_id.clone(),
+                    deployment_id: Some(dep_id.clone()),
+                    release_id: None,
+                    target_host_id: Some("local".into()),
+                    host_port: None,
+                    driver_kind: None,
+                    container_id: None,
+                    backup_id: None,
+                    delete_volumes: None,
+                    delete_project: None,
+                    is_emergency_recovery: None,
+                    expected_plan_digest: None,
+                    env_updates: None,
+                    env_delete_keys: None,
+                    restart_after_env: None,
+                },
+            )
+            .await;
+        assert!(env_cfg.ok, "env_config failed: {:?}", env_cfg.error);
+        let entries = env_cfg.data.unwrap()["entries"].as_array().unwrap().clone();
+        let find_val = |k: &str| -> String {
+            entries
+                .iter()
+                .find(|e| e["key"] == k)
+                .unwrap()["value"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(find_val("VAR_DOLLAR"), "prefix-$VAR-${OTHER}");
+        assert_eq!(find_val("VAR_HASH"), "val #comment not truncated");
+        assert_eq!(find_val("VAR_QUOTES"), "say \"hello\" and 'hi' \\path");
+        assert_eq!(find_val("VAR_SPACES"), "two words");
+        assert_eq!(find_val("API_SECRET_TOKEN"), "[REDACTED]");
+
+        // Subsequent update of an unrelated key must NOT double-quote or double-escape existing keys!
+        let mut second_up = BTreeMap::new();
+        second_up.insert("PLAIN_KEY".into(), "plain".into());
+        let ok_second = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::FadeAppDeployManage {
+                    workspace_id: ws_id.clone(),
+                    action: "update_env".into(),
+                    app_id: app_id.clone(),
+                    deployment_id: Some(dep_id.clone()),
+                    release_id: None,
+                    target_host_id: Some("local".into()),
+                    host_port: None,
+                    driver_kind: None,
+                    container_id: None,
+                    backup_id: None,
+                    delete_volumes: None,
+                    delete_project: None,
+                    is_emergency_recovery: None,
+                    expected_plan_digest: None,
+                    env_updates: Some(second_up),
+                    env_delete_keys: None,
+                    restart_after_env: None,
+                },
+            )
+            .await;
+        assert!(ok_second.ok, "second update_env failed: {:?}", ok_second.error);
+        let raw_dotenv_after = fs::read_to_string(deploy_dir.join(".env")).unwrap();
+        assert!(raw_dotenv_after.contains(r#"VAR_DOLLAR="prefix-\$VAR-\${OTHER}""#));
+        assert!(raw_dotenv_after.contains(r#"VAR_QUOTES="say \"hello\" and 'hi' \\path""#));
+        assert!(raw_dotenv_after.contains(r#"API_SECRET_TOKEN="tok_\$1 #keep \"q\"""#));
+        assert!(raw_dotenv_after.contains("PLAIN_KEY=plain\n"));
+
+        // 3. Granting AppOperate allows `update_env` with `restart_after_env: Some(true)`!
+        let mut reg2 = bus.load_fade_registry().unwrap();
+        reg2.member_grants
+            .get_mut(&ws_id)
+            .unwrap()
+            .effective_actions
+            .push(FadeAction::AppOperate);
+        bus.save_fade_registry(&reg2).unwrap();
+        let mut third_up = BTreeMap::new();
+        third_up.insert("PLAIN_KEY".into(), "restarted".into());
+        let ok_with_operate = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::FadeAppDeployManage {
+                    workspace_id: ws_id,
+                    action: "update_env".into(),
+                    app_id,
+                    deployment_id: Some(dep_id),
+                    release_id: None,
+                    target_host_id: Some("local".into()),
+                    host_port: None,
+                    driver_kind: None,
+                    container_id: None,
+                    backup_id: None,
+                    delete_volumes: None,
+                    delete_project: None,
+                    is_emergency_recovery: None,
+                    expected_plan_digest: None,
+                    env_updates: Some(third_up),
+                    env_delete_keys: None,
+                    restart_after_env: Some(true),
+                },
+            )
+            .await;
+        assert!(
+            ok_with_operate.ok,
+            "update_env with restart_after_env=true must succeed when member has AppConfigure+AppOperate: {:?}",
+            ok_with_operate.error
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn req41_builtin_fade_public_templates_deterministic_verified_at() {
+        let first = builtin_fade_public_templates();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let second = builtin_fade_public_templates();
+        assert_eq!(
+            first, second,
+            "builtin_fade_public_templates must return deterministic metadata without fabricating Utc::now()"
+        );
+        for entry in &first {
+            for v in &entry.verifications {
+                assert_eq!(v.verified_at, BUILTIN_CATALOG_RELEASE_VERIFIED_AT);
+            }
+        }
     }
 }

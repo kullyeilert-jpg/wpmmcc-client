@@ -1713,19 +1713,22 @@ impl CommandBus {
         }
         // 1. Pause persistent workflow schedules for restricted organization workspaces.
         let sched_path = self.workflow_schedules_path();
-        if sched_path.is_file()
-            && let Ok(mut scheduler) =
+        if sched_path.is_file() {
+            let store_lock = crate::workflow_bridge::workflow_schedules_store_lock(&sched_path);
+            let _guard = store_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if let Ok(mut scheduler) =
                 wpmmcc_workflow_engine::scheduler::PersistentWorkflowScheduler::load(sched_path)
-        {
-            for ws_id in &restricted_ws_ids {
-                if let Ok(paused) = scheduler.disable_workspace_schedules(ws_id, now)
-                    && paused > 0
-                {
-                    tracing::info!(
-                        workspace_id = %ws_id,
-                        paused_schedules = paused,
-                        "paused organization workflow schedules on restriction (D19)"
-                    );
+            {
+                for ws_id in &restricted_ws_ids {
+                    if let Ok(paused) = scheduler.disable_workspace_schedules(ws_id, now)
+                        && paused > 0
+                    {
+                        tracing::info!(
+                            workspace_id = %ws_id,
+                            paused_schedules = paused,
+                            "paused organization workflow schedules on restriction (D19)"
+                        );
+                    }
                 }
             }
         }
