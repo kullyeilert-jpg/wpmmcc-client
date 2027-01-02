@@ -466,6 +466,9 @@ enum Commands {
         /// Start owner in safe recovery mode (skip auto-watchers & orphan service sweeps) (`A5`).
         #[arg(long, default_value_t = false)]
         safe_mode: bool,
+        /// Propagate headless UI-bridge mode so shortcut/path openers never spawn host GUI apps.
+        #[arg(long, default_value_t = false, hide = true)]
+        ui_bridge_active: bool,
     },
 }
 
@@ -3513,6 +3516,7 @@ async fn async_main() {
         ui_secret_stdin,
         exit_on_stdin_eof,
         safe_mode,
+        ui_bridge_active,
     } = cli.command
     {
         let code = run_owner_server(
@@ -3520,6 +3524,7 @@ async fn async_main() {
             ui_secret_stdin,
             exit_on_stdin_eof,
             safe_mode,
+            ui_bridge_active,
             emit_json,
         )
         .await;
@@ -6871,6 +6876,7 @@ async fn run_owner_server(
     ui_secret_stdin: bool,
     exit_on_stdin_eof: bool,
     safe_mode: bool,
+    ui_bridge_active: bool,
     emit_json: bool,
 ) -> i32 {
     let mut parent_eof_rx: Option<tokio::sync::oneshot::Receiver<()>> = None;
@@ -6985,7 +6991,15 @@ async fn run_owner_server(
         wpmmcc_core_bus::owner::OWNER_LOG_MAX_FILES,
     );
 
-    let mut handle = match OwnerServer::start_with_options(profile_cfg, ui_secret, safe_mode) {
+    let headless_no_spawn = ui_bridge_active
+        || (ui_secret_stdin && !exit_on_stdin_eof)
+        || wpmmcc_core_bus::headless_no_spawn_from_env();
+    let mut handle = match OwnerServer::start_with_full_options(
+        profile_cfg,
+        ui_secret,
+        safe_mode,
+        headless_no_spawn,
+    ) {
         Ok(h) => h,
         Err(err) => {
             let env = CommandEnvelope::<serde_json::Value>::failure(
@@ -7967,6 +7981,7 @@ mod tests {
                 ui_secret_stdin: false,
                 exit_on_stdin_eof: false,
                 safe_mode: false,
+                ui_bridge_active: false,
             }
         ));
 
@@ -7978,6 +7993,7 @@ mod tests {
             "--ui-secret-stdin",
             "--exit-on-stdin-eof",
             "--safe-mode",
+            "--ui-bridge-active",
         ])
         .unwrap();
         assert!(matches!(
@@ -7986,6 +8002,7 @@ mod tests {
                 ui_secret_stdin: true,
                 exit_on_stdin_eof: true,
                 safe_mode: true,
+                ui_bridge_active: true,
             }
         ));
     }

@@ -294,10 +294,23 @@ pub struct OwnerManager {
     pub status_events: tokio::sync::broadcast::Sender<OwnerStatusDto>,
     pub watched_project_dir: Arc<StdMutex<Option<String>>>,
     pub cli_bin_override: Option<PathBuf>,
+    pub ui_bridge_active: bool,
 }
 
 impl OwnerManager {
     pub fn new(profile_cfg: ProfileConfig, ui_secret: String) -> Self {
+        Self::new_with_ui_bridge(profile_cfg, ui_secret, false)
+    }
+
+    pub fn new_ui_bridge(profile_cfg: ProfileConfig, ui_secret: String) -> Self {
+        Self::new_with_ui_bridge(profile_cfg, ui_secret, true)
+    }
+
+    fn new_with_ui_bridge(
+        profile_cfg: ProfileConfig,
+        ui_secret: String,
+        ui_bridge_active: bool,
+    ) -> Self {
         let (resync_events, _) = tokio::sync::broadcast::channel(64);
         let (status_events, _) = tokio::sync::broadcast::channel(32);
         Self {
@@ -312,6 +325,7 @@ impl OwnerManager {
             status_events,
             watched_project_dir: Arc::new(StdMutex::new(None)),
             cli_bin_override: None,
+            ui_bridge_active,
         }
     }
 
@@ -339,6 +353,7 @@ impl OwnerManager {
             status_events,
             watched_project_dir: Arc::new(StdMutex::new(None)),
             cli_bin_override: None,
+            ui_bridge_active: false,
         }
     }
 
@@ -484,11 +499,12 @@ impl OwnerManager {
     }
 
     pub async fn connect_with_options(&self, safe_mode: bool) -> Result<OwnerClient, CommandError> {
-        match connect_or_spawn_desktop_owner_with_options(
+        match connect_or_spawn_desktop_owner_full(
             &self.profile_cfg,
             &self.ui_secret,
             self.cli_bin_override.as_deref(),
             safe_mode,
+            self.ui_bridge_active,
         )
         .await
         {
@@ -619,11 +635,12 @@ impl OwnerManager {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         let safe_mode = self.current_safe_mode();
-        match OwnerClient::connect_or_spawn_with_options(
+        match OwnerClient::connect_or_spawn_full(
             &self.profile_cfg,
             Some(&self.ui_secret),
             self.cli_bin_override.as_deref(),
             safe_mode,
+            self.ui_bridge_active,
         )
         .await
         {
@@ -1112,11 +1129,29 @@ pub async fn connect_or_spawn_desktop_owner_with_options(
     cli_bin_override: Option<&Path>,
     safe_mode: bool,
 ) -> Result<OwnerClient, CommandError> {
-    let client = OwnerClient::connect_or_spawn_with_options(
+    connect_or_spawn_desktop_owner_full(
+        profile_cfg,
+        ui_secret,
+        cli_bin_override,
+        safe_mode,
+        false,
+    )
+    .await
+}
+
+pub async fn connect_or_spawn_desktop_owner_full(
+    profile_cfg: &ProfileConfig,
+    ui_secret: &str,
+    cli_bin_override: Option<&Path>,
+    safe_mode: bool,
+    ui_bridge_active: bool,
+) -> Result<OwnerClient, CommandError> {
+    let client = OwnerClient::connect_or_spawn_full(
         profile_cfg,
         Some(ui_secret),
         cli_bin_override,
         safe_mode,
+        ui_bridge_active,
     )
     .await?;
     if client.spawned_by_this_client() {
@@ -1147,11 +1182,12 @@ pub async fn connect_or_spawn_desktop_owner_with_options(
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         if shutdown_ok || lock_released {
-            return OwnerClient::connect_or_spawn_with_options(
+            return OwnerClient::connect_or_spawn_full(
                 profile_cfg,
                 Some(ui_secret),
                 cli_bin_override,
                 safe_mode,
+                ui_bridge_active,
             )
             .await;
         }
@@ -5616,7 +5652,7 @@ pub fn run_ui_bridge(profile: Option<&str>, listen_addr: &str) -> i32 {
     let _ = stage_bundled_binaries_with_diagnostics(&profile_cfg, Some(&shell_logger));
     let profile_info = profile_cfg.to_runtime_info();
     let ui_secret = generate_ui_secret();
-    let owner = OwnerManager::new(profile_cfg, ui_secret);
+    let owner = OwnerManager::new_ui_bridge(profile_cfg, ui_secret);
 
     let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -5723,7 +5759,7 @@ pub fn run_smoke_test(profile: Option<&str>) -> i32 {
     shell_logger.install_panic_hook();
     let staging_error = stage_bundled_binaries_with_diagnostics(&profile_cfg, Some(&shell_logger));
     let ui_secret = generate_ui_secret();
-    let owner = OwnerManager::new(profile_cfg.clone(), ui_secret);
+    let owner = OwnerManager::new_ui_bridge(profile_cfg.clone(), ui_secret);
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

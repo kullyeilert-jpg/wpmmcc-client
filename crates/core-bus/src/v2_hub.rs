@@ -6777,10 +6777,8 @@ impl CommandBus {
                 let exists = resolved.exists();
                 let mut opened = false;
                 let is_real_home = dirs::home_dir().is_some_and(|real_h| home_dir == real_h);
-                if exists
-                    && is_real_home
-                    && std::env::var("WPMMCC_HEADLESS_OPEN").as_deref() != Ok("1")
-                {
+                let headless_no_spawn = self.is_headless_no_spawn();
+                if exists && is_real_home && !headless_no_spawn {
                     #[cfg(target_os = "macos")]
                     let _ = std::process::Command::new("open").arg(&resolved).spawn().map(|_| {
                         opened = true;

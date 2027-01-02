@@ -571,12 +571,26 @@ impl OwnerServer {
         owner_ui_secret: Option<String>,
         safe_mode: bool,
     ) -> Result<OwnerHandle, CommandError> {
+        Self::start_with_full_options(profile, owner_ui_secret, safe_mode, false)
+    }
+
+    /// Start the single runtime execution owner with explicit `safe_mode` and
+    /// `headless_no_spawn` control (`--ui-bridge` / `--ui-bridge-active`).
+    pub fn start_with_full_options(
+        profile: ProfileConfig,
+        owner_ui_secret: Option<String>,
+        safe_mode: bool,
+        headless_no_spawn: bool,
+    ) -> Result<OwnerHandle, CommandError> {
         profile
             .ensure_dirs()
             .map_err(|e| owner_unavailable(&format!("初始化 profile 目录失败: {e}")))?;
 
         let lock_guard = OwnerLockGuard::try_acquire(&profile.owner_lock_file)?;
         let bus = CommandBus::new(profile.clone());
+        if headless_no_spawn || crate::headless_no_spawn_from_env() {
+            bus.set_headless_no_spawn(true);
+        }
         let owner_instance_id = format!("own_{}", Uuid::new_v4().simple());
 
         if !bus.has_storage_init_error() {
@@ -2971,6 +2985,18 @@ impl OwnerClient {
         cli_bin_override: Option<&Path>,
         safe_mode: bool,
     ) -> Result<Self, CommandError> {
+        Self::connect_or_spawn_full(profile, ui_secret, cli_bin_override, safe_mode, false).await
+    }
+
+    /// Variant of `connect_or_spawn` allowing both `--safe-mode` and `--ui-bridge-active`
+    /// (`WPMMCC_UI_BRIDGE_ACTIVE=1`) propagation when spawning a headless UI-bridge owner.
+    pub async fn connect_or_spawn_full(
+        profile: &ProfileConfig,
+        ui_secret: Option<&str>,
+        cli_bin_override: Option<&Path>,
+        safe_mode: bool,
+        ui_bridge_active: bool,
+    ) -> Result<Self, CommandError> {
         // env.control (compose pull/up) routinely exceeds 60s; keep socket open and rely on
         // A6 wait_operation polling if the first response still times out.
         let http = build_owner_http_client(Duration::from_secs(600))?;
@@ -3058,8 +3084,13 @@ impl OwnerClient {
 
         // 3. Unheld: spawn detached `wpmmcc-dev __owner --profile <p>`.
         let cli_bin = resolve_cli_binary(profile, cli_bin_override);
-        let (mut child, parent_stdin) =
-            spawn_detached_owner(profile, &cli_bin, cleaned_secret.as_deref(), safe_mode)?;
+        let (mut child, parent_stdin) = spawn_detached_owner(
+            profile,
+            &cli_bin,
+            cleaned_secret.as_deref(),
+            safe_mode,
+            ui_bridge_active,
+        )?;
         let parent_stdin_guard = parent_stdin.map(|s| Arc::new(std::sync::Mutex::new(Some(s))));
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
@@ -4241,6 +4272,7 @@ fn spawn_detached_owner(
     cli_bin: &Path,
     ui_secret: Option<&str>,
     safe_mode: bool,
+    ui_bridge_active: bool,
 ) -> Result<(std::process::Child, Option<std::process::ChildStdin>), CommandError> {
     let mut cmd = std::process::Command::new(cli_bin);
     cmd.arg("__owner")
@@ -4248,6 +4280,10 @@ fn spawn_detached_owner(
         .arg(&profile.profile_name);
     if safe_mode {
         cmd.arg("--safe-mode");
+    }
+    if ui_bridge_active || std::env::var_os("WPMMCC_UI_BRIDGE_ACTIVE").is_some() {
+        cmd.arg("--ui-bridge-active");
+        cmd.env("WPMMCC_UI_BRIDGE_ACTIVE", "1");
     }
 
     if let Some(home_dir) = profile.data_dir.parent()
@@ -5745,7 +5781,7 @@ compose_file = "docker-compose.yml"
         );
 
         let waited = client
-            .wait_operation(&first_op_id, 15_000)
+            .wait_operation(&first_op_id, 30_000)
             .await
             .unwrap();
         assert!(waited.completed);

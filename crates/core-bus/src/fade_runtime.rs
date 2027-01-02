@@ -9968,10 +9968,7 @@ impl CommandBus {
                         || h.ends_with(".invalid")
                         || h.ends_with(".test")
                 });
-        let headless_no_spawn = cfg!(test)
-            || is_rfc2606_example_url
-            || std::env::var_os("WPMMCC_SHORTCUT_DRY_RUN").is_some()
-            || std::env::var_os("WPMMCC_UI_BRIDGE_SECRET").is_some();
+        let headless_no_spawn = is_rfc2606_example_url || self.is_headless_no_spawn();
 
         match spec.target_kind.trim() {
             "http_url" | "external_url" => {

@@ -83,7 +83,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -277,6 +277,9 @@ pub struct CommandBus {
     project_drain_locks: Arc<tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::RwLock<()>>>>>,
     storage_runtime_lock: Arc<tokio::sync::Mutex<()>>,
     hw_cache: Arc<std::sync::Mutex<Option<(Instant, wpmmcc_protocol::HardwareReport)>>>,
+    /// Suppresses external browser / file-manager spawns (`launch_shortcut_application`, `agent.open_path`)
+    /// when running inside a headless UI-bridge or automation owner session.
+    headless_no_spawn: Arc<AtomicBool>,
     storage_init_error: Option<String>,
     staging_error: Option<String>,
     /// Active cloud/local membership key; data lives under `memberships/<key>/`.
@@ -294,6 +297,37 @@ struct CloudSessionMeta {
     device_id: Option<String>,
     #[serde(default)]
     user_id: Option<String>,
+}
+
+/// Pure evaluator for headless external-spawn suppression flags (separates runtime flag
+/// evaluation from `cfg!(test)` so unit tests can verify production env var combinations).
+pub(crate) fn eval_headless_no_spawn(
+    in_test: bool,
+    bus_flag: bool,
+    shortcut_dry_run_set: bool,
+    ui_bridge_secret_set: bool,
+    ui_bridge_active_set: bool,
+    headless_open_val: Option<&str>,
+) -> bool {
+    in_test
+        || bus_flag
+        || shortcut_dry_run_set
+        || ui_bridge_secret_set
+        || ui_bridge_active_set
+        || headless_open_val == Some("1")
+}
+
+/// Return `true` when external browser/file-manager spawns must be suppressed because the
+/// process is running under tests, dry-run mode, or a headless UI-bridge / automation session.
+pub fn headless_no_spawn_from_env() -> bool {
+    eval_headless_no_spawn(
+        cfg!(test),
+        false,
+        std::env::var_os("WPMMCC_SHORTCUT_DRY_RUN").is_some(),
+        std::env::var_os("WPMMCC_UI_BRIDGE_SECRET").is_some(),
+        std::env::var_os("WPMMCC_UI_BRIDGE_ACTIVE").is_some(),
+        std::env::var("WPMMCC_HEADLESS_OPEN").ok().as_deref(),
+    )
 }
 
 impl CommandBus {
@@ -384,7 +418,26 @@ impl CommandBus {
             staging_error,
             active_membership: Arc::new(std::sync::RwLock::new(active_key)),
             ephemeral_org_tokens: Arc::new(std::sync::RwLock::new(BTreeMap::new())),
+            headless_no_spawn: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Mark this `CommandBus` instance as running inside a headless UI-bridge / automation
+    /// session so `launch_shortcut_application` and `agent.open_path` never spawn host GUI apps.
+    pub fn set_headless_no_spawn(&self, enabled: bool) {
+        self.headless_no_spawn.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Return `true` iff external browser/file-manager spawns must be suppressed.
+    pub fn is_headless_no_spawn(&self) -> bool {
+        eval_headless_no_spawn(
+            cfg!(test),
+            self.headless_no_spawn.load(Ordering::Relaxed),
+            std::env::var_os("WPMMCC_SHORTCUT_DRY_RUN").is_some(),
+            std::env::var_os("WPMMCC_UI_BRIDGE_SECRET").is_some(),
+            std::env::var_os("WPMMCC_UI_BRIDGE_ACTIVE").is_some(),
+            std::env::var("WPMMCC_HEADLESS_OPEN").ok().as_deref(),
+        )
     }
 
     /// Return the owner/bus boot epoch identifier used for event stream resync checks.
@@ -40294,5 +40347,42 @@ fn classify_project_dispatch(req: &CommandRequest) -> ProjectDispatch {
         | CommandRequest::RemoteStagingLeaseGrant { .. }
         | CommandRequest::RemoteStagingLeaseRevoke { .. } => ProjectDispatch::Group3,
         _ => ProjectDispatch::Unreachable,
+    }
+}
+
+#[cfg(test)]
+mod headless_no_spawn_tests {
+    use super::eval_headless_no_spawn;
+
+    #[test]
+    fn b10_eval_headless_no_spawn_matrix_respects_active_flag_and_interactive_default() {
+        // Normal interactive non-UI-bridge desktop (in_test=false, bus_flag=false, all env unset):
+        assert!(!eval_headless_no_spawn(false, false, false, false, false, None));
+        assert!(!eval_headless_no_spawn(
+            false,
+            false,
+            false,
+            false,
+            false,
+            Some("0")
+        ));
+
+        // WPMMCC_UI_BRIDGE_ACTIVE=1 even when WPMMCC_UI_BRIDGE_SECRET is absent:
+        assert!(eval_headless_no_spawn(false, false, false, false, true, None));
+        // WPMMCC_SHORTCUT_DRY_RUN=1 even when WPMMCC_UI_BRIDGE_SECRET is absent:
+        assert!(eval_headless_no_spawn(false, false, true, false, false, None));
+        // WPMMCC_HEADLESS_OPEN=1 even when WPMMCC_UI_BRIDGE_SECRET is absent:
+        assert!(eval_headless_no_spawn(
+            false,
+            false,
+            false,
+            false,
+            false,
+            Some("1")
+        ));
+        // Explicit CommandBus headless_no_spawn flag (--ui-bridge-active / --ui-secret-stdin):
+        assert!(eval_headless_no_spawn(false, true, false, false, false, None));
+        // Legacy WPMMCC_UI_BRIDGE_SECRET still triggers suppression:
+        assert!(eval_headless_no_spawn(false, false, false, true, false, None));
     }
 }
