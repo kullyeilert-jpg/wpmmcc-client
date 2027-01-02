@@ -256,18 +256,23 @@ pub fn quote_dotenv_value(raw: &str) -> String {
 }
 
 /// Build the remote shell command that snapshots `path` to `path.prev` with `0600` permissions
-/// before any `.env` overwrite.
+/// before any `.env` overwrite (or records `path.prev.absent` and removes any stale `.prev` when
+/// `path` does not yet exist so rollback cleanly removes newly created override files).
 fn build_env_snapshot_command(env_path: &str) -> String {
     let prev_path = format!("{env_path}.prev");
+    let absent_path = format!("{prev_path}.absent");
     format!(
-        "if [ -f {0} ]; then cp -f {0} {1} && chmod 600 {1}; fi",
+        "if [ -f {0} ]; then rm -f {2} && cp -f {0} {1} && chmod 600 {1}; else rm -f {1} && : > {2}; fi",
         shell_single_quote(env_path),
-        shell_single_quote(&prev_path)
+        shell_single_quote(&prev_path),
+        shell_single_quote(&absent_path),
     )
 }
 
-/// Build the rollback `docker compose ... up -d` command including `shared/.wpmmcc.override.env`
-/// whenever the override file exists on the remote host.
+/// Build the rollback `docker compose ... up -d` command, restoring `shared/.env.prev` -> `shared/.env`
+/// and `shared/.wpmmcc.override.env.prev` -> `shared/.wpmmcc.override.env` whenever `.prev` exists
+/// (or removing files marked `.prev.absent`), and including `shared/.wpmmcc.override.env` whenever
+/// the override file exists on the remote host.
 fn build_rollback_compose_command(
     target_rel_dir: &str,
     proj_ns: &str,
@@ -284,8 +289,21 @@ fn build_rollback_compose_command(
         ),
         None => String::new(),
     };
+    let active_prev = format!("{active_env_path}.prev");
+    let override_prev = format!("{override_env_path}.prev");
+    let active_absent = format!("{active_prev}.absent");
+    let override_absent = format!("{override_prev}.absent");
+    let restore_env = format!(
+        "if [ -f {0} ]; then cp -f {0} {1} && chmod 600 {1}; elif [ -f {4} ]; then rm -f {1} {4}; fi && if [ -f {2} ]; then cp -f {2} {3} && chmod 600 {3}; elif [ -f {5} ]; then rm -f {3} {5}; fi",
+        shell_single_quote(&active_prev),
+        shell_single_quote(active_env_path),
+        shell_single_quote(&override_prev),
+        shell_single_quote(override_env_path),
+        shell_single_quote(&active_absent),
+        shell_single_quote(&override_absent),
+    );
     format!(
-        "if [ -d {0} ]; then {link_prefix}cd {0} && OV_FLAG=''; if [ -f {4} ]; then OV_FLAG=\"--env-file {5}\"; fi && docker compose -p {1} -f {2} --env-file {3} $OV_FLAG up -d; fi",
+        "if [ -d {0} ]; then {link_prefix}{restore_env} && cd {0} && OV_FLAG=''; if [ -f {4} ]; then OV_FLAG=\"--env-file {5}\"; fi && docker compose -p {1} -f {2} --env-file {3} $OV_FLAG up -d; fi",
         shell_single_quote(target_rel_dir),
         shell_single_quote(proj_ns),
         shell_single_quote(compose_rel),
@@ -811,7 +829,10 @@ mod tests {
     fn cr06_env_snapshot_and_rollback_preserve_override_env_flag() {
         let snap = build_env_snapshot_command("/opt/wpmmcc/demo/shared/.env");
         assert!(snap.contains("shared/.env.prev"), "{snap}");
+        assert!(snap.contains("shared/.env.prev.absent"), "{snap}");
         assert!(snap.contains("chmod 600"), "{snap}");
+        assert!(snap.contains("rm -f"), "{snap}");
+        assert!(snap.contains(": >"), "{snap}");
 
         let auto_rb = build_rollback_compose_command(
             "/opt/wpmmcc/demo/releases/v1",
@@ -823,6 +844,18 @@ mod tests {
         );
         assert!(auto_rb.contains("--env-file /opt/wpmmcc/demo/shared/.wpmmcc.override.env"), "{auto_rb}");
         assert!(!auto_rb.contains("ln -sfn"), "{auto_rb}");
+        assert!(
+            auto_rb.contains("cp -f '/opt/wpmmcc/demo/shared/.env.prev' '/opt/wpmmcc/demo/shared/.env'"),
+            "auto rollback must restore shared/.env.prev: {auto_rb}"
+        );
+        assert!(
+            auto_rb.contains("cp -f '/opt/wpmmcc/demo/shared/.wpmmcc.override.env.prev' '/opt/wpmmcc/demo/shared/.wpmmcc.override.env'"),
+            "auto rollback must restore shared/.wpmmcc.override.env.prev: {auto_rb}"
+        );
+        assert!(
+            auto_rb.contains("elif [ -f '/opt/wpmmcc/demo/shared/.wpmmcc.override.env.prev.absent' ]; then rm -f '/opt/wpmmcc/demo/shared/.wpmmcc.override.env' '/opt/wpmmcc/demo/shared/.wpmmcc.override.env.prev.absent'; fi"),
+            "auto rollback must remove newly created override env when marked .prev.absent: {auto_rb}"
+        );
 
         let manual_rb = build_rollback_compose_command(
             "/opt/wpmmcc/demo/releases/v1",
@@ -834,5 +867,17 @@ mod tests {
         );
         assert!(manual_rb.contains("ln -sfn '/opt/wpmmcc/demo/releases/v1' '/opt/wpmmcc/demo/current'"), "{manual_rb}");
         assert!(manual_rb.contains("--env-file /opt/wpmmcc/demo/shared/.wpmmcc.override.env"), "{manual_rb}");
+        assert!(
+            manual_rb.contains("cp -f '/opt/wpmmcc/demo/shared/.env.prev' '/opt/wpmmcc/demo/shared/.env'"),
+            "manual rollback must restore shared/.env.prev: {manual_rb}"
+        );
+        assert!(
+            manual_rb.contains("cp -f '/opt/wpmmcc/demo/shared/.wpmmcc.override.env.prev' '/opt/wpmmcc/demo/shared/.wpmmcc.override.env'"),
+            "manual rollback must restore shared/.wpmmcc.override.env.prev: {manual_rb}"
+        );
+        assert!(
+            manual_rb.contains("elif [ -f '/opt/wpmmcc/demo/shared/.wpmmcc.override.env.prev.absent' ]; then rm -f '/opt/wpmmcc/demo/shared/.wpmmcc.override.env' '/opt/wpmmcc/demo/shared/.wpmmcc.override.env.prev.absent'; fi"),
+            "manual rollback must remove newly created override env when marked .prev.absent: {manual_rb}"
+        );
     }
 }

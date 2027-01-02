@@ -306,6 +306,14 @@ impl OwnerManager {
         Self::new_with_ui_bridge(profile_cfg, ui_secret, true)
     }
 
+    pub fn for_desktop_options(
+        profile_cfg: ProfileConfig,
+        ui_secret: String,
+        ui_e2e_report: Option<&str>,
+    ) -> Self {
+        Self::new_with_ui_bridge(profile_cfg, ui_secret, ui_e2e_report.is_some())
+    }
+
     fn new_with_ui_bridge(
         profile_cfg: ProfileConfig,
         ui_secret: String,
@@ -6058,7 +6066,7 @@ pub fn run_with_options(profile: Option<&str>, ui_e2e_report: Option<&str>) {
     let staging_error = stage_bundled_binaries_with_diagnostics(&profile_cfg, Some(&shell_logger));
     let profile_info = profile_cfg.to_runtime_info();
     let ui_secret = generate_ui_secret();
-    let owner = OwnerManager::new(profile_cfg, ui_secret);
+    let owner = OwnerManager::for_desktop_options(profile_cfg, ui_secret, ui_e2e_report);
 
     let _tauri_rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -8880,6 +8888,30 @@ mod tests {
             "profile data_dir should be removed by uninstall.execute"
         );
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn r2_fix06_ui_e2e_report_enables_ui_bridge_mode() {
+        let base = std::env::temp_dir().join(format!(
+            "wpmmcc-r2-fix06-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let cfg = ProfileConfig::resolve_with_home(&base, Some("r2fix06"));
+        let with_report = OwnerManager::for_desktop_options(
+            cfg.clone(),
+            "sec".into(),
+            Some("/tmp/ui-e2e-report.json"),
+        );
+        assert!(
+            with_report.ui_bridge_active,
+            "ui_e2e_report.is_some() must enable ui_bridge_active so headless popup guards apply"
+        );
+        let interactive = OwnerManager::for_desktop_options(cfg, "sec".into(), None);
+        assert!(
+            !interactive.ui_bridge_active,
+            "interactive desktop launch without ui_e2e_report must keep ui_bridge_active=false"
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 }

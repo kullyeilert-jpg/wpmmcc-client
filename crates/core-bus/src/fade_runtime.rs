@@ -95,6 +95,35 @@ fn stop_embedded_project_output_server(deployment_id: &str) -> bool {
     false
 }
 
+static PROJECT_OUTPUT_SPAWN_SEQ: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+fn load_project_output_dotenv_meta(extracted_dir: &Path) -> (Option<String>, Vec<String>) {
+    let env_path = extracted_dir.join(".env");
+    if !fs::symlink_metadata(&env_path).is_ok_and(|m| m.is_file()) {
+        return (None, Vec::new());
+    }
+    let Ok(bytes) = fs::read(&env_path) else {
+        return (None, Vec::new());
+    };
+    let digest = sha256_bytes(&bytes);
+    let mut keys = BTreeSet::new();
+    let text = String::from_utf8_lossy(&bytes);
+    for line in text.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        if let Some((k, _)) = t.split_once('=') {
+            let key = k.trim();
+            if !key.is_empty() && !key.contains(char::is_whitespace) {
+                keys.insert(key.to_string());
+            }
+        }
+    }
+    (Some(digest), keys.into_iter().collect())
+}
+
 /// Pure-Rust embedded HTTP/1.1 runtime server for Type-4 `ProjectOutput` / unpacked org template deployments (`C-02.2`, `O-01`).
 /// Works identically in both production (`#[cfg(not(test))]`) and unit tests without Python or Docker dependencies.
 pub(crate) fn spawn_project_output_local_server(
@@ -122,6 +151,9 @@ pub(crate) fn spawn_project_output_local_server(
         .set_nonblocking(true)
         .map_err(|e| fade_err(ErrorCode::InternalError, format!("配置监听套接字失败: {e}"), ""))?;
 
+    let spawn_seq = PROJECT_OUTPUT_SPAWN_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let (env_sha256, loaded_env_keys) = load_project_output_dotenv_meta(extracted_dir);
+
     let stop_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stop_clone = std::sync::Arc::clone(&stop_flag);
     let root_dir = extracted_dir.to_path_buf();
@@ -136,11 +168,13 @@ pub(crate) fn spawn_project_output_local_server(
             .open(&log_file)
         {
             let line = wpmmcc_env_providers::redact_secrets(&format!(
-                "[{}] [started] deployment={} version={} listen=127.0.0.1:{}\n",
+                "[{}] [started] deployment={} version={} listen=127.0.0.1:{} spawn_seq={} env_sha256={}\n",
                 Utc::now().to_rfc3339(),
                 dep_id_owned,
                 ver_owned,
-                port
+                port,
+                spawn_seq,
+                env_sha256.as_deref().unwrap_or("none")
             ));
             let _ = f.write_all(line.as_bytes());
         }
@@ -183,6 +217,9 @@ pub(crate) fn spawn_project_output_local_server(
                             "deployment_id": dep_id_owned,
                             "version": ver_owned,
                             "driver": "project_output",
+                            "spawn_seq": spawn_seq,
+                            "env_sha256": env_sha256,
+                            "loaded_env_keys": loaded_env_keys,
                         }))
                         .unwrap_or_default();
                         ("HTTP/1.1 200 OK", "application/json; charset=utf-8", b)
@@ -4462,6 +4499,7 @@ impl CommandBus {
                     reg.active_workspace_id = PERSONAL_WORKSPACE_ID.to_string();
                 }
                 self.save_fade_registry(reg)?;
+                self.pause_expired_or_revoked_org_schedules(reg);
                 if let Some(tok) = token {
                     let failed = || fade_err(ErrorCode::EnvUnavailable,
                         "本机已锁定，但频道后台未确认注销", "请在频道后台核对并撤销该设备会话。");
@@ -8262,6 +8300,24 @@ impl CommandBus {
                                         }
                                     }
                                 }
+                                Ok(resp) if resp.status() == reqwest::StatusCode::UNAUTHORIZED => {
+                                    let body_text = resp.text().await.unwrap_or_default();
+                                    let detail = serde_json::from_str::<Value>(&body_text)
+                                        .ok()
+                                        .and_then(|v| {
+                                            v["error"]
+                                                .as_str()
+                                                .or_else(|| v["message"].as_str())
+                                                .map(str::to_string)
+                                        })
+                                        .filter(|s| !s.trim().is_empty())
+                                        .unwrap_or_else(|| "unauthorized".to_string());
+                                    return Err(fade_err(
+                                        ErrorCode::AuthScopeViolation,
+                                        format!("频道会话已失效或已被撤权（HTTP 401: {detail}）"),
+                                        "请重新登录或同步频道撤权状态。",
+                                    ));
+                                }
                                 Ok(resp) => {
                                     org_catalog_unavailable = true;
                                     org_catalog_error = Some(format!(
@@ -9972,45 +10028,20 @@ impl CommandBus {
 
         match spec.target_kind.trim() {
             "http_url" | "external_url" => {
-                if !target.starts_with("http://") && !target.starts_with("https://") {
-                    return Err(fade_err(
-                        ErrorCode::ValidationFailed,
-                        "HTTP 快捷方式 URL 必须以 http:// 或 https:// 开头",
-                        "",
-                    ));
-                }
+                let parsed = validate_shortcut_http_url(target)?;
                 let mut launched_external = false;
-                if spec.open_in_browser && !headless_no_spawn {
-                    #[cfg(target_os = "macos")]
-                    {
-                        launched_external = Command::new("open")
-                            .arg(target)
-                            .stdin(Stdio::null())
-                            .stdout(Stdio::null())
-                            .stderr(Stdio::null())
-                            .spawn()
-                            .is_ok();
-                    }
-                    #[cfg(target_os = "linux")]
-                    {
-                        launched_external = Command::new("xdg-open")
-                            .arg(target)
-                            .stdin(Stdio::null())
-                            .stdout(Stdio::null())
-                            .stderr(Stdio::null())
-                            .spawn()
-                            .is_ok();
-                    }
-                    #[cfg(target_os = "windows")]
-                    {
-                        launched_external = Command::new("cmd")
-                            .args(["/C", "start", "", target])
-                            .stdin(Stdio::null())
-                            .stdout(Stdio::null())
-                            .stderr(Stdio::null())
-                            .spawn()
-                            .is_ok();
-                    }
+                if spec.open_in_browser
+                    && !headless_no_spawn
+                    && let Some((program, args)) =
+                        build_http_shortcut_open_command(std::env::consts::OS, &parsed)
+                {
+                    launched_external = Command::new(program)
+                        .args(&args)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn()
+                        .is_ok();
                 }
                 Ok(json!({
                     "ok": true,
@@ -10107,12 +10138,17 @@ impl CommandBus {
             .await
             .map_err(crate::env_err_to_cmd_err)?;
         }
-        let compose_str = compose_path.to_string_lossy().into_owned();
-        let empty_env = BTreeMap::new();
+        let (up_args, dotenv_env) = prepare_custom_compose_args_and_env(
+            runtime_dir,
+            compose_path,
+            Some(compose_yaml),
+            project_slug,
+            &["up", "-d"],
+        );
         let mut up_cmd = tokio::process::Command::new(bin);
-        wpmmcc_env_providers::process_mgr::sanitize_local_docker_child_env(&mut up_cmd, &empty_env);
+        wpmmcc_env_providers::process_mgr::sanitize_local_docker_child_env(&mut up_cmd, &dotenv_env);
         up_cmd
-            .args(["compose", "-p", project_slug, "-f", &compose_str, "up", "-d"])
+            .args(&up_args)
             .current_dir(runtime_dir)
             .env("PORT", host_port.to_string())
             .env("HOST_PORT", host_port.to_string())
@@ -10135,10 +10171,17 @@ impl CommandBus {
                 "",
             ));
         }
+        let (ps_args, _) = prepare_custom_compose_args_and_env(
+            runtime_dir,
+            compose_path,
+            None,
+            project_slug,
+            &["ps", "-q"],
+        );
         let mut ps_cmd = tokio::process::Command::new(bin);
-        wpmmcc_env_providers::process_mgr::sanitize_local_docker_child_env(&mut ps_cmd, &empty_env);
+        wpmmcc_env_providers::process_mgr::sanitize_local_docker_child_env(&mut ps_cmd, &dotenv_env);
         ps_cmd
-            .args(["compose", "-p", project_slug, "-f", &compose_str, "ps", "-q"])
+            .args(&ps_args)
             .current_dir(runtime_dir)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -10187,10 +10230,16 @@ impl CommandBus {
                 let p = dir.join(rel);
                 if p.is_file() {
                     let project_slug = format!("wpmmcc-{}", deployment_id.replace('_', "-"));
-                    let p_str = p.to_string_lossy().into_owned();
+                    let (down_args, _) = prepare_custom_compose_args_and_env(
+                        dir,
+                        &p,
+                        None,
+                        &project_slug,
+                        &["down"],
+                    );
                     let mut cmd = tokio::process::Command::new(&bin);
                     wpmmcc_env_providers::process_mgr::sanitize_local_docker_child_env(&mut cmd, &empty_env);
-                    cmd.args(["compose", "-p", &project_slug, "-f", &p_str, "down"])
+                    cmd.args(&down_args)
                         .current_dir(dir)
                         .stdin(Stdio::null())
                         .stdout(Stdio::null())
@@ -10198,9 +10247,16 @@ impl CommandBus {
                         .kill_on_drop(true);
                     let _ = tokio::time::timeout(Duration::from_secs(30), cmd.output()).await;
                     let alt_slug = format!("wpmmcc-{}", app_id.replace('_', "-"));
+                    let (down_args2, _) = prepare_custom_compose_args_and_env(
+                        dir,
+                        &p,
+                        None,
+                        &alt_slug,
+                        &["down"],
+                    );
                     let mut cmd2 = tokio::process::Command::new(&bin);
                     wpmmcc_env_providers::process_mgr::sanitize_local_docker_child_env(&mut cmd2, &empty_env);
-                    cmd2.args(["compose", "-p", &alt_slug, "-f", &p_str, "down"])
+                    cmd2.args(&down_args2)
                         .current_dir(dir)
                         .stdin(Stdio::null())
                         .stdout(Stdio::null())
@@ -10214,6 +10270,209 @@ impl CommandBus {
         Ok(())
     }
 
+}
+
+/// Strictly validate an HTTP/HTTPS shortcut URL (`R2-PROD-03`) without permitting
+/// control characters, embedded whitespace, or non-HTTP schemes.
+pub(crate) fn validate_shortcut_http_url(target: &str) -> Result<reqwest::Url, CommandError> {
+    let trimmed = target.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(fade_err(
+            ErrorCode::ValidationFailed,
+            "HTTP 快捷方式 URL 包含空白或控制字符",
+            "请提供合法的 http:// 或 https:// URL。",
+        ));
+    }
+    let parsed = reqwest::Url::parse(trimmed).map_err(|_| {
+        fade_err(
+            ErrorCode::ValidationFailed,
+            "HTTP 快捷方式 URL 格式非法（须为有效的 http:// 或 https:// 地址）",
+            "",
+        )
+    })?;
+    if !matches!(parsed.scheme(), "http" | "https") || !parsed.has_host() {
+        return Err(fade_err(
+            ErrorCode::ValidationFailed,
+            "HTTP 快捷方式 URL 必须包含合法的 http/https 协议与主机名",
+            "",
+        ));
+    }
+    Ok(parsed)
+}
+
+/// Build the platform-native non-shell browser launch command for a validated shortcut URL (`R2-PROD-03`).
+/// Never invokes `cmd.exe /C start` on Windows so `&`, `|`, `^`, `<`, `>`, and `%VAR%` in query
+/// parameters cannot truncate the URL or inject shell commands.
+pub(crate) fn build_http_shortcut_open_command(
+    target_os: &str,
+    url: &reqwest::Url,
+) -> Option<(&'static str, Vec<String>)> {
+    let url_str = url.as_str().to_string();
+    match target_os {
+        "macos" => Some(("open", vec![url_str])),
+        "linux" => Some(("xdg-open", vec![url_str])),
+        "windows" => Some((
+            "rundll32.exe",
+            vec!["url.dll,FileProtocolHandler".to_string(), url_str],
+        )),
+        _ => None,
+    }
+}
+
+/// Build `docker compose` CLI arguments + parsed `.env` map for custom local Compose stacks (`R2-PROD-01`).
+/// Always passes `--project-directory <runtime_dir>` and `--env-file <runtime_dir>/.env` when `.env` exists.
+pub(crate) fn prepare_custom_compose_args_and_env(
+    runtime_dir: &Path,
+    compose_path: &Path,
+    compose_yaml: Option<&str>,
+    project_slug: &str,
+    subargs: &[&str],
+) -> (Vec<String>, BTreeMap<String, String>) {
+    let runtime_dir_str = runtime_dir.to_string_lossy().into_owned();
+    let compose_str = compose_path.to_string_lossy().into_owned();
+    let mut args = vec![
+        "compose".to_string(),
+        "--project-directory".to_string(),
+        runtime_dir_str,
+        "-p".to_string(),
+        project_slug.to_string(),
+        "-f".to_string(),
+        compose_str,
+    ];
+    let mut dotenv_env = BTreeMap::new();
+    let env_path = runtime_dir.join(".env");
+    let override_path = runtime_dir.join(".wpmmcc-env-override.yml");
+    if fs::symlink_metadata(&env_path).is_ok_and(|m| m.is_file()) {
+        let env_str = env_path.to_string_lossy().into_owned();
+        if let Ok(raw) = fs::read_to_string(&env_path) {
+            for line in raw.lines() {
+                let t = line.trim();
+                if t.is_empty() || t.starts_with('#') {
+                    continue;
+                }
+                if let Some((k, v)) = t.split_once('=') {
+                    let key = k.trim();
+                    if wpmmcc_remote_deploy::drivers::ssh_container::is_valid_env_var_key(key) {
+                        dotenv_env.insert(key.to_string(), parse_dotenv_line_value(v));
+                    }
+                }
+            }
+        }
+        if let Some(yaml) = compose_yaml {
+            let services = wpmmcc_env_providers::parse_compose_service_names(yaml);
+            if !services.is_empty() {
+                let quoted_env_path = env_str.replace('\\', "\\\\").replace('"', "\\\"");
+                let mut ov_yaml = String::from("services:\n");
+                for svc in services {
+                    if svc
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                    {
+                        ov_yaml.push_str(&format!(
+                            "  {svc}:\n    env_file:\n      - path: \"{quoted_env_path}\"\n        required: false\n"
+                        ));
+                    }
+                }
+                let _ = atomic_write_bytes(&override_path, ov_yaml.as_bytes());
+            }
+        }
+        if fs::symlink_metadata(&override_path).is_ok_and(|m| m.is_file()) {
+            args.push("-f".to_string());
+            args.push(override_path.to_string_lossy().into_owned());
+        }
+        args.push("--env-file".to_string());
+        args.push(env_str);
+    }
+    for sub in subargs {
+        args.push((*sub).to_string());
+    }
+    (args, dotenv_env)
+}
+
+#[derive(Debug, Clone)]
+struct EnvFilesSnapshot {
+    env_bytes: Option<Vec<u8>>,
+    override_bytes: Option<Vec<u8>>,
+}
+
+fn snapshot_env_files(deploy_dir: &Path) -> Result<EnvFilesSnapshot, CommandError> {
+    let env_path = deploy_dir.join(".env");
+    let override_path = deploy_dir.join(".wpmmcc.override.env");
+    let env_bytes = match fs::symlink_metadata(&env_path) {
+        Ok(meta) if meta.is_file() => Some(fs::read(&env_path).map_err(|e| {
+            fade_err(
+                ErrorCode::InternalError,
+                format!("读取原 .env 快照失败: {e}"),
+                "",
+            )
+        })?),
+        _ => None,
+    };
+    let override_bytes = match fs::symlink_metadata(&override_path) {
+        Ok(meta) if meta.is_file() => Some(fs::read(&override_path).map_err(|e| {
+            fade_err(
+                ErrorCode::InternalError,
+                format!("读取原 .wpmmcc.override.env 快照失败: {e}"),
+                "",
+            )
+        })?),
+        _ => None,
+    };
+    Ok(EnvFilesSnapshot {
+        env_bytes,
+        override_bytes,
+    })
+}
+
+fn restore_single_env_file_atomic(
+    path: &Path,
+    snapshot: &Option<Vec<u8>>,
+) -> Result<(), CommandError> {
+    match snapshot {
+        Some(bytes) => atomic_write_bytes_with_options(
+            path,
+            bytes,
+            &AtomicWriteOptions {
+                mode: Some(0o600),
+                inherit_existing_mode: false,
+                symlink_policy: wpmmcc_pm_engine::fs_atomic::SymlinkPolicy::RejectSymlink,
+                sync_all: true,
+            },
+        )
+        .map_err(|e| {
+            fade_err(
+                ErrorCode::InternalError,
+                format!("原子回滚环境文件 `{}` 失败: {e}", path.display()),
+                "",
+            )
+        }),
+        None => {
+            if fs::symlink_metadata(path).is_ok() {
+                fs::remove_file(path).map_err(|e| {
+                    fade_err(
+                        ErrorCode::InternalError,
+                        format!("清理回滚环境文件 `{}` 失败: {e}", path.display()),
+                        "",
+                    )
+                })?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn restore_env_files_atomic(
+    deploy_dir: &Path,
+    snap: &EnvFilesSnapshot,
+) -> Result<(), CommandError> {
+    restore_single_env_file_atomic(&deploy_dir.join(".env"), &snap.env_bytes)?;
+    restore_single_env_file_atomic(
+        &deploy_dir.join(".wpmmcc.override.env"),
+        &snap.override_bytes,
+    )?;
+    Ok(())
 }
 
 /// REQ-41 (#4): Determine whether an application environment variable key holds sensitive material.
@@ -10989,6 +11248,55 @@ impl CommandBus {
         }))
     }
 
+    pub(crate) fn resolve_deployment_runtime_dir(
+        &self,
+        ws_id: &str,
+        part: &WorkspacePartitionStore,
+        app: &FadeApplication,
+        dep: &FadeDeployment,
+        uses_bundled_compose: bool,
+        create_if_missing: bool,
+    ) -> Result<PathBuf, CommandError> {
+        if uses_bundled_compose
+            && let Ok(root) = direct_move::runtime_root(self, app, dep, &part.direct_moves)
+        {
+            if create_if_missing && !root.exists() {
+                fs::create_dir_all(&root).map_err(|e| {
+                    fade_err(
+                        ErrorCode::InternalError,
+                        format!("创建部署运行环境目录失败: {e}"),
+                        "",
+                    )
+                })?;
+            }
+            return Ok(root);
+        }
+        let d1 = self
+            .fade_workspace_dir(ws_id)
+            .join("deployments")
+            .join(&dep.deployment_id);
+        let d2 = self
+            .fade_workspace_dir(ws_id)
+            .join("apps")
+            .join(&app.app_id);
+        if d1.is_dir() {
+            Ok(d1)
+        } else if d2.is_dir() {
+            Ok(d2)
+        } else if create_if_missing {
+            fs::create_dir_all(&d1).map_err(|e| {
+                fade_err(
+                    ErrorCode::InternalError,
+                    format!("创建部署环境目录失败: {e}"),
+                    "",
+                )
+            })?;
+            Ok(d1)
+        } else {
+            Ok(d2)
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn manage_non_template_production_deployment(
         &self,
@@ -11028,22 +11336,18 @@ impl CommandBus {
             .map(|r| r.version.clone())
             .unwrap_or_else(|| "1.0.0".into());
 
+        let deploy_dir = self.resolve_deployment_runtime_dir(
+            &ws.workspace_id,
+            part,
+            app,
+            &part.deployments[idx],
+            uses_bundled_compose,
+            false,
+        )?;
+
         match action {
             "logs" => {
                 // REQ-41 (#3): Return real redacted process or container logs (NEVER health probe!).
-                let deploy_dir = {
-                    let d1 = self
-                        .fade_workspace_dir(&ws.workspace_id)
-                        .join("deployments")
-                        .join(&did);
-                    if d1.is_dir() {
-                        d1
-                    } else {
-                        self.fade_workspace_dir(&ws.workspace_id)
-                            .join("apps")
-                            .join(&app.app_id)
-                    }
-                };
                 if part.deployments[idx].driver_kind == "docker_compose"
                     && let Some((bin, _)) = self.probe_live_container_engine_async().await
                 {
@@ -11095,19 +11399,6 @@ impl CommandBus {
             }
             "env_config" => {
                 // REQ-41 (#4): Return structured deployment env config with ALL secret values masked!
-                let deploy_dir = {
-                    let d1 = self
-                        .fade_workspace_dir(&ws.workspace_id)
-                        .join("deployments")
-                        .join(&did);
-                    if d1.is_dir() {
-                        d1
-                    } else {
-                        self.fade_workspace_dir(&ws.workspace_id)
-                            .join("apps")
-                            .join(&app.app_id)
-                    }
-                };
                 Ok(read_redacted_app_env_config(&deploy_dir, &did))
             }
             "update_env" | "env_update" => {
@@ -11132,36 +11423,45 @@ impl CommandBus {
                         "请传入 `env_updates` 或 `env_delete_keys` 后重试。",
                     ));
                 }
-                let deploy_dir = {
-                    let d1 = self
-                        .fade_workspace_dir(&ws.workspace_id)
-                        .join("deployments")
-                        .join(&did);
-                    let d2 = self
-                        .fade_workspace_dir(&ws.workspace_id)
-                        .join("apps")
-                        .join(&app.app_id);
-                    if d1.is_dir() {
-                        d1
-                    } else if d2.is_dir() {
-                        d2
-                    } else {
-                        fs::create_dir_all(&d1).map_err(|e| {
-                            fade_err(ErrorCode::InternalError, format!("创建部署环境目录失败: {e}"), "")
-                        })?;
-                        d1
-                    }
-                };
+                let deploy_dir = self.resolve_deployment_runtime_dir(
+                    &ws.workspace_id,
+                    part,
+                    app,
+                    &part.deployments[idx],
+                    uses_bundled_compose,
+                    true,
+                )?;
+                let env_snapshot = snapshot_env_files(&deploy_dir)?;
                 let mut res = update_validated_app_env_config(&deploy_dir, &updates)?;
                 let latest_cfg = read_redacted_app_env_config(&deploy_dir, &did);
                 let mut restarted = false;
                 if restart_after_env.unwrap_or(false) {
+                    let was_running = part.deployments[idx].runtime_state == "runtime_running";
+                    let drv_kind = part.deployments[idx].driver_kind.clone();
                     if uses_bundled_compose {
                         let _ = Box::pin(self.manage_compose_app(part, app, "stop", Some(&did))).await;
-                        Box::pin(self.manage_compose_app(part, app, "start", Some(&did))).await?;
+                        if let Err(start_err) =
+                            Box::pin(self.manage_compose_app(part, app, "start", Some(&did))).await
+                        {
+                            let _ = restore_env_files_atomic(&deploy_dir, &env_snapshot);
+                            if was_running {
+                                let _ =
+                                    Box::pin(self.manage_compose_app(part, app, "start", Some(&did)))
+                                        .await;
+                            }
+                            self.save_workspace_partition(&ws.workspace_id, part)?;
+                            return Err(fade_err(
+                                start_err.code,
+                                format!(
+                                    "环境变量更新后重启失败（已回滚 .env 配置）: {}",
+                                    start_err.message
+                                ),
+                                start_err.hint,
+                            ));
+                        }
                         self.save_workspace_partition(&ws.workspace_id, part)?;
                         restarted = true;
-                    } else if part.deployments[idx].driver_kind == "docker_compose" {
+                    } else if drv_kind == "docker_compose" {
                         let _ = Box::pin(self.manage_non_template_production_deployment(
                             reg,
                             ws,
@@ -11175,7 +11475,7 @@ impl CommandBus {
                             false,
                         ))
                         .await;
-                        let _ = Box::pin(self.manage_non_template_production_deployment(
+                        if let Err(start_err) = Box::pin(self.manage_non_template_production_deployment(
                             reg,
                             ws,
                             part,
@@ -11187,10 +11487,100 @@ impl CommandBus {
                             None,
                             false,
                         ))
-                        .await?;
+                        .await
+                        {
+                            let _ = restore_env_files_atomic(&deploy_dir, &env_snapshot);
+                            if was_running {
+                                let _ = Box::pin(self.manage_non_template_production_deployment(
+                                    reg,
+                                    ws,
+                                    part,
+                                    app,
+                                    "start",
+                                    Some(&did),
+                                    None,
+                                    None,
+                                    None,
+                                    false,
+                                ))
+                                .await;
+                            }
+                            self.save_workspace_partition(&ws.workspace_id, part)?;
+                            return Err(fade_err(
+                                start_err.code,
+                                format!(
+                                    "环境变量更新后重启失败（已回滚 .env 配置）: {}",
+                                    start_err.message
+                                ),
+                                start_err.hint,
+                            ));
+                        }
                         restarted = true;
-                    } else if part.deployments[idx].runtime_state == "runtime_running" {
-                        restarted = true;
+                    } else if matches!(drv_kind.as_str(), "project_output" | "local_http_process") {
+                        if was_running {
+                            let _ = Box::pin(self.manage_non_template_production_deployment(
+                                reg,
+                                ws,
+                                part,
+                                app,
+                                "stop",
+                                Some(&did),
+                                None,
+                                None,
+                                None,
+                                false,
+                            ))
+                            .await;
+                            if let Err(start_err) =
+                                Box::pin(self.manage_non_template_production_deployment(
+                                    reg,
+                                    ws,
+                                    part,
+                                    app,
+                                    "start",
+                                    Some(&did),
+                                    None,
+                                    None,
+                                    None,
+                                    false,
+                                ))
+                                .await
+                            {
+                                let _ = restore_env_files_atomic(&deploy_dir, &env_snapshot);
+                                let _ = Box::pin(self.manage_non_template_production_deployment(
+                                    reg,
+                                    ws,
+                                    part,
+                                    app,
+                                    "start",
+                                    Some(&did),
+                                    None,
+                                    None,
+                                    None,
+                                    false,
+                                ))
+                                .await;
+                                self.save_workspace_partition(&ws.workspace_id, part)?;
+                                return Err(fade_err(
+                                    start_err.code,
+                                    format!(
+                                        "环境变量更新后重启进程失败（已回滚 .env 配置）: {}",
+                                        start_err.message
+                                    ),
+                                    start_err.hint,
+                                ));
+                            }
+                            restarted = true;
+                        }
+                    } else if was_running {
+                        let _ = restore_env_files_atomic(&deploy_dir, &env_snapshot);
+                        return Err(fade_err(
+                            ErrorCode::EnvUnavailable,
+                            format!(
+                                "部署驱动 `{drv_kind}` 不支持安全热重启，已回滚 .env 变更（未伪造 restarted=true）"
+                            ),
+                            "请取消勾选自动重启或手动重新部署应用。",
+                        ));
                     }
                 }
                 if let Some(obj) = res.as_object_mut() {
@@ -11263,19 +11653,6 @@ impl CommandBus {
                 {
                     self.local_start_port_conflict(reg, &part.deployments[idx])?;
                 }
-                let deploy_dir = {
-                    let d1 = self
-                        .fade_workspace_dir(&ws.workspace_id)
-                        .join("deployments")
-                        .join(&did);
-                    if d1.is_dir() {
-                        d1
-                    } else {
-                        self.fade_workspace_dir(&ws.workspace_id)
-                            .join("apps")
-                            .join(&app.app_id)
-                    }
-                };
                 if part.deployments[idx].driver_kind == "docker_compose" {
                     let cpath = ["deploy/docker-compose.yml", "docker-compose.yml", "compose.yml"]
                         .into_iter()
@@ -17877,5 +18254,816 @@ role_id: (FadeOrgRole::Developer).as_str().to_string(),
                 assert_eq!(v.verified_at, BUILTIN_CATALOG_RELEASE_VERIFIED_AT);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn r2_prod01_update_env_resolves_active_release_root_and_build_env_context_reads_dotenv() {
+        let base = std::env::temp_dir().join(format!("wpmmcc-r2p01-root-{}", Uuid::new_v4().simple()));
+        fs::create_dir_all(&base).unwrap();
+        let prof = ProfileConfig::resolve_with_home(&base, Some("r2p01root"));
+        prof.ensure_dirs().unwrap();
+        let bus = CommandBus::new_test_unlocked(prof);
+
+        let now = Utc::now().to_rfc3339();
+        let app_id = "fapp_bundled_rel".to_string();
+        let rel_id = "frel_v2".to_string();
+        let dep_id = "fdep_bundled_rel".to_string();
+
+        let env_template = FadeAssetEnvelope {
+            workspace_id: PERSONAL_WORKSPACE_ID.into(),
+            workspace_type: FadeWorkspaceType::Personal,
+            organization_id: None,
+            asset_type: FadeAssetType::Application,
+            asset_id: app_id.clone(),
+            display_name: "Bundled N8n".into(),
+            owner_id: "local".into(),
+            created_by: "local".into(),
+            policy_version: 1,
+            host_id: Some("local".into()),
+            remote_only: false,
+            export_allowed: true,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        };
+        let mut part = bus.load_workspace_partition(PERSONAL_WORKSPACE_ID).unwrap();
+        part.applications.push(FadeApplication {
+            envelope: env_template.clone(),
+            app_id: app_id.clone(),
+            name: "Bundled N8n".into(),
+            app_type: wpmmcc_protocol::FadeAppType::ContainerService,
+            origin_kind: "official_template".into(),
+            source_template_id: Some("tpl_official_n8n_workflows".into()),
+            source_project_id: None,
+            source_project_root_path: None,
+            source_archive_path: None,
+            has_source_code: false,
+            license_spdx: "MIT".into(),
+            license_allows_modification: true,
+            active_release_id: Some(rel_id.clone()),
+            shortcut_spec: None,
+            data_connection_spec: None,
+            workflow_app_spec: None,
+            workflow_node_capable: false,
+            workflow_node_descriptor: None,
+        });
+        part.releases.push(FadeRelease {
+            envelope: env_template.clone(),
+            release_id: rel_id.clone(),
+            app_id: app_id.clone(),
+            version: "1.0.0".into(),
+            artifact_sha256: "abc".into(),
+            source_project_id: None,
+            source_checkpoint_id: None,
+            entrypoint_spec: "deploy/docker-compose.yml".into(),
+            default_port: 18779,
+            notes: String::new(),
+        });
+        part.deployments.push(FadeDeployment {
+            envelope: env_template,
+            deployment_id: dep_id.clone(),
+            app_id: app_id.clone(),
+            release_id: rel_id.clone(),
+            previous_release_id: None,
+            target_host_id: "local".into(),
+            host_port: 18779,
+            driver_kind: "docker_compose".into(),
+            runtime_state: "stopped".into(),
+            business_health_state: "unknown".into(),
+            runtime_pid: None,
+            access_url: None,
+            container_id: None,
+            attached_volume_ids: vec![],
+            last_health_checked_at: None,
+            last_error: None,
+        });
+        bus.save_workspace_partition(PERSONAL_WORKSPACE_ID, &part).unwrap();
+
+        let app_root = bus.fade_workspace_dir(PERSONAL_WORKSPACE_ID).join("apps").join(&app_id);
+        let rel_root = app_root.join(".fade-releases").join(&rel_id);
+        let _ = bus
+            .prepare_app_runtime(&rel_root, "tpl_official_n8n_workflows", "Bundled N8n", "1.0.0", 18779, None)
+            .unwrap();
+        assert!(rel_root.join("wpmmcc.json").is_file());
+
+        let mut updates = BTreeMap::new();
+        updates.insert("N8N_CUSTOM_FLAG".into(), "active-$release".into());
+        let up_res = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::FadeAppDeployManage {
+                    workspace_id: PERSONAL_WORKSPACE_ID.into(),
+                    action: "update_env".into(),
+                    app_id: app_id.clone(),
+                    deployment_id: Some(dep_id.clone()),
+                    release_id: None,
+                    target_host_id: Some("local".into()),
+                    host_port: None,
+                    driver_kind: None,
+                    container_id: None,
+                    backup_id: None,
+                    delete_volumes: None,
+                    delete_project: None,
+                    is_emergency_recovery: None,
+                    expected_plan_digest: None,
+                    env_updates: Some(updates),
+                    env_delete_keys: None,
+                    restart_after_env: Some(false),
+                },
+            )
+            .await;
+        assert!(up_res.ok, "update_env failed: {:?}", up_res.error);
+        assert!(
+            rel_root.join(".env").is_file(),
+            "update_env must write .env into active .fade-releases/{rel_id} runtime_root"
+        );
+        assert!(
+            !app_root.join(".env").exists(),
+            "update_env must not write stale .env into base app_root when .fade-releases/{rel_id} is active"
+        );
+
+        let proj = crate::load_project(&rel_root).unwrap();
+        let ctx = bus.build_env_context(&rel_root, &proj, None, None, false).unwrap();
+        assert_eq!(
+            ctx.scoped_env.get("N8N_CUSTOM_FLAG").map(String::as_str),
+            Some("active-$release"),
+            "build_env_context must load unescaped .env values into scoped_env"
+        );
+        assert!(ctx.explicit_env_keys.contains("N8N_CUSTOM_FLAG"));
+
+        let cfg_res = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::FadeAppDeployManage {
+                    workspace_id: PERSONAL_WORKSPACE_ID.into(),
+                    action: "env_config".into(),
+                    app_id,
+                    deployment_id: Some(dep_id),
+                    release_id: None,
+                    target_host_id: Some("local".into()),
+                    host_port: None,
+                    driver_kind: None,
+                    container_id: None,
+                    backup_id: None,
+                    delete_volumes: None,
+                    delete_project: None,
+                    is_emergency_recovery: None,
+                    expected_plan_digest: None,
+                    env_updates: None,
+                    env_delete_keys: None,
+                    restart_after_env: None,
+                },
+            )
+            .await;
+        assert!(cfg_res.ok, "{:?}", cfg_res.error);
+        assert_eq!(cfg_res.data.unwrap()["env_file_present"], true);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn r2_prod01_custom_compose_args_include_project_dir_and_env_file() {
+        let base = std::env::temp_dir().join(format!("wpmmcc-r2p01-cust-{}", Uuid::new_v4().simple()));
+        fs::create_dir_all(base.join("deploy")).unwrap();
+        let compose_path = base.join("deploy/docker-compose.yml");
+        let compose_yaml = "services:\n  web:\n    image: alpine:3.20\n    ports:\n      - \"127.0.0.1:18888:80\"\n";
+        fs::write(&compose_path, compose_yaml).unwrap();
+        fs::write(base.join(".env"), "CUSTOM_KEY=\"val-\\$1\"\n").unwrap();
+
+        let (args, env_map) = prepare_custom_compose_args_and_env(
+            &base,
+            &compose_path,
+            Some(compose_yaml),
+            "wpmmcc-fdep-1",
+            &["up", "-d"],
+        );
+        let pd_idx = args
+            .iter()
+            .position(|a| a == "--project-directory")
+            .expect("--project-directory required");
+        assert_eq!(args[pd_idx + 1], base.to_string_lossy());
+        let ef_idx = args
+            .iter()
+            .position(|a| a == "--env-file")
+            .expect("--env-file required when .env exists");
+        assert_eq!(args[ef_idx + 1], base.join(".env").to_string_lossy());
+        assert_eq!(env_map.get("CUSTOM_KEY").map(String::as_str), Some("val-$1"));
+        assert!(base.join(".wpmmcc-env-override.yml").is_file());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn r2_prod01_project_output_update_env_respawns_process_and_loads_new_env() {
+        let base = std::env::temp_dir().join(format!("wpmmcc-r2p01-proc-{}", Uuid::new_v4().simple()));
+        fs::create_dir_all(&base).unwrap();
+        let prof = ProfileConfig::resolve_with_home(&base, Some("r2p01proc"));
+        prof.ensure_dirs().unwrap();
+        let bus = CommandBus::new_test_unlocked(prof);
+
+        let port = {
+            let l = StdTcpListener::bind(("127.0.0.1", 0)).unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let now = Utc::now().to_rfc3339();
+        let app_id = "fapp_proj_out".to_string();
+        let dep_id = format!("fdep_po_{}", &Uuid::new_v4().simple().to_string()[..8]);
+        let deploy_dir = bus
+            .fade_workspace_dir(PERSONAL_WORKSPACE_ID)
+            .join("deployments")
+            .join(&dep_id);
+        fs::create_dir_all(&deploy_dir).unwrap();
+        fs::write(deploy_dir.join("index.html"), "<h1>live</h1>").unwrap();
+
+        let pid = spawn_project_output_local_server(&dep_id, &deploy_dir, port, "1.0.0").unwrap();
+        let env_t = FadeAssetEnvelope {
+            workspace_id: PERSONAL_WORKSPACE_ID.into(),
+            workspace_type: FadeWorkspaceType::Personal,
+            organization_id: None,
+            asset_type: FadeAssetType::Application,
+            asset_id: app_id.clone(),
+            display_name: "PO App".into(),
+            owner_id: "local".into(),
+            created_by: "local".into(),
+            policy_version: 1,
+            host_id: Some("local".into()),
+            remote_only: false,
+            export_allowed: true,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        };
+        let mut part = bus.load_workspace_partition(PERSONAL_WORKSPACE_ID).unwrap();
+        part.applications.push(FadeApplication {
+            envelope: env_t.clone(),
+            app_id: app_id.clone(),
+            name: "PO App".into(),
+            app_type: wpmmcc_protocol::FadeAppType::ContainerService,
+            origin_kind: "project_release".into(),
+            source_template_id: None,
+            source_project_id: None,
+            source_project_root_path: None,
+            source_archive_path: None,
+            has_source_code: false,
+            license_spdx: "MIT".into(),
+            license_allows_modification: true,
+            active_release_id: Some("frel_1".into()),
+            shortcut_spec: None,
+            data_connection_spec: None,
+            workflow_app_spec: None,
+            workflow_node_capable: false,
+            workflow_node_descriptor: None,
+        });
+        part.releases.push(FadeRelease {
+            envelope: env_t.clone(),
+            release_id: "frel_1".into(),
+            app_id: app_id.clone(),
+            version: "1.0.0".into(),
+            artifact_sha256: "deadbeef".into(),
+            source_project_id: None,
+            source_checkpoint_id: None,
+            entrypoint_spec: "index.html".into(),
+            default_port: port,
+            notes: String::new(),
+        });
+        part.deployments.push(FadeDeployment {
+            envelope: env_t,
+            deployment_id: dep_id.clone(),
+            app_id: app_id.clone(),
+            release_id: "frel_1".into(),
+            previous_release_id: None,
+            target_host_id: "local".into(),
+            host_port: port,
+            driver_kind: "project_output".into(),
+            runtime_state: "runtime_running".into(),
+            business_health_state: "business_healthy".into(),
+            runtime_pid: Some(pid),
+            access_url: Some(format!("http://127.0.0.1:{port}")),
+            container_id: None,
+            attached_volume_ids: vec![],
+            last_health_checked_at: None,
+            last_error: None,
+        });
+        bus.save_workspace_partition(PERSONAL_WORKSPACE_ID, &part).unwrap();
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let h1: Value = client
+            .get(format!("http://127.0.0.1:{port}/health"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let seq1 = h1["spawn_seq"].as_u64().unwrap();
+        assert!(h1["env_sha256"].is_null());
+
+        let mut updates = BTreeMap::new();
+        updates.insert("APP_MODE".into(), "reloaded-v2".into());
+        updates.insert("API_SECRET_TOKEN".into(), "super-secret".into());
+        let res = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::FadeAppDeployManage {
+                    workspace_id: PERSONAL_WORKSPACE_ID.into(),
+                    action: "update_env".into(),
+                    app_id: app_id.clone(),
+                    deployment_id: Some(dep_id.clone()),
+                    release_id: None,
+                    target_host_id: Some("local".into()),
+                    host_port: None,
+                    driver_kind: None,
+                    container_id: None,
+                    backup_id: None,
+                    delete_volumes: None,
+                    delete_project: None,
+                    is_emergency_recovery: None,
+                    expected_plan_digest: None,
+                    env_updates: Some(updates),
+                    env_delete_keys: None,
+                    restart_after_env: Some(true),
+                },
+            )
+            .await;
+        assert!(res.ok, "project_output update_env restart failed: {:?}", res.error);
+        assert_eq!(res.data.unwrap()["restarted"], true);
+
+        let h2: Value = client
+            .get(format!("http://127.0.0.1:{port}/health"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let seq2 = h2["spawn_seq"].as_u64().unwrap();
+        assert!(seq2 > seq1, "expected server respawn ({seq2} > {seq1})");
+        let expected_env_sha = sha256_bytes(&fs::read(deploy_dir.join(".env")).unwrap());
+        assert_eq!(h2["env_sha256"].as_str(), Some(expected_env_sha.as_str()));
+        let keys = h2["loaded_env_keys"].as_array().unwrap();
+        assert!(keys.contains(&json!("APP_MODE")));
+        assert!(keys.contains(&json!("API_SECRET_TOKEN")));
+
+        // Unsupported driver must NEVER fabricate `restarted: true`!
+        let mut part2 = bus.load_workspace_partition(PERSONAL_WORKSPACE_ID).unwrap();
+        part2.deployments[0].driver_kind = "unsupported_driver".into();
+        bus.save_workspace_partition(PERSONAL_WORKSPACE_ID, &part2).unwrap();
+        let mut bad_up = BTreeMap::new();
+        bad_up.insert("APP_MODE".into(), "should-rollback".into());
+        let bad_res = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::FadeAppDeployManage {
+                    workspace_id: PERSONAL_WORKSPACE_ID.into(),
+                    action: "update_env".into(),
+                    app_id,
+                    deployment_id: Some(dep_id.clone()),
+                    release_id: None,
+                    target_host_id: Some("local".into()),
+                    host_port: None,
+                    driver_kind: None,
+                    container_id: None,
+                    backup_id: None,
+                    delete_volumes: None,
+                    delete_project: None,
+                    is_emergency_recovery: None,
+                    expected_plan_digest: None,
+                    env_updates: Some(bad_up),
+                    env_delete_keys: None,
+                    restart_after_env: Some(true),
+                },
+            )
+            .await;
+        assert!(!bad_res.ok, "non-respawnable driver must fail rather than fake restarted=true");
+        assert!(
+            fs::read_to_string(deploy_dir.join(".env")).unwrap().contains("APP_MODE=reloaded-v2"),
+            ".env must be rolled back when restart is unsupported"
+        );
+
+        let _ = stop_live_deployment_process(&dep_id);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn r2_prod02_local_update_env_restart_failure_restores_prev_env_and_persists_state() {
+        let base = std::env::temp_dir().join(format!("wpmmcc-r2p02-rb-{}", Uuid::new_v4().simple()));
+        fs::create_dir_all(&base).unwrap();
+        let prof = ProfileConfig::resolve_with_home(&base, Some("r2p02rb"));
+        prof.ensure_dirs().unwrap();
+        let bus = CommandBus::new_test_unlocked(prof);
+
+        let now = Utc::now().to_rfc3339();
+        let app_id = "fapp_rb_env".to_string();
+        let dep_id = "fdep_rb_env".to_string();
+        let deploy_dir = bus
+            .fade_workspace_dir(PERSONAL_WORKSPACE_ID)
+            .join("deployments")
+            .join(&dep_id);
+        fs::create_dir_all(&deploy_dir).unwrap();
+        // Deliberately omit docker-compose.yml so `start` fails after `stop` sets runtime_state="stopped".
+        fs::write(deploy_dir.join(".env"), "MODE=good_v1\nAPI_TOKEN=orig_tok\n").unwrap();
+
+        let env_t = FadeAssetEnvelope {
+            workspace_id: PERSONAL_WORKSPACE_ID.into(),
+            workspace_type: FadeWorkspaceType::Personal,
+            organization_id: None,
+            asset_type: FadeAssetType::Application,
+            asset_id: app_id.clone(),
+            display_name: "RB App".into(),
+            owner_id: "local".into(),
+            created_by: "local".into(),
+            policy_version: 1,
+            host_id: Some("local".into()),
+            remote_only: false,
+            export_allowed: true,
+            created_at: now.clone(),
+            updated_at: now,
+        };
+        let mut part = bus.load_workspace_partition(PERSONAL_WORKSPACE_ID).unwrap();
+        part.applications.push(FadeApplication {
+            envelope: env_t.clone(),
+            app_id: app_id.clone(),
+            name: "RB App".into(),
+            app_type: wpmmcc_protocol::FadeAppType::ContainerService,
+            origin_kind: "project_release".into(),
+            source_template_id: None,
+            source_project_id: None,
+            source_project_root_path: None,
+            source_archive_path: None,
+            has_source_code: false,
+            license_spdx: "MIT".into(),
+            license_allows_modification: true,
+            active_release_id: Some("frel_1".into()),
+            shortcut_spec: None,
+            data_connection_spec: None,
+            workflow_app_spec: None,
+            workflow_node_capable: false,
+            workflow_node_descriptor: None,
+        });
+        part.releases.push(FadeRelease {
+            envelope: env_t.clone(),
+            release_id: "frel_1".into(),
+            app_id: app_id.clone(),
+            version: "1.0.0".into(),
+            artifact_sha256: "deadbeef".into(),
+            source_project_id: None,
+            source_checkpoint_id: None,
+            entrypoint_spec: "docker-compose.yml".into(),
+            default_port: 18911,
+            notes: String::new(),
+        });
+        part.deployments.push(FadeDeployment {
+            envelope: env_t,
+            deployment_id: dep_id.clone(),
+            app_id: app_id.clone(),
+            release_id: "frel_1".into(),
+            previous_release_id: None,
+            target_host_id: "local".into(),
+            host_port: 18911,
+            driver_kind: "docker_compose".into(),
+            runtime_state: "runtime_running".into(),
+            business_health_state: "business_healthy".into(),
+            runtime_pid: None,
+            access_url: None,
+            container_id: None,
+            attached_volume_ids: vec![],
+            last_health_checked_at: None,
+            last_error: None,
+        });
+        bus.save_workspace_partition(PERSONAL_WORKSPACE_ID, &part).unwrap();
+
+        let mut updates = BTreeMap::new();
+        updates.insert("MODE".into(), "broken_v2".into());
+        let res = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::FadeAppDeployManage {
+                    workspace_id: PERSONAL_WORKSPACE_ID.into(),
+                    action: "update_env".into(),
+                    app_id,
+                    deployment_id: Some(dep_id),
+                    release_id: None,
+                    target_host_id: Some("local".into()),
+                    host_port: None,
+                    driver_kind: None,
+                    container_id: None,
+                    backup_id: None,
+                    delete_volumes: None,
+                    delete_project: None,
+                    is_emergency_recovery: None,
+                    expected_plan_digest: None,
+                    env_updates: Some(updates),
+                    env_delete_keys: None,
+                    restart_after_env: Some(true),
+                },
+            )
+            .await;
+        assert!(!res.ok, "update_env must fail when restart start fails");
+        let restored = fs::read_to_string(deploy_dir.join(".env")).unwrap();
+        assert_eq!(restored, "MODE=good_v1\nAPI_TOKEN=orig_tok\n");
+        let persisted = bus.load_workspace_partition(PERSONAL_WORKSPACE_ID).unwrap();
+        assert_eq!(
+            persisted.deployments[0].runtime_state, "stopped",
+            "persisted runtime_state must reflect stopped state after failed restart"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn r2_prod03_shortcut_url_validation_and_non_shell_windows_command() {
+        let multi_param = "https://portal.internal/sso?client=fade&state=123&pipe=a|b&pct=%25";
+        let parsed = validate_shortcut_http_url(multi_param).unwrap();
+        let (win_prog, win_args) =
+            build_http_shortcut_open_command("windows", &parsed).expect("windows cmd");
+        assert_eq!(win_prog, "rundll32.exe");
+        assert_ne!(win_prog, "cmd");
+        assert_eq!(win_args[0], "url.dll,FileProtocolHandler");
+        assert_eq!(win_args[1], parsed.as_str());
+        assert!(win_args[1].contains("&state=123"));
+
+        let (mac_prog, mac_args) = build_http_shortcut_open_command("macos", &parsed).unwrap();
+        assert_eq!(mac_prog, "open");
+        assert_eq!(mac_args, vec![parsed.as_str().to_string()]);
+        let (lin_prog, lin_args) = build_http_shortcut_open_command("linux", &parsed).unwrap();
+        assert_eq!(lin_prog, "xdg-open");
+        assert_eq!(lin_args, vec![parsed.as_str().to_string()]);
+
+        for bad in [
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "http://",
+            "https://host.invalid/a\ncalc.exe",
+            "https://host.invalid/a b",
+        ] {
+            assert!(validate_shortcut_http_url(bad).is_err(), "must reject {bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn r2_prod04_template_catalog_query_401_fails_closed() {
+        use axum::{Router, http::StatusCode, routing::get};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use tokio::net::TcpListener;
+
+        let base = std::env::temp_dir().join(format!("wpmmcc-r2p04-401-{}", Uuid::new_v4().simple()));
+        fs::create_dir_all(&base).unwrap();
+        let prof = ProfileConfig::resolve_with_home(&base, Some("r2p04"));
+        prof.ensure_dirs().unwrap();
+        let bus = CommandBus::new_test_unlocked(prof);
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&hits);
+        let app = Router::new().route(
+            "/v1/channel/templates",
+            get(move || {
+                let h = Arc::clone(&hits_clone);
+                async move {
+                    h.fetch_add(1, Ordering::SeqCst);
+                    (
+                        StatusCode::UNAUTHORIZED,
+                        axum::Json(json!({ "ok": false, "error": "member_revoked" })),
+                    )
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut reg = bus.load_fade_registry().unwrap();
+        let ws_id = FadeWorkspace::canonical_org_workspace_id("oinst_401", "org_401");
+        let now = Utc::now().to_rfc3339();
+        reg.workspaces.push(FadeWorkspace {
+            workspace_id: ws_id.clone(),
+            workspace_type: FadeWorkspaceType::Organization,
+            display_name: "Revoked 401 Org".into(),
+            organization_id: Some("org_401".into()),
+            org_instance_id: Some("oinst_401".into()),
+            org_server_url: Some(format!("http://{addr}")),
+            department_id: None,
+            active_member_id: Some("mem_401".into()),
+            active_member_login: Some("u@org401.test".into()),
+            active_role_id: Some("member".into()),
+            active_role_name: Some("Member".into()),
+            device_id: reg.device_id.clone(),
+            connection_state: FadeConnectionState::ActiveOnline,
+            license_state: FadeLicenseState::Active,
+            offline_allowed: false,
+            offline_lease_expires_at: None,
+            policy_version: 1,
+            updated_at: now.clone(),
+        });
+        reg.device_records.insert(
+            ws_id.clone(),
+            FadeDeviceRecord {
+                device_id: reg.device_id.clone(),
+                organization_id: "org_401".into(),
+                member_id: "mem_401".into(),
+                device_label: "test-dev".into(),
+                platform_os: native_platform(),
+                status: "active".into(),
+                local_exec_authorized: true,
+                offline_lease_allowed: false,
+                offline_lease_ttl_hours: 0,
+                last_seen_at: now.clone(),
+            },
+        );
+        reg.member_grants.insert(
+            ws_id.clone(),
+            FadeOrgMemberGrant {
+                member_id: "mem_401".into(),
+                org_instance_id: "oinst_401".into(),
+                organization_id: "org_401".into(),
+                login_handle: "u@org401.test".into(),
+                display_name: "User 401".into(),
+                department_id: None,
+                role_id: "member".into(),
+                role_name: "Member".into(),
+                effective_actions: vec![FadeAction::TemplateUseOrgPrivate],
+                status: "active".into(),
+                extra_actions: vec![],
+                denied_actions: vec![],
+                granted_project_ids: vec![],
+                export_authorized_project_ids: vec![],
+                granted_host_ids: vec![],
+                granted_container_ids: vec![],
+                granted_app_ids: vec![],
+                authorized_device_ids: vec![reg.device_id.clone()],
+                policy_version: 1,
+                updated_at: now,
+            },
+        );
+        reg.org_tokens.insert(ws_id.clone(), "stale_tok".into());
+        bus.save_fade_registry(&reg).unwrap();
+
+        let res = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::FadeTemplateCatalogQuery {
+                    workspace_id: ws_id,
+                    resource_kind: None,
+                    target_platform: None,
+                    direct_template_id: None,
+                },
+            )
+            .await;
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "must hit /v1/channel/templates");
+        assert!(
+            !res.ok,
+            "401 Unauthorized from channel templates MUST fail closed, never ok=true"
+        );
+        let err = res.error.unwrap();
+        assert_eq!(err.code, ErrorCode::AuthScopeViolation);
+        assert!(err.message.contains("401"), "{err:?}");
+        assert!(err.message.contains("member_revoked"), "{err:?}");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn r2_fix04_disconnect_pauses_org_schedules_and_revocation_purges_them() {
+        let base = std::env::temp_dir().join(format!("wpmmcc-r2fix04-{}", Uuid::new_v4().simple()));
+        fs::create_dir_all(&base).unwrap();
+        let prof = ProfileConfig::resolve_with_home(&base, Some("r2fix04"));
+        prof.ensure_dirs().unwrap();
+        let bus = CommandBus::new_test_unlocked(prof);
+
+        let now = Utc::now();
+        let now_s = now.to_rfc3339();
+        let ws_id = FadeWorkspace::canonical_org_workspace_id("oinst_s", "org_s");
+        let mut reg = bus.load_fade_registry().unwrap();
+        reg.workspaces.push(FadeWorkspace {
+            workspace_id: ws_id.clone(),
+            workspace_type: FadeWorkspaceType::Organization,
+            display_name: "Sched Org".into(),
+            organization_id: Some("org_s".into()),
+            org_instance_id: Some("oinst_s".into()),
+            org_server_url: None,
+            department_id: None,
+            active_member_id: Some("mem_s".into()),
+            active_member_login: Some("s@org.test".into()),
+            active_role_id: Some("admin".into()),
+            active_role_name: Some("Admin".into()),
+            device_id: reg.device_id.clone(),
+            connection_state: FadeConnectionState::ActiveOnline,
+            license_state: FadeLicenseState::Active,
+            offline_allowed: false,
+            offline_lease_expires_at: None,
+            policy_version: 1,
+            updated_at: now_s.clone(),
+        });
+        bus.save_fade_registry(&reg).unwrap();
+
+        {
+            let mut sched = wpmmcc_workflow_engine::scheduler::PersistentWorkflowScheduler::load(
+                bus.workflow_schedules_path(),
+            )
+            .unwrap();
+            sched
+                .upsert_schedule(
+                    "sched_org_1".into(),
+                    ws_id.clone(),
+                    String::new(),
+                    "wf_org_1".into(),
+                    "rev_1".into(),
+                    "*/5 * * * *",
+                    "UTC",
+                    wpmmcc_workflow_engine::scheduler::MisfirePolicy::Skip,
+                    wpmmcc_workflow_engine::scheduler::ConcurrencyPolicy::Skip,
+                    true,
+                    now,
+                )
+                .unwrap();
+            sched
+                .upsert_schedule(
+                    "sched_personal_1".into(),
+                    PERSONAL_WORKSPACE_ID.into(),
+                    String::new(),
+                    "wf_p_1".into(),
+                    "rev_p1".into(),
+                    "*/5 * * * *",
+                    "UTC",
+                    wpmmcc_workflow_engine::scheduler::MisfirePolicy::Skip,
+                    wpmmcc_workflow_engine::scheduler::ConcurrencyPolicy::Skip,
+                    true,
+                    now,
+                )
+                .unwrap();
+        }
+
+        // 1. Disconnect immediately pauses org schedules without touching personal schedules.
+        let disc = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::FadeWorkspaceDisconnect {
+                    workspace_id: ws_id.clone(),
+                    mode: "disconnect".into(),
+                },
+            )
+            .await;
+        assert!(disc.ok, "disconnect failed: {:?}", disc.error);
+        let after_disc = wpmmcc_workflow_engine::scheduler::PersistentWorkflowScheduler::load(
+            bus.workflow_schedules_path(),
+        )
+        .unwrap();
+        assert_eq!(
+            after_disc.get_schedule("sched_org_1").unwrap().enabled,
+            false,
+            "FadeWorkspaceDisconnect must immediately pause org schedules"
+        );
+        assert_eq!(
+            after_disc.get_schedule("sched_personal_1").unwrap().enabled,
+            true
+        );
+
+        // 2. Five-step revocation purges org schedules from global workflow-schedules.json.
+        let mut reg2 = bus.load_fade_registry().unwrap();
+        let rev_order = FadeRevocationOrder {
+            revocation_id: "rev_fix04".into(),
+            org_instance_id: "oinst_s".into(),
+            organization_id: "org_s".into(),
+            workspace_id: ws_id.clone(),
+            member_id: "mem_s".into(),
+            target_device_id: Some(reg2.device_id.clone()),
+            trigger: wpmmcc_protocol::FadeRevocationTrigger::AdminRemoveMember,
+            reason: "revoked".into(),
+            state: FadeRevocationState::WorkspaceLocked,
+            quarantined_unsynced_bundle: None,
+            cleaned_asset_ids: vec![],
+            failed_asset_ids: vec![],
+            last_failure_reason: None,
+            issued_by: "admin".into(),
+            issued_at: now_s.clone(),
+            updated_at: now_s,
+        };
+        let _ = bus
+            .apply_five_step_revocation(&mut reg2, rev_order, None)
+            .await
+            .unwrap();
+        let after_rev = wpmmcc_workflow_engine::scheduler::PersistentWorkflowScheduler::load(
+            bus.workflow_schedules_path(),
+        )
+        .unwrap();
+        assert!(
+            after_rev.get_schedule("sched_org_1").is_none(),
+            "apply_five_step_revocation must purge revoked org schedules from workflow-schedules.json"
+        );
+        assert!(
+            after_rev.get_schedule("sched_personal_1").is_some(),
+            "revocation must preserve personal schedules"
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

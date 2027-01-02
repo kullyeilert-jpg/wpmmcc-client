@@ -1853,7 +1853,7 @@ fn json_field_ci<'a>(val: &'a serde_json::Value, key: &str) -> &'a str {
         .trim()
 }
 
-fn parse_compose_service_names(compose_raw: &str) -> Vec<String> {
+pub fn parse_compose_service_names(compose_raw: &str) -> Vec<String> {
     let mut names = Vec::new();
     let mut in_services = false;
     let mut child_indent: Option<usize> = None;
@@ -3813,6 +3813,45 @@ async fn compose_service_health(
     }
 }
 
+fn attach_root_env_file_to_compose_model(
+    model: &mut serde_json::Value,
+    env_file: &Path,
+    target_svc: Option<&str>,
+) {
+    let Some(services) = model.get_mut("services").and_then(|v| v.as_object_mut()) else {
+        return;
+    };
+    let env_path_str = env_file.to_string_lossy().into_owned();
+    for (svc_name, svc_val) in services.iter_mut() {
+        if let Some(target) = target_svc
+            && svc_name != target
+        {
+            continue;
+        }
+        let Some(svc_obj) = svc_val.as_object_mut() else {
+            continue;
+        };
+        let entry = serde_json::json!({
+            "path": env_path_str,
+            "required": false,
+        });
+        match svc_obj.get_mut("env_file").and_then(|v| v.as_array_mut()) {
+            Some(arr) => {
+                let already = arr.iter().any(|it| {
+                    it.as_str() == Some(env_path_str.as_str())
+                        || it.get("path").and_then(|p| p.as_str()) == Some(env_path_str.as_str())
+                });
+                if !already {
+                    arr.push(entry);
+                }
+            }
+            None => {
+                svc_obj.insert("env_file".to_string(), serde_json::Value::Array(vec![entry]));
+            }
+        }
+    }
+}
+
 async fn run_compose_subcommand(
     ctx: &EnvContext,
     spec: &ServiceSpec,
@@ -3928,8 +3967,16 @@ async fn run_compose_subcommand(
         }
     }
 
+    let root_env_file = fs::symlink_metadata(ctx.project_root.join(".env"))
+        .ok()
+        .filter(|m| m.is_file())
+        .map(|_| ctx.project_root.join(".env"));
+
     let compose_command = |placeholder| {
         let mut cmd = backend.tokio_compose_for_files(&compose_refs, &project_slug, &workdir);
+        if let Some(ref env_file) = root_env_file {
+            cmd.arg("--env-file").arg(env_file);
+        }
         apply_compose_env(&mut cmd, ctx, spec, port, &compose_path, placeholder);
         cmd
     };
@@ -3950,7 +3997,13 @@ async fn run_compose_subcommand(
         } else {
             config.arg("--no-env-resolution");
         }
-        Some(compose_isolation::check_docker_config(config, &ctx.project_root, &project_slug).await?)
+        let mut cfg =
+            compose_isolation::check_docker_config(config, &ctx.project_root, &project_slug)
+                .await?;
+        if let Some(ref env_file) = root_env_file {
+            attach_root_env_file_to_compose_model(&mut cfg, env_file, target_svc.as_deref());
+        }
+        Some(cfg)
     } else {
         None
     };
@@ -3977,10 +4030,14 @@ async fn run_compose_subcommand(
 
     // RUN-02: after validate_compose_security, `up` must feed the already-validated model via
     // stdin (`-f -`) for both budget and non-budget paths — never re-open on-disk compose files.
+    // Pass `--project-directory <workdir>` (not `<workdir>/deploy`) and `--env-file <workdir>/.env`
+    // when present so updated `.env` variables apply cleanly on service start/restart (`R2-PROD-01`).
     let launch_input = compose_launch_input(up, model.is_some());
     let mut cmd = if launch_input == ComposeLaunchInput::ValidatedModelStdin {
-        let compose_dir = compose_path.parent().unwrap_or(&workdir);
-        let mut cmd = backend.tokio_compose_for_stdin(compose_dir, &project_slug, &workdir);
+        let mut cmd = backend.tokio_compose_for_stdin(&workdir, &project_slug, &workdir);
+        if let Some(ref env_file) = root_env_file {
+            cmd.arg("--env-file").arg(env_file);
+        }
         apply_compose_env(&mut cmd, ctx, spec, port, &compose_path, None);
         if let Some(admission) = &budget {
             admission.pin(&mut cmd);
@@ -7280,6 +7337,47 @@ exit 0
             compose_launch_input(true, false),
             ComposeLaunchInput::OnDiskComposeFiles
         );
+    }
+
+    #[test]
+    fn r2_prod01_stdin_compose_uses_root_project_dir_and_attaches_env_file() {
+        let root = temp_dir("r2-prod01-env-file");
+        let env_path = root.join(".env");
+        fs::write(&env_path, "CUSTOM_FLAG=live_val\n").unwrap();
+        let backend = ComposeBackend {
+            docker_bin: PathBuf::from("docker"),
+            compose_bin: None,
+        };
+        let cmd = backend.tokio_compose_for_stdin(&root, "wpmmcc-demo", &root);
+        let args: Vec<String> = cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let proj_dir_idx = args
+            .iter()
+            .position(|a| a == "--project-directory")
+            .expect("stdin compose must pass --project-directory");
+        assert_eq!(args[proj_dir_idx + 1], root.to_string_lossy());
+        assert!(!args[proj_dir_idx + 1].ends_with("/deploy"));
+
+        let mut model = serde_json::json!({
+            "services": {
+                "app": { "image": "alpine:3.20" },
+                "db": { "image": "mariadb:11" }
+            }
+        });
+        attach_root_env_file_to_compose_model(&mut model, &env_path, Some("app"));
+        let app_ef = model["services"]["app"]["env_file"].as_array().unwrap();
+        assert_eq!(app_ef.len(), 1);
+        assert_eq!(app_ef[0]["path"], env_path.to_string_lossy().as_ref());
+        assert_eq!(app_ef[0]["required"], false);
+        assert!(model["services"]["db"].get("env_file").is_none());
+
+        // Idempotent when called twice.
+        attach_root_env_file_to_compose_model(&mut model, &env_path, Some("app"));
+        assert_eq!(model["services"]["app"]["env_file"].as_array().unwrap().len(), 1);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

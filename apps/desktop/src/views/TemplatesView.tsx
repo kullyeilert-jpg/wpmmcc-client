@@ -1406,18 +1406,40 @@ export default function TemplatesView({
     ]
   );
 
-  const loadContainersAndTasks = useCallback(async () => {
-    const [cRes, tRes] = await Promise.all([
-      dispatch(null, { command: "container_list", params: {} }),
-      dispatch(null, { command: "template_task_list" }),
-    ]);
-    if (cRes.ok && cRes.data) {
-      setContainers(((cRes.data as { containers?: ManagedContainerDto[] }).containers) ?? []);
-    }
-    if (tRes.ok && tRes.data) {
-      setTasks(((tRes.data as { tasks?: InstallTaskDto[] }).tasks) ?? []);
-    }
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
   }, []);
+
+  const loadContainersAndTasks = useCallback(async () => {
+    try {
+      const [cRes, tRes] = await Promise.all([
+        dispatch(null, { command: "container_list", params: {} }),
+        dispatch(null, { command: "template_task_list" }),
+      ]);
+      if (!mountedRef.current) return;
+      if (cRes.ok && cRes.data) {
+        setContainers(((cRes.data as { containers?: ManagedContainerDto[] }).containers) ?? []);
+      }
+      if (tRes.ok && tRes.data) {
+        setTasks(((tRes.data as { tasks?: InstallTaskDto[] }).tasks) ?? []);
+      }
+      if (!cRes.ok && cRes.error) {
+        setNotice(formatHumanErrorText(cRes.error, lang));
+      } else if (!tRes.ok && tRes.error) {
+        setNotice(formatHumanErrorText(tRes.error, lang));
+      }
+    } catch (err) {
+      if (!mountedRef.current) return;
+      const msg = err instanceof Error ? err.message : String(err ?? "");
+      if (msg) {
+        setNotice(msg);
+      }
+    }
+  }, [lang]);
 
   const loadSkills = useCallback(
     async (
@@ -1727,7 +1749,11 @@ export default function TemplatesView({
       } else if (d?.sync_source === "local_verified_cache") {
         setAutoSyncStatus("offline_cache");
       }
-    })();
+    })().catch((err) => {
+      if (cancelled || !mountedRef.current) return;
+      const msg = err instanceof Error ? err.message : String(err ?? "");
+      if (msg) setNotice(msg);
+    });
     return () => {
       cancelled = true;
       ossRequest.current += 1;
@@ -1772,7 +1798,11 @@ export default function TemplatesView({
         autoSyncedTabsRef.current.add(subTab);
         await handleSyncOfficialCatalogNow();
       }
-    })();
+    })().catch((err) => {
+      if (cancelled || !mountedRef.current) return;
+      const msg = err instanceof Error ? err.message : String(err ?? "");
+      if (msg) setNotice(msg);
+    });
     return () => {
       cancelled = true;
       skillRequest.current += 1;
@@ -1793,8 +1823,10 @@ export default function TemplatesView({
 
   useEffect(() => {
     if (subTab !== "industrySolutions") return;
+    let cancelled = false;
     void (async () => {
       const d = await loadIndustrySolutions(false);
+      if (cancelled) return;
       if (
         !autoSyncedTabsRef.current.has("industrySolutions") &&
         (hasUiBridge() || isTauriRuntime()) &&
@@ -1803,7 +1835,14 @@ export default function TemplatesView({
         autoSyncedTabsRef.current.add("industrySolutions");
         await handleSyncOfficialCatalogNow();
       }
-    })();
+    })().catch((err) => {
+      if (cancelled || !mountedRef.current) return;
+      const msg = err instanceof Error ? err.message : String(err ?? "");
+      if (msg) setNotice(msg);
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [subTab, loadIndustrySolutions, refreshToken]);
 
   useEffect(() => {
@@ -1815,7 +1854,7 @@ export default function TemplatesView({
       isChannelCatalog ||
       subTab === "channelTemplates"
     ) {
-      void loadInstallTargetsAndAgents();
+      void loadInstallTargetsAndAgents().catch(() => undefined);
     }
   }, [
     subTab,
@@ -1829,7 +1868,7 @@ export default function TemplatesView({
   useEffect(() => {
     if (!detailDrawerPayload) return;
     if (!hwReport || availableAgents.length === 0 || cliTools.length === 0) {
-      void loadInstallTargetsAndAgents();
+      void loadInstallTargetsAndAgents().catch(() => undefined);
     }
   }, [
     detailDrawerPayload,
@@ -1852,7 +1891,18 @@ export default function TemplatesView({
   }, [envMountSkill, busy]);
 
   useEffect(() => {
-    if (initialSubTab === "oss") void loadContainersAndTasks();
+    if (initialSubTab !== "oss") return;
+    let cancelled = false;
+    void loadContainersAndTasks().catch((err) => {
+      if (cancelled || !mountedRef.current) return;
+      const msg = err instanceof Error ? err.message : String(err ?? "");
+      if (msg) {
+        setNotice(msg);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [initialSubTab, loadContainersAndTasks, refreshToken]);
 
   useEffect(() => {

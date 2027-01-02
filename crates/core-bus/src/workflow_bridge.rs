@@ -4949,7 +4949,15 @@ async fn open_ssh_local_forward(
 pub(crate) fn workflow_schedules_store_lock(store_path: &Path) -> Arc<Mutex<()>> {
     static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
     let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
-    let key = fs::canonicalize(store_path).unwrap_or_else(|_| store_path.to_path_buf());
+    let key = if let Some(parent) = store_path.parent()
+        && let Some(file_name) = store_path.file_name()
+    {
+        let _ = fs::create_dir_all(parent);
+        let canon_parent = fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+        canon_parent.join(file_name)
+    } else {
+        fs::canonicalize(store_path).unwrap_or_else(|_| store_path.to_path_buf())
+    };
     let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
     guard
         .entry(key)
@@ -5025,6 +5033,23 @@ impl CommandBus {
             .remove_workflow_schedules(ws_id, workflow_id)
             .map_err(|e| wf_err(ErrorCode::InternalError, e, ""))?;
         Ok(())
+    }
+
+    /// Purge all persistent cron schedules belonging to `ws_id` from the global
+    /// `workflow-schedules.json` store (used during 5-step org revocation / leave_org, `R2-FIX-04`).
+    pub(crate) fn remove_workspace_cron_schedules(&self, ws_id: &str) -> Result<usize, CommandError> {
+        let store_path = self.workflow_schedules_path();
+        if !store_path.is_file() {
+            return Ok(0);
+        }
+        let store_lock = workflow_schedules_store_lock(&store_path);
+        let _guard = store_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut sched =
+            wpmmcc_workflow_engine::scheduler::PersistentWorkflowScheduler::load(store_path)
+                .map_err(|e| wf_err(ErrorCode::InternalError, e, ""))?;
+        sched
+            .remove_workspace_schedules(ws_id)
+            .map_err(|e| wf_err(ErrorCode::InternalError, e, ""))
     }
 
     /// Evaluate and execute all due persistent workflow schedules (`REQ-44`).
@@ -6853,6 +6878,24 @@ role_id: (FadeOrgRole::Operator).as_str().to_string(),
         let runs_b = reloaded.list_runs(Some(&sched_id_b));
         assert_eq!(runs_b.len(), 1);
         assert_eq!(runs_b[0].status, "cancelled");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r2_fix05_workflow_schedules_store_lock_same_key_before_and_after_create() {
+        let dir = std::env::temp_dir().join(format!("wpmmcc-r2-fix05-{}", Uuid::new_v4().simple()));
+        let nested = dir.join("nested/../data");
+        let store_path = nested.join("workflow-schedules.json");
+        assert!(!store_path.exists());
+
+        let lock_before = workflow_schedules_store_lock(&store_path);
+        fs::write(&store_path, "{}").unwrap();
+        let lock_after = workflow_schedules_store_lock(&store_path);
+        assert!(
+            Arc::ptr_eq(&lock_before, &lock_after),
+            "lock must be identical before and after workflow-schedules.json creation even with non-canonical parent"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

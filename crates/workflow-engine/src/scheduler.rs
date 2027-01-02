@@ -569,6 +569,19 @@ impl PersistentWorkflowScheduler {
         Ok(removed)
     }
 
+    /// Remove all schedules belonging to `workspace_id` and persist atomically (`R2-FIX-04`).
+    pub fn remove_workspace_schedules(&mut self, workspace_id: &str) -> Result<usize, String> {
+        let before = self.state.schedules.len();
+        self.state
+            .schedules
+            .retain(|_, s| s.workspace_id != workspace_id);
+        let removed = before.saturating_sub(self.state.schedules.len());
+        if removed > 0 {
+            self.save()?;
+        }
+        Ok(removed)
+    }
+
     /// Remove schedules belonging to `(workspace_id, workflow_id)` whose `schedule_id` is NOT in `keep_ids`.
     pub fn retain_workflow_schedules(
         &mut self,

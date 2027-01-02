@@ -10141,6 +10141,28 @@ impl CommandBus {
             explicit_env_keys.insert(k.clone());
             scoped_env.insert(k, v);
         }
+        let dotenv_path = root.join(".env");
+        if fs::symlink_metadata(&dotenv_path).is_ok_and(|m| m.is_file())
+            && let Ok(raw_dotenv) = fs::read_to_string(&dotenv_path)
+        {
+            for line in raw_dotenv.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() || trimmed.starts_with('#') {
+                    continue;
+                }
+                if let Some((k, raw_v)) = trimmed.split_once('=') {
+                    let key = k.trim();
+                    if key.is_empty() || key.contains(char::is_whitespace) {
+                        continue;
+                    }
+                    let val = crate::fade_runtime::parse_dotenv_line_value(raw_v);
+                    if !val.is_empty() || !scoped_env.contains_key(key) {
+                        explicit_env_keys.insert(key.to_string());
+                        scoped_env.insert(key.to_string(), val);
+                    }
+                }
+            }
+        }
 
         let mut allocated_ports = BTreeMap::new();
         let wt_ctx = detect_card_worktree_context(root);

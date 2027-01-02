@@ -312,12 +312,19 @@ pub fn synthesize_runnable_compose_for_detection(
             .and_then(|n| n.to_str())
             .unwrap_or("Dockerfile");
         let synthesized = format!(
-            "services:\n  app:\n    build:\n      context: \"{context_dir}\"\n      dockerfile: \"{dockerfile_name}\"\n    ports:\n      - \"127.0.0.1:{effective_host_port}:{container_port}\"\n    security_opt:\n      - \"no-new-privileges:true\"\n    restart: unless-stopped\n"
+            "services:\n  app:\n    build:\n      context: \"{context_dir}\"\n      dockerfile: \"{dockerfile_name}\"\n    ports:\n      - \"127.0.0.1:{effective_host_port}:{container_port}\"\n    security_opt:\n      - \"no-new-privileges:true\"\n    cap_drop:\n      - \"ALL\"\n    restart: unless-stopped\n"
         );
         wpmmcc_env_providers::validate_compose_file_strict(&synthesized, Some(&canon_root))
             .map_err(|e| {
                 PmError::SecurityBlocked(format!("合成的 Dockerfile Compose 未通过 REQ-40 校验: {e}"))
             })?;
+        wpmmcc_env_providers::validate_compose_yaml_least_privilege(&synthesized).map_err(
+            |e| {
+                PmError::SecurityBlocked(format!(
+                    "合成的 Dockerfile Compose 未通过 H08 最小权限校验: {e}"
+                ))
+            },
+        )?;
         let digest = {
             let mut h = Sha256::new();
             h.update(synthesized.as_bytes());
@@ -1575,7 +1582,18 @@ mod tests {
         assert_eq!(plan.source_kind, "dockerfile_synthesized");
         assert_eq!(plan.commit_sha.as_deref(), Some(commit_sha.as_str()));
         assert_eq!(plan.detected_port, Some(8088));
-        assert!(plan.compose_yaml.as_deref().unwrap().contains("127.0.0.1:18088:8088"));
+        let synth_yaml = plan.compose_yaml.as_deref().unwrap();
+        assert!(synth_yaml.contains("127.0.0.1:18088:8088"));
+        assert!(
+            synth_yaml.contains("cap_drop:") && synth_yaml.contains("ALL"),
+            "synthesized Dockerfile compose must include cap_drop: [ALL] for H08: {synth_yaml}"
+        );
+        assert!(
+            synth_yaml.contains("no-new-privileges:true"),
+            "synthesized Dockerfile compose must include no-new-privileges:true for H08: {synth_yaml}"
+        );
+        wpmmcc_env_providers::validate_compose_yaml_least_privilege(synth_yaml)
+            .expect("synthesized Dockerfile compose must pass H08 validate_compose_yaml_least_privilege");
 
         // Governance files for Dockerfile-only repo MUST reference synthesized compose (NOT services = []!)
         let gov = ensure_missing_governance_files(&clone_target, "df-demo", ProjectProfile::App, &rep)

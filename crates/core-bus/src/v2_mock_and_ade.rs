@@ -139,7 +139,7 @@ fn hex_encode(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn aws_uri_encode(input: &str, encode_slash: bool) -> String {
+pub(crate) fn aws_uri_encode(input: &str, encode_slash: bool) -> String {
     let mut out = String::with_capacity(input.len());
     for b in input.bytes() {
         let unreserved = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~');
@@ -290,12 +290,21 @@ pub fn resolve_sigv4_object_request(
     crate::backup_crypto::resolve_s3_url_and_host(&cfg.endpoint, &cfg.bucket, object_key, style)
 }
 
-fn build_http_client() -> Result<reqwest::Client, CommandError> {
-    reqwest::Client::builder()
+pub(crate) fn build_http_client_with_ca_path(
+    ca_path: Option<&str>,
+) -> Result<reqwest::Client, CommandError> {
+    let builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
-        .no_proxy()
+        .no_proxy();
+    let builder = crate::backup_crypto::apply_extra_ca_cert_from_path(builder, ca_path)?;
+    builder
         .build()
         .map_err(|e| io_err(format!("构建 HTTP 客户端失败: {e}")))
+}
+
+pub(crate) fn build_http_client() -> Result<reqwest::Client, CommandError> {
+    let ca_path = std::env::var("WPMMCC_EXTRA_CA_CERT").ok();
+    build_http_client_with_ca_path(ca_path.as_deref())
 }
 
 pub async fn sigv4_put_object(

@@ -1883,18 +1883,40 @@ impl CommandBus {
                 )
                 .map_err(|e| io_err(format!("写入容器 Compose 文件失败: {e}")))?;
                 let compose_str = compose_path.to_string_lossy().into_owned();
+                let custom_proj_dir = req_proj_dir
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && Path::new(s).is_dir());
+                let build_compose_args = |subargs: &[&str]| -> Vec<String> {
+                    let mut out = vec!["compose".to_string()];
+                    if let Some(pd) = custom_proj_dir {
+                        out.push("--project-directory".to_string());
+                        out.push(pd.to_string());
+                    }
+                    out.push("-p".to_string());
+                    out.push(container_name.clone());
+                    out.push("-f".to_string());
+                    out.push(compose_str.clone());
+                    for s in subargs {
+                        out.push((*s).to_string());
+                    }
+                    out
+                };
+                let up_args = build_compose_args(&["up", "-d"]);
+                let up_arg_refs: Vec<&str> = up_args.iter().map(String::as_str).collect();
                 let up_res = run_local_engine_cmd(
                     &bin,
-                    &["compose", "-p", &container_name, "-f", &compose_str, "up", "-d"],
+                    &up_arg_refs,
                     Duration::from_secs(180),
                 )
                 .await;
+                let down_args = build_compose_args(&["down"]);
+                let down_arg_refs: Vec<&str> = down_args.iter().map(String::as_str).collect();
                 match up_res {
                     Ok(up_out) if up_out.status.success() => {}
                     Ok(up_out) => {
                         let _ = run_local_engine_cmd(
                             &bin,
-                            &["compose", "-p", &container_name, "-f", &compose_str, "down"],
+                            &down_arg_refs,
                             Duration::from_secs(30),
                         )
                         .await;
@@ -1916,7 +1938,7 @@ impl CommandBus {
                     Err(err) => {
                         let _ = run_local_engine_cmd(
                             &bin,
-                            &["compose", "-p", &container_name, "-f", &compose_str, "down"],
+                            &down_arg_refs,
                             Duration::from_secs(30),
                         )
                         .await;
@@ -1924,9 +1946,11 @@ impl CommandBus {
                         return Err(err);
                     }
                 }
+                let ps_args = build_compose_args(&["ps", "-q"]);
+                let ps_arg_refs: Vec<&str> = ps_args.iter().map(String::as_str).collect();
                 let ps_out = run_local_engine_cmd(
                     &bin,
-                    &["compose", "-p", &container_name, "-f", &compose_str, "ps", "-q"],
+                    &ps_arg_refs,
                     Duration::from_secs(15),
                 )
                 .await?;
@@ -4579,6 +4603,7 @@ impl CommandBus {
                         None
                     };
 
+                    let mut local_repo_proj_dir: Option<String> = None;
                     let (req_host_port, req_container_port, req_compose_yaml) =
                         if let Some(spec) = verified_spec {
                             let used_ports: BTreeSet<u16> =
@@ -4620,6 +4645,37 @@ impl CommandBus {
                             // REQ-39: NEVER fall through to spawning an empty `sleep 3600` container for unsupported repos!
                             let local_p = Path::new(git_url.trim());
                             if local_p.exists() && local_p.is_dir() {
+                                let used_ports: BTreeSet<u16> =
+                                    read_json_vec::<ManagedContainerRecord>(&containers_file)
+                                        .unwrap_or_default()
+                                        .into_iter()
+                                        .map(|c| c.host_port)
+                                        .collect();
+                                let mut chosen_port = if !used_ports.contains(&18080)
+                                    && StdTcpListener::bind(("127.0.0.1", 18080)).is_ok()
+                                {
+                                    18080u16
+                                } else {
+                                    0u16
+                                };
+                                if chosen_port == 0 {
+                                    for _ in 0..16 {
+                                        if let Ok(listener) = StdTcpListener::bind(("127.0.0.1", 0))
+                                            && let Ok(addr) = listener.local_addr()
+                                        {
+                                            let p = addr.port();
+                                            drop(listener);
+                                            if p > 0 && !used_ports.contains(&p) {
+                                                chosen_port = p;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                if chosen_port == 0 {
+                                    chosen_port = 18080;
+                                }
+                                local_repo_proj_dir = Some(local_p.to_string_lossy().into_owned());
                                 let det = wpmmcc_pm_engine::github_scan::detect_workspace_layout(
                                     local_p,
                                     "",
@@ -4629,12 +4685,12 @@ impl CommandBus {
                                 let plan = wpmmcc_pm_engine::github_scan::synthesize_runnable_compose_for_detection(
                                     local_p,
                                     &det,
-                                    18080,
+                                    chosen_port,
                                 )
                                 .map_err(|e| bad_req(format!("仓库安全校验失败: {e}")))?;
                                 if let Some(yaml) = plan.compose_yaml {
                                     let cport = plan.detected_port.unwrap_or(8080);
-                                    (Some(18080), Some(cport), Some(yaml))
+                                    (Some(chosen_port), Some(cport), Some(yaml))
                                 } else {
                                     return Err(bad_req(format!(
                                         "不支持的仓库类型：{}（已拒绝创建空 sleep 3600 假成功容器）",
@@ -4663,7 +4719,7 @@ impl CommandBus {
                         binding_kind: "git_repo".to_string(),
                         git_url: Some(git_url.trim().to_string()),
                         project_id: None,
-                        project_dir: None,
+                        project_dir: local_repo_proj_dir,
                         env_stage: None,
                         host_port: req_host_port,
                         container_port: req_container_port,
@@ -11650,6 +11706,71 @@ role_id: (wpmmcc_protocol::FadeOrgRole::Admin).as_str().to_string(),
             )
             .await;
         assert!(!res_remote.ok, "unknown remote repo without verified recipe must not spawn empty container");
+
+        // 4. REQ-39 regression: Dockerfile-only local repo must synthesize Compose with H08
+        //    `cap_drop: ["ALL"]` and `no-new-privileges:true`, passing ContainerCreate H08 preflight!
+        let df_repo = tmp.join("dockerfile-only-repo");
+        fs::create_dir_all(&df_repo).unwrap();
+        fs::write(
+            df_repo.join("Dockerfile"),
+            b"FROM alpine:3.20\nEXPOSE 8080\nCMD [\"sh\", \"-c\", \"sleep 60\"]\n",
+        )
+        .unwrap();
+        let det = wpmmcc_pm_engine::github_scan::detect_workspace_layout(&df_repo, "", None, None);
+        let plan = wpmmcc_pm_engine::github_scan::synthesize_runnable_compose_for_detection(
+            &df_repo, &det, 18099,
+        )
+        .unwrap();
+        let synth_yaml = plan.compose_yaml.as_deref().unwrap();
+        let (ok_bp, findings_bp, _) = audit_container_blueprint(synth_yaml, None);
+        assert!(ok_bp && findings_bp.is_empty(), "{findings_bp:?}");
+        wpmmcc_env_providers::validate_compose_yaml_least_privilege(synth_yaml)
+            .expect("synthesized Dockerfile Compose must satisfy H08 least privilege");
+
+        let df_install = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::OssRepoInstall {
+                    repo_name: "dockerfile-only".into(),
+                    git_url: df_repo.to_string_lossy().to_string(),
+                    container_id: None,
+                    auto_create_container: true,
+                    target_kind: Some("local".into()),
+                    server_id: None,
+                    base_preset: None,
+                    fallback_agent_id: None,
+                    force_agent_assist: Some(false),
+                },
+            )
+            .await;
+        if let Some(ref err) = df_install.error {
+            assert!(
+                !err.message.contains("H08")
+                    && !err.message.contains("cap_drop")
+                    && !err.message.contains("最小权限校验拦截")
+                    && !err.message.contains("容器安全预检拦截"),
+                "Dockerfile-only OssRepoInstall must NOT be rejected by H08/SEC preflight: {err:?}"
+            );
+        } else if let Some(cid) = df_install
+            .data
+            .as_ref()
+            .and_then(|d| d["container_id"].as_str())
+        {
+            let _ = bus
+                .dispatch(
+                    &CallerContext::HumanUi,
+                    None,
+                    CommandRequest::ContainerAction {
+                        container_id: cid.to_string(),
+                        action: "remove".into(),
+                        env_stage: None,
+                        project_id: None,
+                        tunnel_domain: None,
+                    },
+                )
+                .await;
+        }
 
         let _ = fs::remove_dir_all(&tmp);
     }

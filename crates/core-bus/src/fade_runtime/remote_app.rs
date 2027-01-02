@@ -2,7 +2,7 @@ use super::*;
 use super::compose_app::Runtime;
 use wpmmcc_remote_deploy::broker::{ResolvedTargetAuth, load_target_auth};
 use wpmmcc_remote_deploy::config::{StoredRemoteTarget, load_targets_store, validate_identifier};
-use wpmmcc_remote_deploy::drivers::ssh_container::format_env_lines;
+use wpmmcc_remote_deploy::drivers::ssh_container::{format_env_lines, is_valid_env_var_key};
 use wpmmcc_remote_deploy::error::RemoteDeployError;
 use wpmmcc_remote_deploy::ssh::{SshClientSession, probe_node_via_ssh, shell_single_quote};
 
@@ -80,10 +80,130 @@ fn access_url(target: &StoredRemoteTarget, port: u16) -> String {
 pub(super) fn remote_compose(dir: &str, project_id: &str) -> Result<String, CommandError> {
     let project = format!("wpmmcc-{}", safe_component(project_id, "project_id")?);
     Ok(format!(
-        "cd {} && docker compose -p {} -f deploy/docker-compose.yml --env-file .wpmmcc/remote-runtime.env",
+        "cd {} && OV_COMPOSE=''; if [ -f .wpmmcc/env-override.yml ]; then OV_COMPOSE='-f .wpmmcc/env-override.yml'; fi && docker compose -p {} -f deploy/docker-compose.yml $OV_COMPOSE --env-file .wpmmcc/remote-runtime.env",
         shell_single_quote(dir),
         shell_single_quote(&project),
     ))
+}
+
+pub(super) fn load_local_dotenv_map(root: &Path) -> BTreeMap<String, String> {
+    let mut vars = BTreeMap::new();
+    let env_path = root.join(".env");
+    if fs::symlink_metadata(&env_path).is_ok_and(|m| m.is_file())
+        && let Ok(raw) = fs::read_to_string(&env_path)
+    {
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if let Some((k, raw_v)) = trimmed.split_once('=') {
+                let key = k.trim();
+                if is_valid_env_var_key(key) {
+                    vars.insert(key.to_string(), super::parse_dotenv_line_value(raw_v));
+                }
+            }
+        }
+    }
+    vars
+}
+
+pub(super) fn build_remote_env_override_yaml(compose_yaml: &str) -> Option<String> {
+    let services = wpmmcc_env_providers::parse_compose_service_names(compose_yaml);
+    if services.is_empty() {
+        return None;
+    }
+    let mut out = String::from("services:\n");
+    for svc in services {
+        if !svc
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            continue;
+        }
+        out.push_str(&format!(
+            "  {svc}:\n    env_file:\n      - path: ../.wpmmcc/user.env\n        required: false\n"
+        ));
+    }
+    Some(out)
+}
+
+pub(super) fn build_remote_env_payload(
+    runtime: &Runtime,
+    target: &StoredRemoteTarget,
+    compose_yaml: Option<&str>,
+) -> Result<(BTreeMap<String, String>, BTreeMap<String, String>, Option<String>), CommandError> {
+    let url = access_url(target, runtime.port);
+    let user_env = load_local_dotenv_map(&runtime.ctx.project_root);
+    let mut merged = user_env.clone();
+    if runtime.web == "wordpress" {
+        for key in ["WP_DB_PASS", "WP_DB_ROOT_PASS"] {
+            let has_user = merged.get(key).is_some_and(|v| !v.is_empty());
+            if !has_user {
+                let value = runtime
+                    .ctx
+                    .scoped_env
+                    .get(key)
+                    .filter(|v| !v.is_empty() && !v.contains(['\n', '\r', '\0']))
+                    .ok_or_else(|| invalid_remote("WordPress 数据库配置不完整"))?;
+                merged.insert(key.to_string(), value.clone());
+            }
+        }
+    }
+    merged.insert(
+        format!("WPMMCC_PORT_{}", runtime.spec.id.to_ascii_uppercase()),
+        runtime.port.to_string(),
+    );
+    merged.entry("PUBLIC_URL".into()).or_insert(url);
+    merged
+        .entry("N8N_HOST".into())
+        .or_insert_with(|| target.host.clone());
+    merged
+        .entry("N8N_PROTOCOL".into())
+        .or_insert_with(|| "http".into());
+    let override_yaml = compose_yaml.and_then(build_remote_env_override_yaml);
+    Ok((merged, user_env, override_yaml))
+}
+
+async fn sync_remote_env_files(
+    session: &mut SshClientSession,
+    dir: &str,
+    runtime: &Runtime,
+    target: &StoredRemoteTarget,
+    auth: &ResolvedTargetAuth,
+    compose_yaml: Option<&str>,
+) -> Result<(), CommandError> {
+    let (merged, user_env, override_yaml) = build_remote_env_payload(runtime, target, compose_yaml)?;
+    session
+        .sftp_write_file(
+            &format!("{dir}/.wpmmcc/remote-runtime.env"),
+            format_env_lines(&merged).as_bytes(),
+        )
+        .await
+        .map_err(remote_error)?;
+    session
+        .sftp_write_file(
+            &format!("{dir}/.wpmmcc/user.env"),
+            format_env_lines(&user_env).as_bytes(),
+        )
+        .await
+        .map_err(remote_error)?;
+    let mut chmod_files = format!(
+        "chmod 700 {0}/.wpmmcc && chmod 600 {0}/.wpmmcc/remote-runtime.env {0}/.wpmmcc/user.env",
+        shell_single_quote(dir)
+    );
+    if let Some(ov) = override_yaml {
+        session
+            .sftp_write_file(&format!("{dir}/.wpmmcc/env-override.yml"), ov.as_bytes())
+            .await
+            .map_err(remote_error)?;
+        chmod_files.push_str(&format!(
+            " {0}/.wpmmcc/env-override.yml",
+            shell_single_quote(dir)
+        ));
+    }
+    exec_ok(session, &chmod_files, auth).await?;
+    Ok(())
 }
 
 pub(super) async fn exec_ok(
@@ -361,23 +481,19 @@ impl CommandBus {
 
             let artifact_digest = remote_artifact_digest(&files)?;
             let file_digests = required_file_digests(&files)?;
-            let url = access_url(&target.record, runtime.port);
-            let mut env = BTreeMap::new();
-            if runtime.web == "wordpress" {
-                for key in ["WP_DB_PASS", "WP_DB_ROOT_PASS"] {
-                    let value = runtime.ctx.scoped_env.get(key)
-                        .filter(|v| !v.is_empty() && !v.contains(['\n', '\r', '\0']))
-                        .ok_or_else(|| invalid_remote("WordPress 数据库配置不完整"))?;
-                    env.insert(key.to_string(), value.clone());
-                }
-            }
-            env.insert(format!("WPMMCC_PORT_{}", runtime.spec.id.to_ascii_uppercase()), runtime.port.to_string());
-            env.insert("PUBLIC_URL".into(), url.clone());
-            env.insert("N8N_HOST".into(), target.record.host.clone());
-            env.insert("N8N_PROTOCOL".into(), "http".into());
-            session.sftp_write_file(&format!("{dir}/.wpmmcc/remote-runtime.env"), format_env_lines(&env).as_bytes())
-                .await.map_err(remote_error)?;
-            exec_ok(&mut session, &format!("chmod 700 {0}/.wpmmcc && chmod 600 {0}/.wpmmcc/remote-runtime.env", shell_single_quote(&dir)), &target.auth).await?;
+            let compose_yaml_remote = files
+                .iter()
+                .find(|(name, _)| name == "deploy/docker-compose.yml")
+                .and_then(|(_, b)| String::from_utf8(b.clone()).ok());
+            sync_remote_env_files(
+                &mut session,
+                &dir,
+                runtime,
+                &target.record,
+                &target.auth,
+                compose_yaml_remote.as_deref(),
+            )
+            .await?;
 
             verify_remote_digests(&mut session, &dir, &target.auth, &file_digests).await?;
             if !compose_images.is_empty() {
@@ -425,7 +541,7 @@ impl CommandBus {
                 artifact_digest,
                 file_digests,
                 container_ids: BTreeMap::new(),
-                access_url: url,
+                access_url: access_url(&target.record, runtime.port),
             };
             let observed = Box::pin(observe_remote(&mut session, runtime, &dir, &target, &state)).await?;
             Box::pin(wait_business_url(runtime, &observed.access_url)).await?;
@@ -478,6 +594,17 @@ impl CommandBus {
                 Ok(None)
             }
             "start" => {
+                let local_compose_yaml =
+                    fs::read_to_string(runtime.ctx.project_root.join("deploy/docker-compose.yml")).ok();
+                sync_remote_env_files(
+                    &mut session,
+                    &dir,
+                    runtime,
+                    &target.record,
+                    &target.auth,
+                    local_compose_yaml.as_deref(),
+                )
+                .await?;
                 let compose = remote_compose(&dir, &runtime.ctx.project_id)?;
                 let start = async {
                     exec_ok(&mut session, &format!("{compose} up -d --wait --wait-timeout 90"), &target.auth).await?;
@@ -921,6 +1048,75 @@ mod tests {
         assert!(cleared.ok, "{:?}", cleared.error);
         let stored_after = bus.registered_remote_target("lab-nat").unwrap();
         assert!(stored_after.public_port_map.is_empty());
+
+        drop(bus);
+        let _ = fs::remove_dir_all(tmp);
+    }
+
+    #[test]
+    fn r2_prod01_remote_env_payload_merges_local_dotenv_and_renders_override_yaml() {
+        let tmp = std::env::temp_dir().join(format!("fade-remote-env-{}", Uuid::new_v4()));
+        fs::create_dir_all(tmp.join("deploy")).unwrap();
+        let bus = CommandBus::new(crate::ProfileConfig::resolve_with_home(&tmp, Some("remenv")));
+        let app_dir = tmp.join("app");
+        let rt = bus
+            .prepare_app_runtime(
+                &app_dir,
+                "tpl_official_n8n_workflows",
+                "RemoteN8n",
+                "1.0.0",
+                18778,
+                None,
+            )
+            .unwrap();
+        fs::write(
+            rt.ctx.project_root.join(".env"),
+            "CUSTOM_APP_VAR=\"hello-\\$1 #ok\"\nPUBLIC_URL=\"https://override.example.com\"\n",
+        )
+        .unwrap();
+
+        let target = StoredRemoteTarget {
+            target_id: "lab-ssh".into(),
+            display_name: "Lab SSH".into(),
+            env_tier: "staging".into(),
+            connection_kind: "ssh".into(),
+            host: "198.51.100.20".into(),
+            mesh_ip: None,
+            port: 22,
+            os: None,
+            arch: None,
+            capabilities: vec![],
+            labels: vec![],
+            public_port_map: BTreeMap::new(),
+            ssh_config: None,
+            panel_config: None,
+        };
+        let compose_yaml = fs::read_to_string(rt.ctx.project_root.join("deploy/docker-compose.yml")).unwrap();
+        let (merged, user_env, override_yaml) =
+            build_remote_env_payload(&rt, &target, Some(&compose_yaml)).unwrap();
+        assert_eq!(
+            user_env.get("CUSTOM_APP_VAR").map(String::as_str),
+            Some("hello-$1 #ok")
+        );
+        assert_eq!(
+            merged.get("CUSTOM_APP_VAR").map(String::as_str),
+            Some("hello-$1 #ok")
+        );
+        assert_eq!(
+            merged.get("PUBLIC_URL").map(String::as_str),
+            Some("https://override.example.com")
+        );
+        assert_eq!(
+            merged.get("WPMMCC_PORT_STACK").map(String::as_str),
+            Some("18778")
+        );
+        let ov = override_yaml.expect("override yaml should be generated for n8n service");
+        assert!(ov.contains("n8n:"), "{ov}");
+        assert!(ov.contains("../.wpmmcc/user.env"), "{ov}");
+
+        let compose_cmd = remote_compose("/opt/wpmmcc/fade-apps/fapp_1/releases/frel_1", &rt.ctx.project_id).unwrap();
+        assert!(compose_cmd.contains(".wpmmcc/env-override.yml"), "{compose_cmd}");
+        assert!(compose_cmd.contains("--env-file .wpmmcc/remote-runtime.env"), "{compose_cmd}");
 
         drop(bus);
         let _ = fs::remove_dir_all(tmp);

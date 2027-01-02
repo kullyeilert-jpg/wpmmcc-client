@@ -2218,6 +2218,9 @@ impl CommandBus {
                 if vault_purge_failed {
                     failed.push("org_vault_secrets".to_string());
                 }
+                if self.remove_workspace_cron_schedules(&id).is_err() {
+                    failed.push("workflow_schedules".to_string());
+                }
             }
             order.state = if failed.is_empty() {
                 FadeRevocationState::UnsyncedQuarantined

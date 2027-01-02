@@ -1538,7 +1538,9 @@ impl CommandBus {
         ctx.scoped_env.remove("WPMMCC_COMPOSE_REMOVE_VOLUMES");
         ctx.allocated_ports.insert(service.into(), u32::from(port));
         ctx.scoped_env.insert(format!("WPMMCC_PORT_{}", service.to_ascii_uppercase()), port.to_string());
-        ctx.scoped_env.insert("PUBLIC_URL".into(), format!("http://127.0.0.1:{port}"));
+        ctx.scoped_env
+            .entry("PUBLIC_URL".into())
+            .or_insert_with(|| format!("http://127.0.0.1:{port}"));
         if expected.is_none() {
             self.provision_compose_dev_secrets_if_needed(root, &project, &spec, &mut ctx, &mut Vec::new());
         }
@@ -2254,6 +2256,40 @@ mod tests {
             }
             _ => panic!("expected DeclarativeCompose for opa"),
         }
+
+        drop(bus);
+        let _ = fs::remove_dir_all(tmp);
+    }
+
+    #[test]
+    fn r3_prod02_prepare_app_runtime_preserves_dotenv_public_url() {
+        let tmp = std::env::temp_dir().join(format!("fade-r3p02-{}", Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+        let bus = CommandBus::new(crate::ProfileConfig::resolve_with_home(&tmp, Some("r3p02")));
+        let app = tmp.join("managed");
+        let rt1 = bus
+            .prepare_app_runtime(&app, "tpl_official_n8n_workflows", "Test", "1.0.0", 18779, None)
+            .unwrap();
+        assert_eq!(
+            rt1.ctx.scoped_env.get("PUBLIC_URL").map(String::as_str),
+            Some("http://127.0.0.1:18779")
+        );
+
+        fs::write(app.join(".env"), "PUBLIC_URL=\"https://n8n.example.com\"\n").unwrap();
+        let rt2 = bus
+            .prepare_app_runtime(
+                &app,
+                "tpl_official_n8n_workflows",
+                "Test",
+                "1.0.0",
+                18779,
+                Some(&rt1.digest),
+            )
+            .unwrap();
+        assert_eq!(
+            rt2.ctx.scoped_env.get("PUBLIC_URL").map(String::as_str),
+            Some("https://n8n.example.com")
+        );
 
         drop(bus);
         let _ = fs::remove_dir_all(tmp);

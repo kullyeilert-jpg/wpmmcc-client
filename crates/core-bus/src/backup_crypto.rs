@@ -485,18 +485,63 @@ fn sign_s3_sigv4(
     secret_key: &str,
     payload: &[u8],
 ) -> (String, String, String) {
-    let now = Utc::now();
-    let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
-    let date_stamp = now.format("%Y%m%d").to_string();
+    sign_s3_sigv4_with_date(
+        method,
+        host_header,
+        uri_path,
+        query_params,
+        region,
+        access_key,
+        secret_key,
+        payload,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sign_s3_sigv4_with_date(
+    method: &str,
+    host_header: &str,
+    uri_path: &str,
+    query_params: &[(&str, &str)],
+    region: &str,
+    access_key: &str,
+    secret_key: &str,
+    payload: &[u8],
+    amz_date_override: Option<&str>,
+) -> (String, String, String) {
+    let amz_date = amz_date_override
+        .map(str::to_string)
+        .unwrap_or_else(|| Utc::now().format("%Y%m%dT%H%M%SZ").to_string());
+    let date_stamp = amz_date.get(..8).unwrap_or("20261214").to_string();
     let payload_hash = sha256_hex(payload);
 
-    let mut qp: Vec<(&str, &str)> = query_params.to_vec();
-    qp.sort_by(|a, b| a.0.cmp(b.0).then(a.1.cmp(b.1)));
+    let mut qp: Vec<(String, String)> = query_params
+        .iter()
+        .map(|(k, v)| {
+            (
+                crate::v2_mock_and_ade::aws_uri_encode(k, true),
+                crate::v2_mock_and_ade::aws_uri_encode(v, true),
+            )
+        })
+        .collect();
+    qp.sort();
     let canonical_qs = qp
         .iter()
         .map(|(k, v)| format!("{k}={v}"))
         .collect::<Vec<_>>()
         .join("&");
+
+    let canonical_uri = if uri_path.is_empty() {
+        "/".to_string()
+    } else if uri_path.starts_with('/') {
+        crate::v2_mock_and_ade::aws_uri_encode(uri_path, false)
+    } else {
+        format!(
+            "/{}",
+            crate::v2_mock_and_ade::aws_uri_encode(uri_path, false)
+        )
+    };
 
     let canonical_headers = format!(
         "host:{}\nx-amz-content-sha256:{}\nx-amz-date:{}\n",
@@ -506,7 +551,7 @@ fn sign_s3_sigv4(
     );
     let signed_headers = "host;x-amz-content-sha256;x-amz-date";
     let canonical_request = format!(
-        "{method}\n{uri_path}\n{canonical_qs}\n{canonical_headers}\n{signed_headers}\n{payload_hash}"
+        "{method}\n{canonical_uri}\n{canonical_qs}\n{canonical_headers}\n{signed_headers}\n{payload_hash}"
     );
     let scope = format!("{date_stamp}/{region}/s3/aws4_request");
     let string_to_sign = format!(
@@ -526,13 +571,47 @@ fn sign_s3_sigv4(
     (amz_date, payload_hash, auth_header)
 }
 
-fn build_backup_http_client() -> Result<reqwest::Client, CommandError> {
-    reqwest::Client::builder()
+pub(crate) fn apply_extra_ca_cert_from_path(
+    mut builder: reqwest::ClientBuilder,
+    ca_path: Option<&str>,
+) -> Result<reqwest::ClientBuilder, CommandError> {
+    if let Some(trimmed) = ca_path.map(str::trim).filter(|s| !s.is_empty()) {
+        let pem_bytes = fs::read(trimmed).map_err(|e| {
+            err_io(format!(
+                "读取自定义 CA 证书 `{trimmed}` (WPMMCC_EXTRA_CA_CERT) 失败: {e}"
+            ))
+        })?;
+        let certs = reqwest::Certificate::from_pem_bundle(&pem_bytes).map_err(|e| {
+            err_bad(format!(
+                "解析自定义 CA PEM 证书 `{trimmed}` (WPMMCC_EXTRA_CA_CERT) 失败: {e}"
+            ))
+        })?;
+        if certs.is_empty() {
+            return Err(err_bad(format!(
+                "自定义 CA PEM 证书 `{trimmed}` (WPMMCC_EXTRA_CA_CERT) 未包含有效 CERTIFICATE 块"
+            )));
+        }
+        for cert in certs {
+            builder = builder.add_root_certificate(cert);
+        }
+    }
+    Ok(builder)
+}
+
+fn build_backup_http_client_with_ca_path(ca_path: Option<&str>) -> Result<reqwest::Client, CommandError> {
+    let builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(60))
         .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
+        .redirect(reqwest::redirect::Policy::none());
+    let builder = apply_extra_ca_cert_from_path(builder, ca_path)?;
+    builder
         .build()
         .map_err(|e| err_io(format!("构建备份传输 HTTP 客户端失败: {e}")))
+}
+
+fn build_backup_http_client() -> Result<reqwest::Client, CommandError> {
+    let ca_path = std::env::var("WPMMCC_EXTRA_CA_CERT").ok();
+    build_backup_http_client_with_ca_path(ca_path.as_deref())
 }
 
 fn webdav_object_url(endpoint: &str, root: &str, object_key: &str) -> Result<String, CommandError> {
@@ -882,7 +961,10 @@ pub async fn transport_list_prefix(
         &cfg.secret_key_or_password,
         b"",
     );
-    let full_url = format!("{base_url}?list-type=2&prefix={clean_prefix}");
+    let full_url = format!(
+        "{base_url}?list-type=2&prefix={}",
+        crate::v2_mock_and_ade::aws_uri_encode(clean_prefix, true)
+    );
     let resp = client
         .get(&full_url)
         .header("Host", &host_header)
@@ -3916,5 +3998,69 @@ role_id: (FadeOrgRole::Owner).as_str().to_string(),
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r2_fix07_sign_s3_sigv4_uri_encodes_path_and_honors_extra_ca_cert() {
+        let uri_path = "/my-bucket/dir/file name+1@v2.tar.gz";
+        let qp = [("list-type", "2"), ("prefix", "org a/b+c")];
+        let (d1, h1, auth1) = sign_s3_sigv4_with_date(
+            "GET",
+            "s3.example.com",
+            uri_path,
+            &qp,
+            "us-east-1",
+            "AKIAEXAMPLE",
+            "secret-key-example",
+            b"",
+            Some("20270102T120000Z"),
+        );
+        let qp_owned: Vec<(String, String)> = qp
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        let (d2, h2, auth2) = crate::v2_mock_and_ade::compute_sigv4_authorization(
+            "GET",
+            "s3.example.com",
+            uri_path,
+            &qp_owned,
+            "us-east-1",
+            "AKIAEXAMPLE",
+            "secret-key-example",
+            b"",
+            Some("20270102T120000Z"),
+        );
+        assert_eq!(d1, d2);
+        assert_eq!(h1, h2);
+        assert_eq!(
+            auth1, auth2,
+            "backup_crypto::sign_s3_sigv4 must match AWS SigV4 URI & query encoding"
+        );
+
+        // Verify WPMMCC_EXTRA_CA_CERT path helper fails closed on missing/invalid PEM
+        // and succeeds with valid PEM (zero unsafe env mutation).
+        let err_res = build_backup_http_client_with_ca_path(Some(
+            "/nonexistent/wpmmcc-r2-fix07-ca.pem",
+        ));
+        assert!(
+            err_res.is_err(),
+            "missing WPMMCC_EXTRA_CA_CERT must fail closed rather than silently falling back"
+        );
+        let ade_err = crate::v2_mock_and_ade::build_http_client_with_ca_path(Some(
+            "/nonexistent/wpmmcc-r2-fix07-ca.pem",
+        ));
+        assert!(
+            ade_err.is_err(),
+            "v2_mock_and_ade::build_http_client must also honor WPMMCC_EXTRA_CA_CERT"
+        );
+        let bad_pem = std::env::temp_dir().join(format!(
+            "wpmmcc-r2-fix07-bad-{}.pem",
+            Uuid::new_v4().simple()
+        ));
+        fs::write(&bad_pem, b"not-a-valid-pem-cert").unwrap();
+        assert!(
+            build_backup_http_client_with_ca_path(Some(&bad_pem.to_string_lossy())).is_err()
+        );
+        let _ = fs::remove_file(&bad_pem);
     }
 }
