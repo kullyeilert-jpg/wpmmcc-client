@@ -1373,11 +1373,106 @@ async fn mock_cf_routes_handler(
 async fn mock_cf_configurations_handler(
     State(state): State<AppState>,
     method: Method,
-    AxumPath((account_id, _tunnel_id)): AxumPath<(String, String)>,
+    AxumPath((account_id, tunnel_id)): AxumPath<(String, String)>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    mock_cf_routes_handler(State(state), method, AxumPath(account_id), headers, body).await
+    if let Some(fault) = apply_fault_injection(&headers, None).await {
+        return fault;
+    }
+    if let Err(resp) = check_bearer(&headers) {
+        return resp;
+    }
+    if method == Method::GET {
+        let routes = state.cf_routes.read().expect("cf routes lock").clone();
+        let mut ingress: Vec<Value> = routes
+            .into_iter()
+            .filter(|r| {
+                r.get("account_id").and_then(Value::as_str) == Some(account_id.as_str())
+                    && r.get("tunnel_id")
+                        .and_then(Value::as_str)
+                        .is_none_or(|t| t == tunnel_id.as_str())
+                    && r.get("hostname")
+                        .and_then(Value::as_str)
+                        .is_some_and(|h| !h.trim().is_empty())
+            })
+            .map(|r| {
+                json!({
+                    "hostname": r["hostname"],
+                    "service": r["service"],
+                })
+            })
+            .collect();
+        ingress.push(json!({ "service": "http_status:404" }));
+        return Json(json!({
+            "success": true,
+            "result": {
+                "account_id": account_id,
+                "tunnel_id": tunnel_id,
+                "config": {
+                    "ingress": ingress,
+                }
+            }
+        }))
+        .into_response();
+    }
+    let Ok(payload) = serde_json::from_slice::<Value>(&body) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"success": false, "errors": [{"message": "Invalid JSON configuration payload"}]})),
+        )
+            .into_response();
+    };
+    let Some(ingress) = payload
+        .pointer("/config/ingress")
+        .and_then(Value::as_array)
+    else {
+        return mock_cf_routes_handler(State(state), method, AxumPath(account_id), headers, body)
+            .await;
+    };
+    let mut guard = state.cf_routes.write().expect("cf routes write lock");
+    guard.retain(|r| {
+        !(r.get("account_id").and_then(Value::as_str) == Some(account_id.as_str())
+            && r.get("tunnel_id")
+                .and_then(Value::as_str)
+                .is_none_or(|t| t == tunnel_id.as_str()))
+    });
+    let now = Utc::now().to_rfc3339();
+    let mut last_hostname = String::new();
+    for rule in ingress {
+        let Some(h) = rule
+            .get("hostname")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        last_hostname = h.to_string();
+        guard.push(json!({
+            "account_id": account_id,
+            "tunnel_id": tunnel_id,
+            "hostname": h,
+            "service": rule["service"].clone(),
+            "project_id": payload["project_id"],
+            "env_stage": payload["env_stage"],
+            "updated_at": now,
+        }));
+    }
+    Json(json!({
+        "success": true,
+        "result": {
+            "account_id": account_id,
+            "tunnel_id": tunnel_id,
+            "hostname": last_hostname,
+            "status": "active_mock_cf_ingress",
+            "total_routes": guard.len(),
+            "config": {
+                "ingress": ingress,
+            }
+        }
+    }))
+    .into_response()
 }
 
 async fn mock_git_user(

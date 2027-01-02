@@ -920,13 +920,138 @@ mod embedded_mock_suite {
             .into_response()
     }
 
+    async fn mock_cf_get_configurations(
+        State(state): State<MockHttpState>,
+        AxumPath((account_id, tunnel_id)): AxumPath<(String, String)>,
+        headers: HeaderMap,
+    ) -> Response {
+        let auth = headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if !auth.starts_with("Bearer ") || auth["Bearer ".len()..].trim().is_empty() {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({"success": false, "errors": [{"message": "Missing Bearer token"}]})),
+            )
+                .into_response();
+        }
+        let routes_file = state.storage_root.join("_cf_tunnel_routes.json");
+        let routes: Vec<Value> = fs::read_to_string(&routes_file)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        let mut ingress: Vec<Value> = routes
+            .into_iter()
+            .filter(|r| {
+                r.get("account_id").and_then(Value::as_str) == Some(account_id.as_str())
+                    && r.get("tunnel_id")
+                        .and_then(Value::as_str)
+                        .is_none_or(|t| t == tunnel_id.as_str())
+                    && r.get("hostname")
+                        .and_then(Value::as_str)
+                        .is_some_and(|h| !h.trim().is_empty())
+            })
+            .map(|r| {
+                json!({
+                    "hostname": r["hostname"],
+                    "service": r["service"],
+                })
+            })
+            .collect();
+        ingress.push(json!({ "service": "http_status:404" }));
+        (
+            StatusCode::OK,
+            Json(json!({
+                "success": true,
+                "result": {
+                    "account_id": account_id,
+                    "tunnel_id": tunnel_id,
+                    "config": {
+                        "ingress": ingress,
+                    }
+                }
+            })),
+        )
+            .into_response()
+    }
+
     async fn mock_cf_put_configurations(
         State(state): State<MockHttpState>,
-        AxumPath((account_id, _tunnel_id)): AxumPath<(String, String)>,
+        AxumPath((account_id, tunnel_id)): AxumPath<(String, String)>,
         headers: HeaderMap,
         Json(payload): Json<Value>,
     ) -> Response {
-        mock_cf_put_route(State(state), AxumPath(account_id), headers, Json(payload)).await
+        let Some(ingress) = payload
+            .pointer("/config/ingress")
+            .and_then(Value::as_array)
+        else {
+            return mock_cf_put_route(State(state), AxumPath(account_id), headers, Json(payload))
+                .await;
+        };
+        let auth = headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if !auth.starts_with("Bearer ") || auth["Bearer ".len()..].trim().is_empty() {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({"success": false, "errors": [{"message": "Missing Bearer token"}]})),
+            )
+                .into_response();
+        }
+        let _ = fs::create_dir_all(&state.storage_root);
+        let routes_file = state.storage_root.join("_cf_tunnel_routes.json");
+        let mut routes: Vec<Value> = fs::read_to_string(&routes_file)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        routes.retain(|r| {
+            !(r.get("account_id").and_then(Value::as_str) == Some(account_id.as_str())
+                && r.get("tunnel_id")
+                    .and_then(Value::as_str)
+                    .is_none_or(|t| t == tunnel_id.as_str()))
+        });
+        let now = Utc::now().to_rfc3339();
+        let mut last_hostname = String::new();
+        for rule in ingress {
+            let Some(h) = rule
+                .get("hostname")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            last_hostname = h.to_string();
+            routes.push(json!({
+                "account_id": account_id,
+                "tunnel_id": tunnel_id,
+                "hostname": h,
+                "service": rule["service"].clone(),
+                "project_id": payload["project_id"],
+                "env_stage": payload["env_stage"],
+                "updated_at": now,
+            }));
+        }
+        let _ = atomic_write_json(&routes_file, &routes);
+        (
+            StatusCode::OK,
+            Json(json!({
+                "success": true,
+                "result": {
+                    "account_id": account_id,
+                    "tunnel_id": tunnel_id,
+                    "hostname": last_hostname,
+                    "status": "active_mock_cf_ingress",
+                    "total_routes": routes.len(),
+                    "config": {
+                        "ingress": ingress,
+                    }
+                }
+            })),
+        )
+            .into_response()
     }
 
     async fn mock_git_user(
@@ -977,7 +1102,7 @@ mod embedded_mock_suite {
             )
             .route(
                 "/mock-cf/client/v4/accounts/{account_id}/cfd_tunnel/{tunnel_id}/configurations",
-                put(mock_cf_put_configurations),
+                get(mock_cf_get_configurations).put(mock_cf_put_configurations),
             )
             .route("/mock-git/{platform}/user", get(mock_git_user))
             .layer(axum::extract::DefaultBodyLimit::max(128 * 1024 * 1024))
@@ -2756,34 +2881,103 @@ impl CommandBus {
         };
 
         let client = build_http_client().ok()?;
-        // DEFECT-W5-03: Preserve existing Cloudflare Tunnel ingress rules by merging with the
-        // current remote configuration before PUTting so adding a second route never wipes prior ones.
+        // DEFECT-W5-03 + DEFECT-W5-07: Preserve existing Cloudflare Tunnel ingress rules by
+        // fetching and merging the current remote configuration before PUTting. MUST fail closed
+        // on any network, auth, rate-limit, 5xx, or malformed-response error so a transient GET
+        // failure can never send a destructive PUT that wipes previously active tunnel routes.
         let mut merged_ingress: Vec<Value> = Vec::new();
-        if let Ok(existing_resp) = client
+        let existing_resp = match client
             .get(&url)
             .header("Authorization", format!("Bearer {token}"))
             .send()
             .await
-            && existing_resp.status().is_success()
-            && let Ok(existing_json) = existing_resp.json::<Value>().await
-            && let Some(rules) = existing_json
-                .pointer("/result/config/ingress")
-                .and_then(Value::as_array)
         {
-            for rule in rules {
-                let Some(rule_host) = rule
-                    .get("hostname")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                else {
-                    continue; // drop previous catch-all; we re-append http_status:404 at the end
-                };
-                if rule_host.eq_ignore_ascii_case(hostname) {
-                    continue;
-                }
-                merged_ingress.push(rule.clone());
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!(
+                    endpoint = %url,
+                    error = %e,
+                    "Cloudflare Tunnel remote configuration fetch failed (fail-closed)"
+                );
+                return None;
             }
+        };
+        let existing_status = existing_resp.status();
+        if existing_status == reqwest::StatusCode::NOT_FOUND {
+            // Explicit 404 indicates an unconfigured tunnel; start from empty ingress.
+            // If the account/tunnel itself does not exist, the subsequent PUT will also fail closed.
+        } else if existing_status.is_success() {
+            let existing_json = match existing_resp.json::<Value>().await {
+                Ok(v) => v,
+                Err(e) => {
+                    tracing::warn!(
+                        endpoint = %url,
+                        error = %e,
+                        "Cloudflare Tunnel remote configuration JSON parse failed (fail-closed)"
+                    );
+                    return None;
+                }
+            };
+            if existing_json.get("success").and_then(Value::as_bool) != Some(true) {
+                tracing::warn!(
+                    endpoint = %url,
+                    "Cloudflare Tunnel remote configuration returned success!=true (fail-closed)"
+                );
+                return None;
+            }
+            match existing_json.get("result") {
+                None | Some(Value::Null) => {}
+                Some(Value::Object(res_obj)) => match res_obj.get("config") {
+                    None | Some(Value::Null) => {}
+                    Some(Value::Object(cfg_obj)) => match cfg_obj.get("ingress") {
+                        None | Some(Value::Null) => {}
+                        Some(Value::Array(rules)) => {
+                            for rule in rules {
+                                let Some(rule_host) = rule
+                                    .get("hostname")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                else {
+                                    continue; // drop previous catch-all; we re-append http_status:404 at the end
+                                };
+                                if rule_host.eq_ignore_ascii_case(hostname) {
+                                    continue;
+                                }
+                                merged_ingress.push(rule.clone());
+                            }
+                        }
+                        Some(_) => {
+                            tracing::warn!(
+                                endpoint = %url,
+                                "Cloudflare Tunnel remote configuration had non-array config.ingress (fail-closed)"
+                            );
+                            return None;
+                        }
+                    },
+                    Some(_) => {
+                        tracing::warn!(
+                            endpoint = %url,
+                            "Cloudflare Tunnel remote configuration had non-object result.config (fail-closed)"
+                        );
+                        return None;
+                    }
+                },
+                Some(_) => {
+                    tracing::warn!(
+                        endpoint = %url,
+                        "Cloudflare Tunnel remote configuration had non-object result (fail-closed)"
+                    );
+                    return None;
+                }
+            }
+        } else {
+            tracing::warn!(
+                endpoint = %url,
+                status = existing_status.as_u16(),
+                "Cloudflare Tunnel remote configuration fetch returned non-2xx status (fail-closed)"
+            );
+            return None;
         }
         merged_ingress.push(json!({
             "hostname": hostname,
@@ -8800,7 +8994,16 @@ mod tests {
         let app = axum::Router::new()
             .route(
                 "/client/v4/accounts/{account_id}/cfd_tunnel/{tunnel_id}/configurations",
-                axum::routing::put(
+                axum::routing::get(|| async {
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "success": true,
+                            "result": { "config": { "ingress": [{ "service": "http_status:404" }] } }
+                        })),
+                    )
+                })
+                .put(
                     move |axum::extract::Path((acct, tid)): axum::extract::Path<(String, String)>,
                           axum::Json(body): axum::Json<Value>| {
                         let captured_cf = captured_cf.clone();
@@ -8988,6 +9191,190 @@ mod tests {
             );
         }
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn defect_w5_07_cf_tunnel_sync_fails_closed_when_remote_get_fails() {
+        let tmp = std::env::temp_dir().join(format!(
+            "wpmmcc-w5-07-cf-fail-closed-{}",
+            Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+        let bus = CommandBus::new_test_unlocked(ProfileConfig::resolve_with_home(&tmp, Some("w507")));
+
+        #[derive(Clone)]
+        enum GetFault {
+            None,
+            Status(StatusCode),
+            SuccessFalse,
+            InvalidJson,
+        }
+
+        let stored_ingress: Arc<std::sync::Mutex<Option<Vec<Value>>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let put_count: Arc<std::sync::atomic::AtomicUsize> =
+            Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let fault: Arc<std::sync::Mutex<GetFault>> =
+            Arc::new(std::sync::Mutex::new(GetFault::None));
+
+        let get_ingress = stored_ingress.clone();
+        let get_fault = fault.clone();
+        let put_ingress = stored_ingress.clone();
+        let put_counter = put_count.clone();
+        let app = axum::Router::new().route(
+            "/client/v4/accounts/{account_id}/cfd_tunnel/{tunnel_id}/configurations",
+            axum::routing::get(move || {
+                let get_ingress = get_ingress.clone();
+                let get_fault = get_fault.clone();
+                async move {
+                    let active_fault = get_fault.lock().unwrap().clone();
+                    match active_fault {
+                        GetFault::Status(st) => {
+                            return (
+                                st,
+                                Json(json!({ "success": false, "errors": [{ "message": "fault" }] })),
+                            )
+                                .into_response();
+                        }
+                        GetFault::SuccessFalse => {
+                            return (
+                                StatusCode::OK,
+                                Json(json!({ "success": false, "errors": [{ "message": "denied" }] })),
+                            )
+                                .into_response();
+                        }
+                        GetFault::InvalidJson => {
+                            return (StatusCode::OK, "not-valid-json{").into_response();
+                        }
+                        GetFault::None => {}
+                    }
+                    let guard = get_ingress.lock().unwrap();
+                    match guard.as_ref() {
+                        None => (
+                            StatusCode::NOT_FOUND,
+                            Json(json!({ "success": false, "errors": [{ "code": 1003 }] })),
+                        )
+                            .into_response(),
+                        Some(rules) => (
+                            StatusCode::OK,
+                            Json(json!({
+                                "success": true,
+                                "result": { "config": { "ingress": rules } }
+                            })),
+                        )
+                            .into_response(),
+                    }
+                }
+            })
+            .put(move |axum::Json(body): axum::Json<Value>| {
+                let put_ingress = put_ingress.clone();
+                let put_counter = put_counter.clone();
+                async move {
+                    put_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let rules = body
+                        .pointer("/config/ingress")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    *put_ingress.lock().unwrap() = Some(rules);
+                    (StatusCode::OK, Json(json!({ "success": true, "result": {} })))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let save_cf = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::IntegrationsSave {
+                    input: GlobalIntegrationsSaveInput {
+                        cf_tunnel_enabled: Some(true),
+                        cf_tunnel_account_id: Some("acc_w507".into()),
+                        cf_tunnel_tunnel_id: Some("tun_w507".into()),
+                        cf_tunnel_zone_domain: Some("client.test".into()),
+                        cf_tunnel_token: Some("cf_tok_w507".into()),
+                        cf_tunnel_api_base_url: Some(format!("http://127.0.0.1:{}", addr.port())),
+                        ..Default::default()
+                    },
+                },
+            )
+            .await;
+        assert!(save_cf.ok, "{:?}", save_cf.error);
+
+        // 1. Brand-new tunnel (GET -> 404) initializes cleanly, then 2nd bind merges both hosts.
+        assert_eq!(
+            bus.sync_tunnel_route_remote("p1", "prod", "c1.client.test", "http://127.0.0.1:4201")
+                .await
+                .as_deref(),
+            Some("active_cf_tunnel_synced")
+        );
+        assert_eq!(
+            bus.sync_tunnel_route_remote("p2", "prod", "c2.client.test", "http://127.0.0.1:4202")
+                .await
+                .as_deref(),
+            Some("active_cf_tunnel_synced")
+        );
+        assert_eq!(put_count.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        let hosts = || -> Vec<String> {
+            stored_ingress
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .iter()
+                .filter_map(|r| r.get("hostname").and_then(Value::as_str).map(str::to_string))
+                .collect()
+        };
+        assert_eq!(hosts(), vec!["c1.client.test", "c2.client.test"]);
+
+        // 2. Transient / auth / malformed GET failures MUST fail closed with ZERO PUTs and zero wipeout.
+        for case in [
+            GetFault::Status(StatusCode::TOO_MANY_REQUESTS),
+            GetFault::Status(StatusCode::SERVICE_UNAVAILABLE),
+            GetFault::Status(StatusCode::UNAUTHORIZED),
+            GetFault::Status(StatusCode::FORBIDDEN),
+            GetFault::SuccessFalse,
+            GetFault::InvalidJson,
+        ] {
+            *fault.lock().unwrap() = case;
+            let res = bus
+                .sync_tunnel_route_remote("p3", "prod", "c3.client.test", "http://127.0.0.1:4203")
+                .await;
+            assert!(res.is_none(), "sync must fail closed when GET /configurations fails");
+            assert_eq!(
+                put_count.load(std::sync::atomic::Ordering::SeqCst),
+                2,
+                "must not send destructive PUT when GET /configurations fails"
+            );
+            assert_eq!(
+                hosts(),
+                vec!["c1.client.test", "c2.client.test"],
+                "existing remote Cloudflare routes must remain intact"
+            );
+        }
+
+        // 3. Recovery: once GET succeeds again, binding c3 merges cleanly without wiping c1/c2.
+        *fault.lock().unwrap() = GetFault::None;
+        assert_eq!(
+            bus.sync_tunnel_route_remote("p3", "prod", "c3.client.test", "http://127.0.0.1:4203")
+                .await
+                .as_deref(),
+            Some("active_cf_tunnel_synced")
+        );
+        assert_eq!(put_count.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert_eq!(
+            hosts(),
+            vec!["c1.client.test", "c2.client.test", "c3.client.test"]
+        );
+
+        srv.abort();
         let _ = fs::remove_dir_all(&tmp);
     }
 }

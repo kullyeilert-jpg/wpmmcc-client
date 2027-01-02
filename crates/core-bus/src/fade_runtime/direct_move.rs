@@ -1116,7 +1116,16 @@ mod tests {
         let cf_addr = cf_listener.local_addr().unwrap();
         let cf_app = axum::Router::new().route(
             "/client/v4/accounts/{account_id}/cfd_tunnel/{tunnel_id}/configurations",
-            axum::routing::put(
+            axum::routing::get(|| async {
+                (
+                    axum::http::StatusCode::OK,
+                    axum::Json(serde_json::json!({
+                        "success": true,
+                        "result": { "config": { "ingress": [{ "service": "http_status:404" }] } }
+                    })),
+                )
+            })
+            .put(
                 |axum::extract::Path((acct, tid)): axum::extract::Path<(String, String)>,
                  axum::Json(body): axum::Json<serde_json::Value>| async move {
                     let has_ingress = body
