@@ -516,6 +516,7 @@ describe("Batch 4 Client Wiring & UX02", () => {
   it("REQ-43: AgentsView software tab discovers external vs owned binaries, guards external uninstall, and dispatches install/upgrade/uninstall", async () => {
     const calls: Call[] = [];
     let managedInstalled = false;
+    let releaseUpgrade: (() => void) | null = null;
 
     vi.spyOn(bridge, "listAgentRuns").mockResolvedValue([]);
     vi.spyOn(bridge, "dispatch").mockImplementation(async (_dir, req) => {
@@ -622,6 +623,9 @@ describe("Batch 4 Client Wiring & UX02", () => {
         });
       }
       if (command === "agent_software_upgrade") {
+        await new Promise<void>((resolve) => {
+          releaseUpgrade = resolve;
+        });
         return ok({
           ok: true,
           status: "upgraded",
@@ -642,6 +646,7 @@ describe("Batch 4 Client Wiring & UX02", () => {
           status: params?.allow_deregister_only ? "deregistered" : "uninstalled",
           agent_id: "claude-code",
           mcp_status_untouched: true,
+          verification: { verified: true, binary_path: null },
         });
       }
       return ok({ ok: true, items: [] });
@@ -672,11 +677,17 @@ describe("Batch 4 Client Wiring & UX02", () => {
       false
     );
 
+    // Starting a new upgrade MUST immediately clear prior op-result until it resolves
     fireEvent.click(screen.getByTestId("agent-software-upgrade-btn"));
     await waitFor(() => {
       expect(calls.some((c) => c.command === "agent_software_upgrade")).toBe(true);
+      expect(screen.queryByTestId("agent-software-op-result")).toBeNull();
     });
+    releaseUpgrade?.();
+    const upgradeBanner = await screen.findByTestId("agent-software-op-result");
+    expect(upgradeBanner.textContent).toContain("managedsha2");
 
+    // Uninstall with binary_path=null MUST render deterministic confirmation banner
     fireEvent.click(screen.getByTestId("agent-software-uninstall-btn"));
     await waitFor(() => {
       expect(
@@ -686,5 +697,86 @@ describe("Batch 4 Client Wiring & UX02", () => {
         )
       ).toBe(true);
     });
+    const uninstallBanner = await screen.findByTestId("agent-software-op-result");
+    expect(uninstallBanner.textContent).toContain("claude-code: uninstalled");
+  });
+
+  it("REQ-43 (Defect B): AgentsView software tab safely handles recommended_spec fallback without default_distribution or top-level mcp_configured", async () => {
+    vi.spyOn(bridge, "listAgentRuns").mockResolvedValue([]);
+    vi.spyOn(bridge, "dispatch").mockImplementation(async (_dir, req) => {
+      const { command } = req as unknown as { command: string };
+      if (command === "agent_inventory_list") {
+        return ok({
+          ok: true,
+          schema_version: "1.1",
+          agents: [
+            {
+              id: "claude-code",
+              name: "Claude Code",
+              region: "global",
+              kind: "cli",
+              detected: false,
+              status: "not_installed",
+              config_dirs: ["/home/demo/.claude"],
+              mcp_config_path: "/home/demo/.claude.json",
+              mcp_format: "json",
+              mcp_root_key: "mcpServers",
+              mcp_scope: "global_and_project",
+              capabilities: {
+                mcp_read: true,
+                mcp_write: true,
+                plugins: true,
+                skills: true,
+                sessions_list: true,
+                sessions_cleanup: true,
+                open_dir: true,
+              },
+              plugin_dirs: [],
+              skills_root: "/home/demo/.claude/skills",
+              session_layout: "jsonl_files",
+              session_roots: [],
+            },
+          ],
+        });
+      }
+      if (command === "agent_software_plan") {
+        return ok({
+          ok: true,
+          agent_id: "claude-code",
+          discovery: {
+            agent_id: "claude-code",
+            binary_name: "claude",
+            software_status: "not_installed",
+            mcp_configured: false,
+            version_managers: [],
+            installations: [],
+            has_duplicate_installations: false,
+            requires_user_disambiguation: false,
+            wsl_installations: [],
+          },
+          recommended_spec: {
+            agent_id: "claude-code",
+            binary_name: "claude",
+            package_manager: "npm",
+            package_id: "@anthropic-ai/claude-code",
+            source_registry: "https://registry.npmjs.org",
+          },
+        });
+      }
+      return ok({ ok: true, items: [] });
+    });
+
+    render(
+      <I18nProvider initialLocale="en">
+        <AgentsView projectDir="" refreshToken={0} />
+      </I18nProvider>
+    );
+
+    fireEvent.click(await screen.findByTestId("agent-v11-tab-software"));
+    const pmBadge = await screen.findByTestId("agent-software-pm-badge");
+    expect(pmBadge.textContent).toContain("npm");
+    expect(screen.getByTestId("agent-software-pkg-badge").textContent).toContain(
+      "@anthropic-ai/claude-code"
+    );
   });
 });

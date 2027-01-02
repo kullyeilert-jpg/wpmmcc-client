@@ -96,10 +96,18 @@ export const EMPTY_AGENT_CONFIG_FORM: AgentConfigFormSnapshot = {
 
 type AgentDetailTab = "overview" | "mcp" | "plugins" | "skills" | "sessions" | "software";
 
+interface AgentDistributionSpecDto {
+  agent_id: string;
+  binary_name: string;
+  package_manager: string;
+  package_id: string;
+  source_registry: string;
+}
+
 interface AgentSoftwarePlanPayload {
   ok: boolean;
   agent_id: string;
-  mcp_configured: boolean;
+  mcp_configured?: boolean;
   discovery: {
     agent_id: string;
     binary_name: string;
@@ -124,13 +132,8 @@ interface AgentSoftwarePlanPayload {
       isolated_from_windows_host: boolean;
     }>;
   };
-  default_distribution: {
-    agent_id: string;
-    binary_name: string;
-    package_manager: string;
-    package_id: string;
-    source_registry: string;
-  };
+  default_distribution?: AgentDistributionSpecDto | null;
+  recommended_spec?: AgentDistributionSpecDto | null;
   ownership_record?: {
     installed_by_wpmmcc: boolean;
     binary_path: string;
@@ -141,9 +144,12 @@ interface AgentSoftwarePlanPayload {
 
 interface AgentSoftwareOpPayload {
   ok: boolean;
-  status: string;
-  agent_id: string;
-  mcp_status_untouched: boolean;
+  status?: string;
+  agent_id?: string;
+  mcp_status_untouched?: boolean;
+  removed_binary?: boolean;
+  deregistered_only?: boolean;
+  message?: string;
   verification?: {
     verified: boolean;
     binary_path?: string | null;
@@ -2513,30 +2519,41 @@ export default function AgentsView({
                 <div className="rounded-lg border border-blue-200 bg-blue-50 px-3 py-2 text-blue-900">
                   {t("agentSoftwareMcpDecoupledHint")}
                 </div>
-                {softwarePlan && (
+                {softwarePlan && (() => {
+                  const planDist = softwarePlan.default_distribution ?? softwarePlan.recommended_spec ?? null;
+                  const planMcpConfigured =
+                    softwarePlan.mcp_configured ?? softwarePlan.discovery?.mcp_configured ?? false;
+                  const vms = softwarePlan.discovery?.version_managers ?? [];
+                  const installs = softwarePlan.discovery?.installations ?? [];
+                  const wslInstalls = softwarePlan.discovery?.wsl_installations ?? [];
+                  return (
                   <>
                     <div className="flex flex-wrap items-center gap-2">
-                      <Badge tone={softwarePlan.discovery.software_status === "installed" ? "good" : "neutral"}>
+                      <Badge tone={softwarePlan.discovery?.software_status === "installed" ? "good" : "neutral"}>
                         {t("agentSoftwareStatusLabel", {
-                          status: softwarePlan.discovery.software_status,
-                          mcp: String(softwarePlan.mcp_configured),
+                          status: softwarePlan.discovery?.software_status ?? "not_installed",
+                          mcp: String(planMcpConfigured),
                         })}
                       </Badge>
-                      <Badge>
-                        {`${t("agentSoftwarePmLabel")}: ${softwarePlan.default_distribution.package_manager}`}
-                      </Badge>
-                      <Badge>
-                        {`${t("agentSoftwarePkgLabel")}: ${softwarePlan.default_distribution.package_id}`}
-                      </Badge>
+                      <span data-testid="agent-software-pm-badge">
+                        <Badge>
+                          {`${t("agentSoftwarePmLabel")}: ${planDist?.package_manager ?? "-"}`}
+                        </Badge>
+                      </span>
+                      <span data-testid="agent-software-pkg-badge">
+                        <Badge>
+                          {`${t("agentSoftwarePkgLabel")}: ${planDist?.package_id ?? "-"}`}
+                        </Badge>
+                      </span>
                     </div>
 
                     <div className="space-y-1">
                       <div className="font-semibold text-ink-800">{t("agentSoftwareVersionManagersTitle")}</div>
-                      {softwarePlan.discovery.version_managers.length === 0 ? (
+                      {vms.length === 0 ? (
                         <div className="text-[11px] text-ink-500">{t("agentSoftwareVersionManagersNone")}</div>
                       ) : (
                         <div className="flex flex-wrap gap-1.5">
-                          {softwarePlan.discovery.version_managers.map((vm) => (
+                          {vms.map((vm) => (
                             <Badge key={`${vm.manager}-${vm.bin_dir}`}>
                               {`${vm.manager}${vm.active_version ? `@${vm.active_version}` : ""} (${vm.bin_dir})`}
                             </Badge>
@@ -2545,7 +2562,7 @@ export default function AgentsView({
                       )}
                     </div>
 
-                    {softwarePlan.discovery.requires_user_disambiguation && (
+                    {softwarePlan.discovery?.requires_user_disambiguation && (
                       <div
                         data-testid="agent-software-disambiguation-warn"
                         className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-amber-900"
@@ -2556,11 +2573,11 @@ export default function AgentsView({
 
                     <div className="space-y-1.5">
                       <div className="font-semibold text-ink-800">{t("agentSoftwareInstallationsTitle")}</div>
-                      {softwarePlan.discovery.installations.length === 0 ? (
+                      {installs.length === 0 ? (
                         <div className="text-[11px] text-ink-500">{t("agentSoftwareInstallationsNone")}</div>
                       ) : (
                         <div className="divide-y divide-ink-100 rounded-xl border border-ink-200">
-                          {softwarePlan.discovery.installations.map((inst) => {
+                          {installs.map((inst) => {
                             const selected = softwareSelectedBinaryPath === inst.path;
                             return (
                               <label
@@ -2592,10 +2609,10 @@ export default function AgentsView({
                       )}
                     </div>
 
-                    {softwarePlan.discovery.wsl_installations.length > 0 && (
+                    {wslInstalls.length > 0 && (
                       <div className="space-y-1">
                         <div className="font-semibold text-ink-800">{t("agentSoftwareWslTitle")}</div>
-                        {softwarePlan.discovery.wsl_installations.map((w) => (
+                        {wslInstalls.map((w) => (
                           <div key={`${w.distro_name}-${w.binary_path}`} className="font-mono text-[11px] text-ink-600">
                             {`${w.distro_name}: ${w.binary_path}`}
                           </div>
@@ -2603,7 +2620,8 @@ export default function AgentsView({
                       </div>
                     )}
                   </>
-                )}
+                  );
+                })()}
 
                 <label className="block space-y-1">
                   <span className="font-medium text-ink-700">{t("agentSoftwareTargetDirLabel")}</span>
@@ -2617,13 +2635,21 @@ export default function AgentsView({
                 </label>
 
                 {softwarePlan &&
-                  softwarePlan.discovery.installations.some((i) => !i.installed_by_wpmmcc) && (
+                  (softwarePlan.discovery?.installations ?? []).some((i) => !i.installed_by_wpmmcc) && (
                     <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-amber-900">
                       {t("agentSoftwareExternalProtectHint")}
                     </div>
                   )}
 
                 <div className="flex flex-wrap items-center gap-2">
+                  {(() => {
+                    const selectedParentDir = softwareSelectedBinaryPath
+                      .trim()
+                      .replace(/[\\/][^\\/]+$/, "");
+                    const effectiveTargetBinDir =
+                      softwareTargetBinDir.trim() || selectedParentDir || null;
+                    return (
+                  <>
                   <Button
                     size="sm"
                     variant="primary"
@@ -2631,6 +2657,7 @@ export default function AgentsView({
                     disabled={busy}
                     onClick={async () => {
                       setBusy(true);
+                      setSoftwareOpResult(null);
                       setSoftwareOpError(null);
                       try {
                         const res = await dispatch(null, {
@@ -2661,13 +2688,14 @@ export default function AgentsView({
                     disabled={busy}
                     onClick={async () => {
                       setBusy(true);
+                      setSoftwareOpResult(null);
                       setSoftwareOpError(null);
                       try {
                         const res = await dispatch(null, {
                           command: "agent_software_upgrade",
                           params: {
                             agent_id: selectedAgent,
-                            target_bin_dir: softwareTargetBinDir.trim() || null,
+                            target_bin_dir: effectiveTargetBinDir,
                           },
                         });
                         if (res.ok && res.data) {
@@ -2691,19 +2719,20 @@ export default function AgentsView({
                       busy ||
                       Boolean(
                         softwarePlan &&
-                          softwarePlan.discovery.installations.length > 0 &&
-                          !softwarePlan.discovery.installations.some((i) => i.installed_by_wpmmcc)
+                          (softwarePlan.discovery?.installations ?? []).length > 0 &&
+                          !(softwarePlan.discovery?.installations ?? []).some((i) => i.installed_by_wpmmcc)
                       )
                     }
                     onClick={async () => {
                       setBusy(true);
+                      setSoftwareOpResult(null);
                       setSoftwareOpError(null);
                       try {
                         const res = await dispatch(null, {
                           command: "agent_software_uninstall",
                           params: {
                             agent_id: selectedAgent,
-                            target_bin_dir: softwareTargetBinDir.trim() || null,
+                            target_bin_dir: effectiveTargetBinDir,
                             allow_deregister_only: false,
                           },
                         });
@@ -2727,13 +2756,14 @@ export default function AgentsView({
                     disabled={busy}
                     onClick={async () => {
                       setBusy(true);
+                      setSoftwareOpResult(null);
                       setSoftwareOpError(null);
                       try {
                         const res = await dispatch(null, {
                           command: "agent_software_uninstall",
                           params: {
                             agent_id: selectedAgent,
-                            target_bin_dir: softwareTargetBinDir.trim() || null,
+                            target_bin_dir: effectiveTargetBinDir,
                             allow_deregister_only: true,
                           },
                         });
@@ -2750,17 +2780,26 @@ export default function AgentsView({
                   >
                     <span>{t("agentSoftwareDeregisterBtn")}</span>
                   </Button>
+                  </>
+                    );
+                  })()}
                 </div>
 
-                {softwareOpResult?.verification?.binary_path && (
+                {softwareOpResult && (
                   <div
                     data-testid="agent-software-op-result"
                     className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 font-mono text-emerald-900"
                   >
-                    {t("agentSoftwareVerifiedDigest", {
-                      path: softwareOpResult.verification.binary_path,
-                      sha: softwareOpResult.verification.binary_sha256 ?? "-",
-                    })}
+                    {softwareOpResult.verification?.binary_path
+                      ? t("agentSoftwareVerifiedDigest", {
+                          path: softwareOpResult.verification.binary_path,
+                          sha: softwareOpResult.verification.binary_sha256 ?? "-",
+                        })
+                      : softwareOpResult.message ||
+                        `${softwareOpResult.agent_id ?? selectedAgent}: ${
+                          softwareOpResult.status ??
+                          (softwareOpResult.deregistered_only ? "deregistered" : "uninstalled")
+                        }`}
                   </div>
                 )}
                 {softwareOpError && (

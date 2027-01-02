@@ -542,6 +542,13 @@ exit 1
         .await;
     assert!(plan_res.ok, "plan failed: {:?}", plan_res.error);
     let plan_val = plan_res.data.unwrap();
+    assert!(plan_val["mcp_configured"].is_boolean(), "expected top-level mcp_configured: {plan_val}");
+    assert_eq!(plan_val["default_distribution"]["package_manager"], json!("npm"));
+    assert_eq!(
+        plan_val["default_distribution"]["package_id"],
+        json!("@anthropic-ai/claude-code")
+    );
+    assert_eq!(plan_val["recommended_spec"], plan_val["default_distribution"]);
     let installs = plan_val["discovery"]["installations"].as_array().unwrap();
     assert!(
         installs.iter().any(|i| {
@@ -670,4 +677,140 @@ exit 1
     assert!(uninst_res.ok, "owned uninstall failed: {:?}", uninst_res.error);
     assert!(!managed_bin_dir.join("claude").exists());
     assert!(ext_claude.is_file(), "external user binary must remain untouched");
+}
+
+#[tokio::test]
+async fn req43_agent_software_empty_args_resolve_official_defaults_end_to_end() {
+    let tmp = TempDirGuard::new("req43-empty-args");
+    let fake_home = tmp.0.join("home");
+    let profile = ProfileConfig::resolve_with_home(&fake_home, Some("req43-defaults-prof"));
+    profile.ensure_dirs().unwrap();
+
+    // External user binary that MUST remain untouched
+    let ext_claude = fake_home.join(".local/bin/claude");
+    write_executable(&ext_claude, "#!/usr/bin/env bash\necho 'claude 1.0.0-external'\n");
+
+    let managed_bin_dir = tmp.0.join("managed_bin");
+    fs::create_dir_all(&managed_bin_dir).unwrap();
+    let args_log = tmp.0.join("npm_args.log");
+
+    write_executable(
+        &profile.bin_dir.join("npm"),
+        &format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+echo "$*" >> "{log}"
+sub="${{1:-}}"
+if [ "$sub" = "install" ]; then
+  cat > "{managed}/claude" << 'EOF'
+#!/usr/bin/env bash
+echo "claude 2.1.0-managed"
+EOF
+  chmod +x "{managed}/claude"
+  exit 0
+fi
+if [ "$sub" = "update" ]; then
+  cat > "{managed}/claude" << 'EOF'
+#!/usr/bin/env bash
+echo "claude 2.2.0-managed"
+EOF
+  chmod +x "{managed}/claude"
+  exit 0
+fi
+if [ "$sub" = "uninstall" ]; then
+  rm -f "{managed}/claude"
+  exit 0
+fi
+echo "unexpected npm subcommand: $*" >&2
+exit 1
+"#,
+            log = args_log.display(),
+            managed = managed_bin_dir.display(),
+        ),
+    );
+
+    let bus = CommandBus::new(profile);
+    let caller = CallerContext::HumanUi;
+
+    // 1. Install with empty args (`vec![]`, matching Desktop UI / CLI defaults)
+    let install_res = bus
+        .dispatch(
+            &caller,
+            None,
+            CommandRequest::AgentSoftwareInstall {
+                agent_id: "claude-code".into(),
+                binary_name: None,
+                package_manager: None,
+                package_id: None,
+                source_registry: None,
+                expected_version: None,
+                expected_sha256: None,
+                install_args: vec![],
+                target_bin_dir: Some(managed_bin_dir.to_string_lossy().to_string()),
+                wsl_distro: None,
+                selected_binary_path: None,
+            },
+        )
+        .await;
+    assert!(install_res.ok, "empty-args install failed: {:?}", install_res.error);
+    assert_eq!(install_res.data.unwrap()["verification"]["verified"], json!(true));
+
+    // 2. Upgrade with empty args (`vec![]`)
+    let upg_res = bus
+        .dispatch(
+            &caller,
+            None,
+            CommandRequest::AgentSoftwareUpgrade {
+                agent_id: "claude-code".into(),
+                binary_name: None,
+                package_manager: None,
+                package_id: None,
+                source_registry: None,
+                expected_version: None,
+                expected_sha256: None,
+                upgrade_args: vec![],
+                target_bin_dir: Some(managed_bin_dir.to_string_lossy().to_string()),
+                wsl_distro: None,
+                config_paths_to_backup: vec![],
+            },
+        )
+        .await;
+    assert!(upg_res.ok, "empty-args upgrade failed: {:?}", upg_res.error);
+    assert_eq!(
+        upg_res.data.unwrap()["verification"]["version_output"],
+        json!("claude 2.2.0-managed")
+    );
+
+    // 3. Uninstall with empty args (`vec![]`)
+    let uninst_res = bus
+        .dispatch(
+            &caller,
+            None,
+            CommandRequest::AgentSoftwareUninstall {
+                agent_id: "claude-code".into(),
+                binary_name: None,
+                package_manager: None,
+                package_id: None,
+                source_registry: None,
+                uninstall_args: vec![],
+                target_bin_dir: Some(managed_bin_dir.to_string_lossy().to_string()),
+                wsl_distro: None,
+                allow_deregister_only: false,
+            },
+        )
+        .await;
+    assert!(uninst_res.ok, "empty-args uninstall failed: {:?}", uninst_res.error);
+    assert!(!managed_bin_dir.join("claude").exists());
+    assert!(ext_claude.is_file(), "external user binary must remain untouched");
+
+    let recorded = fs::read_to_string(&args_log).unwrap();
+    let lines: Vec<&str> = recorded.lines().collect();
+    assert_eq!(
+        lines,
+        vec![
+            "install -g @anthropic-ai/claude-code",
+            "update -g @anthropic-ai/claude-code",
+            "uninstall -g @anthropic-ai/claude-code",
+        ]
+    );
 }

@@ -238,6 +238,9 @@ impl CommandBus {
         if reg.active_workspace_id != PERSONAL_WORKSPACE_ID {
             return Err(scope_error());
         }
+        if dir.to_string_lossy().trim().is_empty() {
+            return Ok(());
+        }
         let absolute = std::path::absolute(dir).map_err(|_| scope_error())?;
         let parent = absolute.ancestors().find(|p| p.exists()).ok_or_else(scope_error)?;
         let target = parent.canonicalize().map_err(|_| scope_error())?
@@ -375,6 +378,28 @@ mod tests {
         bus.save_workspace_partition(PERSONAL_WORKSPACE_ID, &part).unwrap();
         assert!(bus.visible_projects(&ui).unwrap().is_empty());
         assert!(root.join("wpmmcc.json").is_file());
+        drop(bus);
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn check_personal_destination_handles_blank_paths_by_workspace_scope() {
+        let home = std::env::temp_dir().join(format!("fade-dest-{}", Uuid::new_v4()));
+        fs::create_dir_all(&home).unwrap();
+        let bus = CommandBus::new(ProfileConfig::resolve_with_home(&home, Some("dest")));
+
+        assert!(bus.check_personal_destination(Path::new("")).is_ok());
+        assert!(bus.check_personal_destination(Path::new("   ")).is_ok());
+
+        let mut reg = bus.load_fade_registry().unwrap();
+        reg.active_workspace_id = "org_ws_test".into();
+        bus.save_fade_registry(&reg).unwrap();
+
+        let err_empty = bus.check_personal_destination(Path::new("")).unwrap_err();
+        assert_eq!(err_empty.code, ErrorCode::AuthScopeViolation);
+        let err_blank = bus.check_personal_destination(Path::new("   ")).unwrap_err();
+        assert_eq!(err_blank.code, ErrorCode::AuthScopeViolation);
+
         drop(bus);
         let _ = fs::remove_dir_all(home);
     }

@@ -6712,8 +6712,10 @@ impl CommandBus {
                 Ok(json!({
                     "ok": true,
                     "agent_id": clean_id,
+                    "mcp_configured": mcp_configured,
                     "discovery": discovery,
-                    "recommended_spec": spec,
+                    "default_distribution": &spec,
+                    "recommended_spec": &spec,
                     "uninstall_preview": uninstall_preview,
                     "ownership_record": ownership_record,
                     "selected_binary_path": selected_path,
@@ -8175,25 +8177,83 @@ fn resolve_agent_distribution_spec(
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned)
     };
+    let resolved_pm = clean_opt(package_manager).unwrap_or_else(|| def_pm.to_string());
+    let resolved_pkg = clean_opt(package_id).unwrap_or_else(|| {
+        if def_pkg.is_empty() {
+            agent_id.to_string()
+        } else {
+            def_pkg.to_string()
+        }
+    });
+    let (def_install, def_upgrade, def_uninstall) =
+        default_agent_pm_args(&resolved_pm, &resolved_pkg);
     wpmmcc_agent_adapters::software_lifecycle::AgentDistributionSpec {
         agent_id: agent_id.to_string(),
         binary_name: clean_opt(binary_name).unwrap_or(fallback_bin),
-        package_manager: clean_opt(package_manager).unwrap_or_else(|| def_pm.to_string()),
-        package_id: clean_opt(package_id).unwrap_or_else(|| {
-            if def_pkg.is_empty() {
-                agent_id.to_string()
-            } else {
-                def_pkg.to_string()
-            }
-        }),
+        package_manager: resolved_pm,
+        package_id: resolved_pkg,
         source_registry: clean_opt(source_registry).unwrap_or_else(|| def_reg.to_string()),
         expected_version: clean_opt(expected_version),
         expected_sha256: clean_opt(expected_sha256),
-        install_args: install_args.to_vec(),
-        upgrade_args: upgrade_args.to_vec(),
-        uninstall_args: uninstall_args.to_vec(),
+        install_args: if install_args.is_empty() {
+            def_install
+        } else {
+            install_args.to_vec()
+        },
+        upgrade_args: if upgrade_args.is_empty() {
+            def_upgrade
+        } else {
+            upgrade_args.to_vec()
+        },
+        uninstall_args: if uninstall_args.is_empty() {
+            def_uninstall
+        } else {
+            uninstall_args.to_vec()
+        },
         target_bin_dir: clean_opt(target_bin_dir),
         wsl_distro: clean_opt(wsl_distro),
+    }
+}
+
+fn default_agent_pm_args(
+    package_manager: &str,
+    package_id: &str,
+) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let pkg = package_id.trim().to_string();
+    if pkg.is_empty() {
+        return (Vec::new(), Vec::new(), Vec::new());
+    }
+    match package_manager.trim() {
+        "npm" => (
+            vec!["install".into(), "-g".into(), pkg.clone()],
+            vec!["update".into(), "-g".into(), pkg.clone()],
+            vec!["uninstall".into(), "-g".into(), pkg],
+        ),
+        "pnpm" => (
+            vec!["add".into(), "-g".into(), pkg.clone()],
+            vec!["update".into(), "-g".into(), pkg.clone()],
+            vec!["remove".into(), "-g".into(), pkg],
+        ),
+        "cargo" => (
+            vec!["install".into(), pkg.clone()],
+            vec!["install".into(), "--force".into(), pkg.clone()],
+            vec!["uninstall".into(), pkg],
+        ),
+        "brew" => (
+            vec!["install".into(), pkg.clone()],
+            vec!["upgrade".into(), pkg.clone()],
+            vec!["uninstall".into(), pkg],
+        ),
+        "winget" => (
+            vec!["install".into(), "--id".into(), pkg.clone(), "-e".into()],
+            vec!["upgrade".into(), "--id".into(), pkg.clone(), "-e".into()],
+            vec!["uninstall".into(), "--id".into(), pkg, "-e".into()],
+        ),
+        _ => (
+            vec!["install".into(), pkg.clone()],
+            vec!["upgrade".into(), pkg.clone()],
+            vec!["uninstall".into(), pkg],
+        ),
     }
 }
 

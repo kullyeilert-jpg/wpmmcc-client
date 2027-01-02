@@ -1197,6 +1197,92 @@ enum AgentSub {
         #[arg(long = "target-project-dir")]
         target_project_dir: Option<String>,
     },
+    /// Probe Agent CLI software lifecycle plan & ownership discovery (`agent.software.plan`).
+    #[command(name = "software-plan")]
+    SoftwarePlan {
+        #[arg(long = "agent-id")]
+        agent_id: String,
+        #[arg(long = "binary-name")]
+        binary_name: Option<String>,
+        #[arg(long = "selected-binary-path")]
+        selected_binary_path: Option<String>,
+        #[arg(long = "wsl-distro")]
+        wsl_distro: Option<String>,
+    },
+    /// Install an Agent CLI binary via official package manager with post-verify (`agent.software.install`).
+    #[command(name = "software-install")]
+    SoftwareInstall {
+        #[arg(long = "agent-id")]
+        agent_id: String,
+        #[arg(long = "binary-name")]
+        binary_name: Option<String>,
+        #[arg(long = "package-manager")]
+        package_manager: Option<String>,
+        #[arg(long = "package-id")]
+        package_id: Option<String>,
+        #[arg(long = "source-registry")]
+        source_registry: Option<String>,
+        #[arg(long = "expected-version")]
+        expected_version: Option<String>,
+        #[arg(long = "expected-sha256")]
+        expected_sha256: Option<String>,
+        #[arg(long = "install-arg")]
+        install_args: Vec<String>,
+        #[arg(long = "target-bin-dir")]
+        target_bin_dir: Option<String>,
+        #[arg(long = "wsl-distro")]
+        wsl_distro: Option<String>,
+        #[arg(long = "selected-binary-path")]
+        selected_binary_path: Option<String>,
+    },
+    /// Upgrade a managed Agent CLI binary with config backup & rollback (`agent.software.upgrade`).
+    #[command(name = "software-upgrade")]
+    SoftwareUpgrade {
+        #[arg(long = "agent-id")]
+        agent_id: String,
+        #[arg(long = "binary-name")]
+        binary_name: Option<String>,
+        #[arg(long = "package-manager")]
+        package_manager: Option<String>,
+        #[arg(long = "package-id")]
+        package_id: Option<String>,
+        #[arg(long = "source-registry")]
+        source_registry: Option<String>,
+        #[arg(long = "expected-version")]
+        expected_version: Option<String>,
+        #[arg(long = "expected-sha256")]
+        expected_sha256: Option<String>,
+        #[arg(long = "upgrade-arg")]
+        upgrade_args: Vec<String>,
+        #[arg(long = "target-bin-dir")]
+        target_bin_dir: Option<String>,
+        #[arg(long = "wsl-distro")]
+        wsl_distro: Option<String>,
+        #[arg(long = "config-backup-path")]
+        config_paths_to_backup: Vec<String>,
+    },
+    /// Uninstall a wpmmcc-managed Agent CLI binary (external software preserved) (`agent.software.uninstall`).
+    #[command(name = "software-uninstall")]
+    SoftwareUninstall {
+        #[arg(long = "agent-id")]
+        agent_id: String,
+        #[arg(long = "binary-name")]
+        binary_name: Option<String>,
+        #[arg(long = "package-manager")]
+        package_manager: Option<String>,
+        #[arg(long = "package-id")]
+        package_id: Option<String>,
+        #[arg(long = "source-registry")]
+        source_registry: Option<String>,
+        #[arg(long = "uninstall-arg")]
+        uninstall_args: Vec<String>,
+        #[arg(long = "target-bin-dir")]
+        target_bin_dir: Option<String>,
+        #[arg(long = "wsl-distro")]
+        wsl_distro: Option<String>,
+        #[arg(long = "allow-deregister-only", default_value_t = false)]
+        allow_deregister_only: bool,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -2183,6 +2269,54 @@ enum ContainerSub {
     ImagesPrune {
         #[arg(long, default_value_t = false)]
         execute: bool,
+    },
+    /// Run OCI image preflight check (platform, disk, auth, 429 retry, digest) (`container.image.preflight`).
+    #[command(name = "image-preflight")]
+    ImagePreflight {
+        #[arg(long = "image")]
+        image_ref: String,
+        #[arg(long)]
+        platform: Option<String>,
+        #[arg(long = "expected-digest")]
+        expected_digest: Option<String>,
+        #[arg(long = "registry-base-url")]
+        registry_base_url: Option<String>,
+        #[arg(long = "registry-username")]
+        registry_username: Option<String>,
+        #[arg(long = "registry-secret")]
+        registry_secret: Option<String>,
+    },
+    /// Pull an OCI image with preflight, progress, digest check & ephemeral auth (`container.image.pull`).
+    #[command(name = "image-pull")]
+    ImagePull {
+        #[arg(long = "image")]
+        image_ref: String,
+        #[arg(long)]
+        platform: Option<String>,
+        #[arg(long = "expected-digest")]
+        expected_digest: Option<String>,
+        #[arg(long = "registry-base-url")]
+        registry_base_url: Option<String>,
+        #[arg(long = "registry-username")]
+        registry_username: Option<String>,
+        #[arg(long = "registry-secret")]
+        registry_secret: Option<String>,
+        #[arg(long = "skip-preflight", default_value_t = false)]
+        skip_preflight: bool,
+    },
+    /// Query status of a managed container image pull (`container.image.pull.status`).
+    #[command(name = "image-pull-status")]
+    ImagePullStatus {
+        #[arg(long = "operation-id")]
+        operation_id: Option<String>,
+        #[arg(long = "image")]
+        image_ref: Option<String>,
+    },
+    /// Cancel an active container image pull operation (`container.image.pull.cancel`).
+    #[command(name = "image-pull-cancel")]
+    ImagePullCancel {
+        #[arg(long = "operation-id")]
+        operation_id: String,
     },
     /// Preview synthesized workspace.toml, Compose v2, .env.prod.example, and OS advisories.
     Synthesize {
@@ -4054,6 +4188,88 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
                 target_kind,
                 project_dir: target_project_dir,
             },
+            AgentSub::SoftwarePlan {
+                agent_id,
+                binary_name,
+                selected_binary_path,
+                wsl_distro,
+            } => CommandRequest::AgentSoftwarePlan {
+                agent_id,
+                binary_name,
+                selected_binary_path,
+                wsl_distro,
+            },
+            AgentSub::SoftwareInstall {
+                agent_id,
+                binary_name,
+                package_manager,
+                package_id,
+                source_registry,
+                expected_version,
+                expected_sha256,
+                install_args,
+                target_bin_dir,
+                wsl_distro,
+                selected_binary_path,
+            } => CommandRequest::AgentSoftwareInstall {
+                agent_id,
+                binary_name,
+                package_manager,
+                package_id,
+                source_registry,
+                expected_version,
+                expected_sha256,
+                install_args,
+                target_bin_dir,
+                wsl_distro,
+                selected_binary_path,
+            },
+            AgentSub::SoftwareUpgrade {
+                agent_id,
+                binary_name,
+                package_manager,
+                package_id,
+                source_registry,
+                expected_version,
+                expected_sha256,
+                upgrade_args,
+                target_bin_dir,
+                wsl_distro,
+                config_paths_to_backup,
+            } => CommandRequest::AgentSoftwareUpgrade {
+                agent_id,
+                binary_name,
+                package_manager,
+                package_id,
+                source_registry,
+                expected_version,
+                expected_sha256,
+                upgrade_args,
+                target_bin_dir,
+                wsl_distro,
+                config_paths_to_backup,
+            },
+            AgentSub::SoftwareUninstall {
+                agent_id,
+                binary_name,
+                package_manager,
+                package_id,
+                source_registry,
+                uninstall_args,
+                target_bin_dir,
+                wsl_distro,
+                allow_deregister_only,
+            } => CommandRequest::AgentSoftwareUninstall {
+                agent_id,
+                binary_name,
+                package_manager,
+                package_id,
+                source_registry,
+                uninstall_args,
+                target_bin_dir,
+                wsl_distro,
+                allow_deregister_only,
+            },
         },
         Commands::Operation { action } => match action {
             OperationSub::Get { operation_id } => CommandRequest::ManageOperation {
@@ -4922,6 +5138,48 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
             ContainerSub::ImagesList => CommandRequest::ContainerImagesList,
             ContainerSub::ImagesPrune { execute } => {
                 CommandRequest::ContainerImagesPrune { execute }
+            }
+            ContainerSub::ImagePreflight {
+                image_ref,
+                platform,
+                expected_digest,
+                registry_base_url,
+                registry_username,
+                registry_secret,
+            } => CommandRequest::ContainerImagePreflight {
+                image_ref,
+                platform,
+                expected_digest,
+                registry_base_url,
+                registry_username,
+                registry_secret,
+            },
+            ContainerSub::ImagePull {
+                image_ref,
+                platform,
+                expected_digest,
+                registry_base_url,
+                registry_username,
+                registry_secret,
+                skip_preflight,
+            } => CommandRequest::ContainerImagePull {
+                image_ref,
+                platform,
+                expected_digest,
+                registry_base_url,
+                registry_username,
+                registry_secret,
+                skip_preflight,
+            },
+            ContainerSub::ImagePullStatus {
+                operation_id,
+                image_ref,
+            } => CommandRequest::ContainerImagePullStatus {
+                operation_id,
+                image_ref,
+            },
+            ContainerSub::ImagePullCancel { operation_id } => {
+                CommandRequest::ContainerImagePullCancel { operation_id }
             }
             ContainerSub::Synthesize {
                 name,
@@ -9364,5 +9622,149 @@ mod tests {
                 desc.supported_surfaces
             );
         }
+    }
+
+    #[test]
+    fn b5_cli_container_image_and_agent_software_subcommands_parse_cleanly() {
+        let pf = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "container",
+            "image-preflight",
+            "--image",
+            "node:20-alpine",
+            "--platform",
+            "linux/amd64",
+            "--expected-digest",
+            "sha256:abc",
+        ])
+        .unwrap();
+        assert!(matches!(
+            build_command_request(pf.command).unwrap(),
+            CommandRequest::ContainerImagePreflight {
+                ref image_ref,
+                platform: Some(ref p),
+                expected_digest: Some(ref d),
+                ..
+            } if image_ref == "node:20-alpine" && p == "linux/amd64" && d == "sha256:abc"
+        ));
+
+        let pull = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "container",
+            "image-pull",
+            "--image",
+            "node:20-alpine",
+            "--skip-preflight",
+        ])
+        .unwrap();
+        assert!(matches!(
+            build_command_request(pull.command).unwrap(),
+            CommandRequest::ContainerImagePull {
+                ref image_ref,
+                skip_preflight: true,
+                ..
+            } if image_ref == "node:20-alpine"
+        ));
+
+        let pull_st = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "container",
+            "image-pull-status",
+            "--image",
+            "node:20-alpine",
+        ])
+        .unwrap();
+        assert!(matches!(
+            build_command_request(pull_st.command).unwrap(),
+            CommandRequest::ContainerImagePullStatus {
+                image_ref: Some(ref img),
+                ..
+            } if img == "node:20-alpine"
+        ));
+
+        let pull_cancel = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "container",
+            "image-pull-cancel",
+            "--operation-id",
+            "op_123",
+        ])
+        .unwrap();
+        assert!(matches!(
+            build_command_request(pull_cancel.command).unwrap(),
+            CommandRequest::ContainerImagePullCancel { ref operation_id } if operation_id == "op_123"
+        ));
+
+        let sw_plan = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "agents",
+            "software-plan",
+            "--agent-id",
+            "claude-code",
+        ])
+        .unwrap();
+        assert!(matches!(
+            build_command_request(sw_plan.command).unwrap(),
+            CommandRequest::AgentSoftwarePlan { ref agent_id, .. } if agent_id == "claude-code"
+        ));
+
+        let sw_inst = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "agents",
+            "software-install",
+            "--agent-id",
+            "claude-code",
+            "--package-manager",
+            "npm",
+            "--target-bin-dir",
+            "/tmp/bin",
+        ])
+        .unwrap();
+        assert!(matches!(
+            build_command_request(sw_inst.command).unwrap(),
+            CommandRequest::AgentSoftwareInstall {
+                ref agent_id,
+                package_manager: Some(ref pm),
+                target_bin_dir: Some(ref dir),
+                ..
+            } if agent_id == "claude-code" && pm == "npm" && dir == "/tmp/bin"
+        ));
+
+        let sw_upg = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "agents",
+            "software-upgrade",
+            "--agent-id",
+            "claude-code",
+            "--config-backup-path",
+            "/tmp/claude.json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            build_command_request(sw_upg.command).unwrap(),
+            CommandRequest::AgentSoftwareUpgrade {
+                ref agent_id,
+                ref config_paths_to_backup,
+                ..
+            } if agent_id == "claude-code" && config_paths_to_backup == &vec!["/tmp/claude.json".to_string()]
+        ));
+
+        let sw_uninst = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "agents",
+            "software-uninstall",
+            "--agent-id",
+            "claude-code",
+            "--allow-deregister-only",
+        ])
+        .unwrap();
+        assert!(matches!(
+            build_command_request(sw_uninst.command).unwrap(),
+            CommandRequest::AgentSoftwareUninstall {
+                ref agent_id,
+                allow_deregister_only: true,
+                ..
+            } if agent_id == "claude-code"
+        ));
     }
 }
