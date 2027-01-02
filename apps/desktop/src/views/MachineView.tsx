@@ -108,6 +108,103 @@ export default function MachineView({
   const [orphanBusy, setOrphanBusy] = useState(false);
   const [orphanMsg, setOrphanMsg] = useState<string | null>(null);
 
+  // REQ-38: Managed Image Preflight & Cancellable Pull state
+  const [pullImageRef, setPullImageRef] = useState("node:20-alpine");
+  const [pullPlatform, setPullPlatform] = useState("linux/amd64");
+  const [pullExpectedDigest, setPullExpectedDigest] = useState("");
+  const [pullRegistryUrl, setPullRegistryUrl] = useState("");
+  const [pullUsername, setPullUsername] = useState("");
+  const [pullSecret, setPullSecret] = useState("");
+  const [pullPreflightBusy, setPullPreflightBusy] = useState(false);
+  const [pullPreflightReport, setPullPreflightReport] = useState<{
+    ok: boolean;
+    failure_reason?: string | null;
+    resolved_platform?: string;
+    available_platforms?: string[];
+    available_disk_bytes?: number;
+    resolved_digest?: string | null;
+  } | null>(null);
+  const [pullBusy, setPullBusy] = useState(false);
+  const [pullStatusMsg, setPullStatusMsg] = useState<string | null>(null);
+  const [pullVerifiedDigest, setPullVerifiedDigest] = useState<string | null>(null);
+  const [pullError, setPullError] = useState<string | null>(null);
+
+  const handleImagePreflight = async () => {
+    const cleanRef = pullImageRef.trim();
+    if (!cleanRef) return;
+    setPullPreflightBusy(true);
+    setPullError(null);
+    try {
+      const res = await dispatch(null, {
+        command: "container_image_preflight",
+        params: {
+          image_ref: cleanRef,
+          platform: pullPlatform.trim() || null,
+          expected_digest: pullExpectedDigest.trim() || null,
+          registry_base_url: pullRegistryUrl.trim() || null,
+          registry_username: pullUsername.trim() || null,
+          registry_secret: pullSecret || null,
+        },
+      });
+      if (res.ok && res.data && typeof res.data === "object") {
+        setPullPreflightReport(res.data as typeof pullPreflightReport);
+      } else {
+        setPullPreflightReport(null);
+        setPullError(res.error?.message ?? t("machineImagesEngineOffline"));
+      }
+    } finally {
+      setPullPreflightBusy(false);
+    }
+  };
+
+  const handleImagePull = async () => {
+    const cleanRef = pullImageRef.trim();
+    if (!cleanRef) return;
+    setPullBusy(true);
+    setPullError(null);
+    setPullVerifiedDigest(null);
+    setPullStatusMsg("pulling");
+    const secretSnapshot = pullSecret;
+    try {
+      const res = await dispatch(null, {
+        command: "container_image_pull",
+        params: {
+          image_ref: cleanRef,
+          platform: pullPlatform.trim() || null,
+          expected_digest: pullExpectedDigest.trim() || null,
+          registry_base_url: pullRegistryUrl.trim() || null,
+          registry_username: pullUsername.trim() || null,
+          registry_secret: secretSnapshot || null,
+          skip_preflight: false,
+        },
+      });
+      if (res.ok && res.data && typeof res.data === "object") {
+        const d = res.data as { status?: string; verified_digest?: string | null };
+        setPullStatusMsg(d.status ?? "completed");
+        setPullVerifiedDigest(d.verified_digest ?? null);
+        setPullSecret("");
+        await loadImages();
+      } else {
+        setPullStatusMsg("failed");
+        setPullError(res.error?.message ?? t("machineImagesEngineOffline"));
+      }
+    } finally {
+      setPullBusy(false);
+    }
+  };
+
+  const handleImagePullCancel = async () => {
+    const cleanRef = pullImageRef.trim();
+    if (!cleanRef) return;
+    const res = await dispatch(null, {
+      command: "container_image_pull_cancel",
+      params: { operation_id: cleanRef },
+    });
+    if (res.ok) {
+      setPullStatusMsg("cancelled");
+    }
+  };
+
   const loadImages = async () => {
     setImagesLoading(true);
     setPruneError(null);
@@ -680,6 +777,162 @@ export default function MachineView({
               {pruneError && (
                 <div className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-rose-900">
                   {pruneError}
+                </div>
+              )}
+            </div>
+          </Panel>
+
+          <Panel data-testid="machine-image-pull-panel">
+            <PanelHeader
+              title={t("machinePullTitle")}
+              desc={t("machinePullDesc")}
+              action={
+                pullStatusMsg ? (
+                  <Badge tone={pullVerifiedDigest ? "good" : pullError ? "warn" : "neutral"}>
+                    {t("machinePullStatusLabel", { status: pullStatusMsg })}
+                  </Badge>
+                ) : undefined
+              }
+            />
+            <div className="p-4 space-y-3 text-xs">
+              <div className="grid gap-3 md:grid-cols-2">
+                <label className="space-y-1">
+                  <span className="font-medium text-slate-700">{t("machinePullImageLabel")}</span>
+                  <input
+                    data-testid="machine-pull-image-input"
+                    value={pullImageRef}
+                    onChange={(e) => setPullImageRef(e.target.value)}
+                    placeholder={t("machinePullImagePlaceholder")}
+                    className="w-full rounded-lg border border-slate-200 px-3 py-1.5 font-mono text-xs"
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span className="font-medium text-slate-700">{t("machinePullPlatformLabel")}</span>
+                  <input
+                    data-testid="machine-pull-platform-input"
+                    value={pullPlatform}
+                    onChange={(e) => setPullPlatform(e.target.value)}
+                    className="w-full rounded-lg border border-slate-200 px-3 py-1.5 font-mono text-xs"
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span className="font-medium text-slate-700">{t("machinePullDigestLabel")}</span>
+                  <input
+                    data-testid="machine-pull-digest-input"
+                    value={pullExpectedDigest}
+                    onChange={(e) => setPullExpectedDigest(e.target.value)}
+                    placeholder={t("machinePullDigestPlaceholder")}
+                    className="w-full rounded-lg border border-slate-200 px-3 py-1.5 font-mono text-xs"
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span className="font-medium text-slate-700">{t("machinePullRegistryUrlLabel")}</span>
+                  <input
+                    data-testid="machine-pull-registry-input"
+                    value={pullRegistryUrl}
+                    onChange={(e) => setPullRegistryUrl(e.target.value)}
+                    placeholder={t("machinePullRegistryUrlPlaceholder")}
+                    className="w-full rounded-lg border border-slate-200 px-3 py-1.5 font-mono text-xs"
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span className="font-medium text-slate-700">{t("machinePullUsernameLabel")}</span>
+                  <input
+                    data-testid="machine-pull-username-input"
+                    value={pullUsername}
+                    onChange={(e) => setPullUsername(e.target.value)}
+                    className="w-full rounded-lg border border-slate-200 px-3 py-1.5 font-mono text-xs"
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span className="font-medium text-slate-700">{t("machinePullSecretLabel")}</span>
+                  <input
+                    data-testid="machine-pull-secret-input"
+                    type="password"
+                    value={pullSecret}
+                    onChange={(e) => setPullSecret(e.target.value)}
+                    className="w-full rounded-lg border border-slate-200 px-3 py-1.5 font-mono text-xs"
+                  />
+                </label>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  data-testid="machine-pull-preflight-btn"
+                  disabled={pullPreflightBusy || pullBusy || !pullImageRef.trim()}
+                  onClick={() => void handleImagePreflight()}
+                >
+                  <span>{t("machinePullPreflightBtn")}</span>
+                </Button>
+                <Button
+                  size="sm"
+                  variant="primary"
+                  data-testid="machine-pull-start-btn"
+                  disabled={pullBusy || !pullImageRef.trim()}
+                  onClick={() => void handleImagePull()}
+                >
+                  <span>{t("machinePullStartBtn")}</span>
+                </Button>
+                {pullBusy && (
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    data-testid="machine-pull-cancel-btn"
+                    onClick={() => void handleImagePullCancel()}
+                  >
+                    <Square className="h-3 w-3" />
+                    <span>{t("machinePullCancelBtn")}</span>
+                  </Button>
+                )}
+              </div>
+              {pullPreflightReport && (
+                <div
+                  data-testid="machine-pull-preflight-result"
+                  className={`rounded-lg border px-3 py-2 space-y-1 ${
+                    pullPreflightReport.ok
+                      ? "border-emerald-200 bg-emerald-50 text-emerald-900"
+                      : "border-rose-200 bg-rose-50 text-rose-900"
+                  }`}
+                >
+                  <div className="font-medium">
+                    {pullPreflightReport.ok
+                      ? t("machinePullPreflightOk")
+                      : t("machinePullPreflightFail", {
+                          reason: pullPreflightReport.failure_reason ?? "",
+                        })}
+                  </div>
+                  {pullPreflightReport.resolved_platform && (
+                    <div className="font-mono text-[11px]">
+                      {t("machinePullPlatformAvail", {
+                        platform: pullPreflightReport.resolved_platform,
+                        available: (pullPreflightReport.available_platforms ?? []).join(", ") || "-",
+                      })}
+                    </div>
+                  )}
+                  {pullPreflightReport.available_disk_bytes != null && (
+                    <div className="font-mono text-[11px]">
+                      {t("machinePullDiskAvail", {
+                        avail: formatImageBytesHuman(pullPreflightReport.available_disk_bytes),
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
+              {pullVerifiedDigest && (
+                <div
+                  data-testid="machine-pull-verified-banner"
+                  className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 font-mono text-emerald-900"
+                >
+                  {t("machinePullResultVerified", { digest: pullVerifiedDigest })}
+                </div>
+              )}
+              {pullError && (
+                <div
+                  data-testid="machine-pull-error-banner"
+                  className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-rose-900"
+                >
+                  {pullError}
                 </div>
               )}
             </div>

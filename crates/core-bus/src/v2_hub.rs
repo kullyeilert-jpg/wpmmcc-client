@@ -3262,6 +3262,10 @@ impl CommandBus {
                 | CommandRequest::AgentSessionList { .. }
                 | CommandRequest::AgentSessionCleanup { .. }
                 | CommandRequest::AgentOpenPath { .. }
+                | CommandRequest::AgentSoftwarePlan { .. }
+                | CommandRequest::AgentSoftwareInstall { .. }
+                | CommandRequest::AgentSoftwareUpgrade { .. }
+                | CommandRequest::AgentSoftwareUninstall { .. }
                 | CommandRequest::IntegrationsGet
                 | CommandRequest::IntegrationsSave { .. }
                 | CommandRequest::TunnelRouteBind { .. }
@@ -6620,6 +6624,307 @@ impl CommandBus {
                     "opened": opened,
                 }))
             }
+            CommandRequest::AgentSoftwarePlan {
+                agent_id,
+                binary_name,
+                selected_binary_path,
+                wsl_distro,
+            } => {
+                let clean_id = agent_id.trim();
+                if clean_id.is_empty() {
+                    return Err(bad_req("agent_id 不能为空"));
+                }
+                let home_dir = self.resolve_agent_home_dir();
+                let ledger_path = self.profile.data_dir.join("agent-software-ledger.json");
+                let adapters_override = self.profile.resolve_registry_asset("agent-adapters.json");
+                let override_opt = adapters_override
+                    .is_file()
+                    .then_some(adapters_override.as_path());
+                let mcp_bin = self.resolve_effective_mcp_bin();
+                let inv = wpmmcc_agent_adapters::v11_manager::list_agent_inventory(
+                    &home_dir,
+                    project_dir,
+                    &mcp_bin,
+                    override_opt,
+                );
+                let inv_item = inv.iter().find(|item| item.id == clean_id);
+                let mcp_configured = inv_item.is_some_and(|i| i.status == "ready");
+                let spec = resolve_agent_distribution_spec(
+                    clean_id,
+                    binary_name.as_deref(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    &[],
+                    &[],
+                    &[],
+                    None,
+                    wsl_distro.as_deref(),
+                    override_opt,
+                );
+                let env_overrides = self.build_agent_software_env();
+                let extra_dirs = self.extra_bin_dirs();
+                let wsl_entries = wsl_distro
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|d| {
+                        vec![wpmmcc_agent_adapters::software_lifecycle::WslBoundaryEntry {
+                            distro_name: d.to_string(),
+                            binary_path: format!("/usr/local/bin/{}", spec.binary_name),
+                            isolated_from_windows_host: true,
+                        }]
+                    })
+                    .unwrap_or_default();
+                let discovery = wpmmcc_agent_adapters::software_lifecycle::discover_agent_software(
+                    clean_id,
+                    &spec.binary_name,
+                    &home_dir,
+                    &ledger_path,
+                    mcp_configured,
+                    &env_overrides,
+                    &extra_dirs,
+                    wsl_entries,
+                );
+                let uninstall_preview =
+                    wpmmcc_agent_adapters::software_lifecycle::preview_agent_software_uninstall(
+                        clean_id,
+                        &ledger_path,
+                    );
+                let ledger = wpmmcc_agent_adapters::software_lifecycle::AgentOwnershipLedger::load(
+                    &ledger_path,
+                );
+                let ownership_record = ledger.records.get(clean_id).cloned();
+                let selected_path = selected_binary_path
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .or_else(|| {
+                        if discovery.installations.len() == 1 {
+                            Some(discovery.installations[0].path.clone())
+                        } else {
+                            None
+                        }
+                    });
+                Ok(json!({
+                    "ok": true,
+                    "agent_id": clean_id,
+                    "discovery": discovery,
+                    "recommended_spec": spec,
+                    "uninstall_preview": uninstall_preview,
+                    "ownership_record": ownership_record,
+                    "selected_binary_path": selected_path,
+                }))
+            }
+            CommandRequest::AgentSoftwareInstall {
+                agent_id,
+                binary_name,
+                package_manager,
+                package_id,
+                source_registry,
+                expected_version,
+                expected_sha256,
+                install_args,
+                target_bin_dir,
+                wsl_distro,
+                selected_binary_path,
+            } => {
+                let clean_id = agent_id.trim();
+                if clean_id.is_empty() {
+                    return Err(bad_req("agent_id 不能为空"));
+                }
+                let home_dir = self.resolve_agent_home_dir();
+                let ledger_path = self.profile.data_dir.join("agent-software-ledger.json");
+                let adapters_override = self.profile.resolve_registry_asset("agent-adapters.json");
+                let override_opt = adapters_override
+                    .is_file()
+                    .then_some(adapters_override.as_path());
+                let spec = resolve_agent_distribution_spec(
+                    clean_id,
+                    binary_name.as_deref(),
+                    package_manager.as_deref(),
+                    package_id.as_deref(),
+                    source_registry.as_deref(),
+                    expected_version.as_deref(),
+                    expected_sha256.as_deref(),
+                    install_args,
+                    &[],
+                    &[],
+                    target_bin_dir.as_deref(),
+                    wsl_distro.as_deref(),
+                    override_opt,
+                );
+                validate_official_agent_distribution_spec(&spec)?;
+                let env_overrides = self.build_agent_software_env();
+                if selected_binary_path
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_none()
+                    && spec.target_bin_dir.is_none()
+                {
+                    let extra_dirs = self.extra_bin_dirs();
+                    let disc = wpmmcc_agent_adapters::software_lifecycle::discover_agent_software(
+                        clean_id,
+                        &spec.binary_name,
+                        &home_dir,
+                        &ledger_path,
+                        false,
+                        &env_overrides,
+                        &extra_dirs,
+                        vec![],
+                    );
+                    if disc.requires_user_disambiguation {
+                        return Err(bad_req(format!(
+                            "检测到 `{clean_id}` 存在多个可执行安装路径，请先选择要管理的 `selected_binary_path` 或指定 `target_bin_dir`"
+                        )));
+                    }
+                }
+                let res = wpmmcc_agent_adapters::software_lifecycle::install_agent_software(
+                    &spec,
+                    &home_dir,
+                    &ledger_path,
+                    &env_overrides,
+                );
+                if !res.ok {
+                    return Err(CommandError {
+                        code: ErrorCode::EnvUnavailable,
+                        message: res
+                            .error
+                            .unwrap_or_else(|| format!("安装 `{clean_id}` 失败 ({})", res.status)),
+                        hint: "请检查官方包管理器可用性、来源参数及装后验证日志后重试。".to_string(),
+                        retryable: true,
+                        trace_id: None,
+                    });
+                }
+                Ok(serde_json::to_value(&res).unwrap_or_else(|_| json!({ "ok": true })))
+            }
+            CommandRequest::AgentSoftwareUpgrade {
+                agent_id,
+                binary_name,
+                package_manager,
+                package_id,
+                source_registry,
+                expected_version,
+                expected_sha256,
+                upgrade_args,
+                target_bin_dir,
+                wsl_distro,
+                config_paths_to_backup,
+            } => {
+                let clean_id = agent_id.trim();
+                if clean_id.is_empty() {
+                    return Err(bad_req("agent_id 不能为空"));
+                }
+                let home_dir = self.resolve_agent_home_dir();
+                let ledger_path = self.profile.data_dir.join("agent-software-ledger.json");
+                let backups_root = self.profile.data_dir.join("backups").join("agent-upgrades");
+                let adapters_override = self.profile.resolve_registry_asset("agent-adapters.json");
+                let override_opt = adapters_override
+                    .is_file()
+                    .then_some(adapters_override.as_path());
+                let spec = resolve_agent_distribution_spec(
+                    clean_id,
+                    binary_name.as_deref(),
+                    package_manager.as_deref(),
+                    package_id.as_deref(),
+                    source_registry.as_deref(),
+                    expected_version.as_deref(),
+                    expected_sha256.as_deref(),
+                    &[],
+                    upgrade_args,
+                    &[],
+                    target_bin_dir.as_deref(),
+                    wsl_distro.as_deref(),
+                    override_opt,
+                );
+                validate_official_agent_distribution_spec(&spec)?;
+                let env_overrides = self.build_agent_software_env();
+                let backup_paths = collect_agent_config_backup_paths(
+                    clean_id,
+                    &home_dir,
+                    config_paths_to_backup,
+                    override_opt,
+                );
+                let res = wpmmcc_agent_adapters::software_lifecycle::upgrade_agent_software(
+                    &spec,
+                    &home_dir,
+                    &backup_paths,
+                    &backups_root,
+                    &ledger_path,
+                    &env_overrides,
+                );
+                if !res.ok {
+                    return Err(CommandError {
+                        code: ErrorCode::EnvUnavailable,
+                        message: res
+                            .error
+                            .unwrap_or_else(|| format!("升级 `{clean_id}` 失败 ({})", res.status)),
+                        hint: "升级失败时已恢复升级前配置备份，请核对包管理器与版本验证结果后重试。".to_string(),
+                        retryable: true,
+                        trace_id: None,
+                    });
+                }
+                Ok(serde_json::to_value(&res).unwrap_or_else(|_| json!({ "ok": true })))
+            }
+            CommandRequest::AgentSoftwareUninstall {
+                agent_id,
+                binary_name,
+                package_manager,
+                package_id,
+                source_registry,
+                uninstall_args,
+                target_bin_dir,
+                wsl_distro,
+                allow_deregister_only,
+            } => {
+                let clean_id = agent_id.trim();
+                if clean_id.is_empty() {
+                    return Err(bad_req("agent_id 不能为空"));
+                }
+                let home_dir = self.resolve_agent_home_dir();
+                let ledger_path = self.profile.data_dir.join("agent-software-ledger.json");
+                let adapters_override = self.profile.resolve_registry_asset("agent-adapters.json");
+                let override_opt = adapters_override
+                    .is_file()
+                    .then_some(adapters_override.as_path());
+                let spec = resolve_agent_distribution_spec(
+                    clean_id,
+                    binary_name.as_deref(),
+                    package_manager.as_deref(),
+                    package_id.as_deref(),
+                    source_registry.as_deref(),
+                    None,
+                    None,
+                    &[],
+                    &[],
+                    uninstall_args,
+                    target_bin_dir.as_deref(),
+                    wsl_distro.as_deref(),
+                    override_opt,
+                );
+                let env_overrides = self.build_agent_software_env();
+                let res = wpmmcc_agent_adapters::software_lifecycle::execute_agent_software_uninstall(
+                    &spec,
+                    &home_dir,
+                    &ledger_path,
+                    &env_overrides,
+                    *allow_deregister_only,
+                );
+                if !res.ok {
+                    return Err(CommandError {
+                        code: ErrorCode::GuardrailReadOnlyAsset,
+                        message: res.message,
+                        hint: "仅允许卸载由本产品安装登记且校验一致的实体；外部用户软件请改用仅解除登记。".to_string(),
+                        retryable: false,
+                        trace_id: None,
+                    });
+                }
+                Ok(serde_json::to_value(&res).unwrap_or_else(|_| json!({ "ok": true })))
+            }
 
             CommandRequest::IntegrationsGet => {
                 let view = self.load_integrations_view_only(&integrations_file)?;
@@ -7758,6 +8063,209 @@ impl CommandBus {
         Self::write_scrubbed_integrations_file(path, &store)?;
         Ok(store.view)
     }
+
+    fn build_agent_software_env(&self) -> BTreeMap<String, String> {
+        let mut env_overrides = BTreeMap::new();
+        let mut path_parts: Vec<PathBuf> = self
+            .extra_bin_dirs()
+            .into_iter()
+            .filter(|dir| dir.is_dir())
+            .collect();
+        if let Some(existing_path) = std::env::var_os("PATH") {
+            path_parts.extend(std::env::split_paths(&existing_path));
+        }
+        if let Ok(joined) = std::env::join_paths(path_parts) {
+            env_overrides.insert("PATH".to_string(), joined.to_string_lossy().to_string());
+        }
+        env_overrides
+    }
+}
+
+fn default_agent_distribution_tuple(
+    agent_id: &str,
+) -> (&'static str, &'static str, &'static str, &'static str) {
+    match agent_id {
+        "claude-code" => (
+            "claude",
+            "npm",
+            "@anthropic-ai/claude-code",
+            "https://registry.npmjs.org",
+        ),
+        "codex" => (
+            "codex",
+            "npm",
+            "@openai/codex",
+            "https://registry.npmjs.org",
+        ),
+        "gemini-cli" => (
+            "gemini",
+            "npm",
+            "@google/gemini-cli",
+            "https://registry.npmjs.org",
+        ),
+        "opencode" => (
+            "opencode",
+            "npm",
+            "opencode-ai",
+            "https://registry.npmjs.org",
+        ),
+        "aider" => (
+            "aider",
+            "official_installer",
+            "aider-chat",
+            "https://aider.chat",
+        ),
+        "goose" => (
+            "goose",
+            "brew",
+            "block/tap/goose",
+            "https://formulae.brew.sh",
+        ),
+        "qwen-code" => (
+            "qwen",
+            "npm",
+            "@qwen-code/qwen-code",
+            "https://registry.npmjs.org",
+        ),
+        _ => ("", "npm", "", "https://registry.npmjs.org"),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_agent_distribution_spec(
+    agent_id: &str,
+    binary_name: Option<&str>,
+    package_manager: Option<&str>,
+    package_id: Option<&str>,
+    source_registry: Option<&str>,
+    expected_version: Option<&str>,
+    expected_sha256: Option<&str>,
+    install_args: &[String],
+    upgrade_args: &[String],
+    uninstall_args: &[String],
+    target_bin_dir: Option<&str>,
+    wsl_distro: Option<&str>,
+    adapters_override: Option<&Path>,
+) -> wpmmcc_agent_adapters::software_lifecycle::AgentDistributionSpec {
+    let (def_bin, def_pm, def_pkg, def_reg) = default_agent_distribution_tuple(agent_id);
+    let mut fallback_bin = def_bin.to_string();
+    if fallback_bin.is_empty() {
+        let fallback_home = PathBuf::from(".");
+        let inv = wpmmcc_agent_adapters::v11_manager::list_agent_inventory(
+            &fallback_home,
+            None,
+            Path::new("wpmmcc-dev-mcp"),
+            adapters_override,
+        );
+        if let Some(item) = inv.into_iter().find(|e| e.id == agent_id)
+            && let Some(bin_name) = item
+                .binary_path
+                .as_deref()
+                .and_then(|p| Path::new(p).file_name())
+                .and_then(|n| n.to_str())
+        {
+            fallback_bin = bin_name.to_string();
+        }
+    }
+    if fallback_bin.is_empty() {
+        fallback_bin = agent_id.to_string();
+    }
+    let clean_opt = |v: Option<&str>| -> Option<String> {
+        v.map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+    };
+    wpmmcc_agent_adapters::software_lifecycle::AgentDistributionSpec {
+        agent_id: agent_id.to_string(),
+        binary_name: clean_opt(binary_name).unwrap_or(fallback_bin),
+        package_manager: clean_opt(package_manager).unwrap_or_else(|| def_pm.to_string()),
+        package_id: clean_opt(package_id).unwrap_or_else(|| {
+            if def_pkg.is_empty() {
+                agent_id.to_string()
+            } else {
+                def_pkg.to_string()
+            }
+        }),
+        source_registry: clean_opt(source_registry).unwrap_or_else(|| def_reg.to_string()),
+        expected_version: clean_opt(expected_version),
+        expected_sha256: clean_opt(expected_sha256),
+        install_args: install_args.to_vec(),
+        upgrade_args: upgrade_args.to_vec(),
+        uninstall_args: uninstall_args.to_vec(),
+        target_bin_dir: clean_opt(target_bin_dir),
+        wsl_distro: clean_opt(wsl_distro),
+    }
+}
+
+fn validate_official_agent_distribution_spec(
+    spec: &wpmmcc_agent_adapters::software_lifecycle::AgentDistributionSpec,
+) -> Result<(), CommandError> {
+    let allowed_pm = matches!(
+        spec.package_manager.as_str(),
+        "npm" | "pnpm" | "brew" | "cargo" | "winget" | "official_installer"
+    );
+    if !allowed_pm {
+        return Err(bad_req(format!(
+            "不支持的包管理器 `{}`：REQ-43 仅允许官方受管包管理器或官方安装器",
+            spec.package_manager
+        )));
+    }
+    if spec.package_id.trim().is_empty() {
+        return Err(bad_req("package_id 不能为空"));
+    }
+    let reg = spec.source_registry.trim();
+    if reg.is_empty()
+        || !(reg.starts_with("https://")
+            || reg.starts_with("http://127.0.0.1")
+            || reg.starts_with("http://localhost")
+            || reg == "official")
+    {
+        return Err(bad_req(format!(
+            "非法的官方源标识 `{reg}`：REQ-43 要求明确受信任的官方包仓库/安装源"
+        )));
+    }
+    Ok(())
+}
+
+fn collect_agent_config_backup_paths(
+    agent_id: &str,
+    home_dir: &Path,
+    explicit_paths: &[String],
+    adapters_override: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for raw in explicit_paths {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let pb = PathBuf::from(trimmed);
+        if pb.exists() && seen.insert(pb.clone()) {
+            out.push(pb);
+        }
+    }
+    let inv = wpmmcc_agent_adapters::v11_manager::list_agent_inventory(
+        home_dir,
+        None,
+        Path::new("wpmmcc-dev-mcp"),
+        adapters_override,
+    );
+    if let Some(item) = inv.into_iter().find(|entry| entry.id == agent_id) {
+        if let Some(mcp_path) = item.mcp_config_path {
+            let pb = PathBuf::from(mcp_path);
+            if pb.exists() && seen.insert(pb.clone()) {
+                out.push(pb);
+            }
+        }
+        for dir in item.config_dirs {
+            let pb = PathBuf::from(dir);
+            if pb.exists() && seen.insert(pb.clone()) {
+                out.push(pb);
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]

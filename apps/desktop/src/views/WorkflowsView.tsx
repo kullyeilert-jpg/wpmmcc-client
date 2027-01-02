@@ -616,6 +616,7 @@ export default function WorkflowsView({
   }, [draft, workflows]);
   const isDirtyRef = useRef(isDirty);
   isDirtyRef.current = isDirty;
+  const draftUserEpochRef = useRef(0);
 
   const activeNodes = draft?.nodes ?? [];
   const activeEdges = draft?.edges ?? [];
@@ -673,15 +674,112 @@ export default function WorkflowsView({
     }
     const wsId = activeWorkspace.workspace_id;
     const boundAppSelected = workflowApp !== null;
-    const [wfRes, appSnap, dcRes, srvRes, agRes, toolsRes, hw, byoRes, skRes, orgTplRes] = await Promise.all([
-      dispatchWorkflowCmd("workflow_list", { workspace_id: wsId }).catch(() => null),
+    const startEpoch = draftUserEpochRef.current;
+
+    // Decouple fast workflow_list hydration from slow host probes (agent_tools_probe / runHardwareDoctor)
+    // so the workflow workbench becomes interactive immediately and never races blank draft creation.
+    const wfPromise = dispatchWorkflowCmd("workflow_list", { workspace_id: wsId })
+      .catch(() => null)
+      .then((wfRes) => {
+        if (workspaceIdRef.current !== wsId) return;
+        if (wfRes?.ok && wfRes.data && typeof wfRes.data === "object") {
+          const dataObj = wfRes.data as Record<string, unknown>;
+          const capsObj = dataObj.capabilities as Record<string, unknown> | undefined;
+          if (capsObj && typeof capsObj === "object") {
+            setBackendWfCaps({
+              can_manage: capsObj.can_manage !== false,
+              can_run: capsObj.can_run !== false,
+            });
+          }
+          const list = dataObj.workflows as ExtendedWorkflowDefinitionDto[] | undefined;
+          if (Array.isArray(list)) {
+            if (boundAppSelected) {
+              setWorkflows((prev) => {
+                const merged = [...list];
+                const boundWfId = workflowApp?.workflow_id?.trim();
+                if (boundWfId) {
+                  const existing = prev.find((w) => w.workflow_id === boundWfId);
+                  if (existing) {
+                    const idx = merged.findIndex((w) => w.workflow_id === boundWfId);
+                    if (idx >= 0) merged[idx] = existing;
+                    else merged.unshift(existing);
+                  }
+                }
+                return merged;
+              });
+            } else {
+              const nextSnapMap: Record<string, string> = {};
+              for (const w of list) {
+                nextSnapMap[w.workflow_id] = serializeWorkflowComparable(w);
+              }
+              savedComparableRef.current = nextSnapMap;
+              setWorkflows(list);
+              // F05 + ta2_failed_wf_race: Do NOT discard dirty draft or draft created while fetch was in flight!
+              if (!isDirtyRef.current) {
+                if (draftUserEpochRef.current === startEpoch) {
+                  if (list.length > 0) {
+                    setDraft((prev) =>
+                      prev ? list.find((w) => w.workflow_id === prev.workflow_id) ?? list[0] : list[0]
+                    );
+                  } else {
+                    setDraft(null);
+                  }
+                }
+              }
+            }
+          }
+          if (!boundAppSelected && Array.isArray(dataObj.runs)) {
+            applyRunsPage(dataObj, false);
+          }
+        }
+      });
+
+    const fastWorkspacePromise = Promise.all([
       fetchFadeApps(wsId).catch(() => null),
       dispatchWorkflowCmd("data_connection_list", { workspace_id: wsId }).catch(() => null),
       dispatchWorkflowCmd("server_list").catch(() => null),
+      dispatchWorkflowCmd("byo_model_config_list", { workspace_id: wsId }).catch(() => null),
+    ]).then(([appSnap, dcRes, srvRes, byoRes]) => {
+      if (workspaceIdRef.current !== wsId) return;
+      if (appSnap && Array.isArray(appSnap.applications)) {
+        setApps(appSnap.applications as TypedFadeApp[]);
+        const depMap: Record<string, string> = {};
+        if (Array.isArray(appSnap.deployments)) {
+          for (const dep of appSnap.deployments) {
+            if (dep.app_id && dep.container_id && !depMap[dep.app_id]) {
+              depMap[dep.app_id] = dep.container_id;
+            }
+          }
+        }
+        setBoundContainerByAppId(depMap);
+      }
+
+      if (dcRes?.ok && dcRes.data && typeof dcRes.data === "object") {
+        const conns = (dcRes.data as { connections?: DataConnectionItem[] }).connections;
+        if (Array.isArray(conns)) {
+          setDataConnections(conns);
+        }
+      }
+
+      if (srvRes?.ok && srvRes.data && typeof srvRes.data === "object") {
+        const srvs = (srvRes.data as { servers?: ServerOptionItem[] }).servers;
+        if (Array.isArray(srvs)) {
+          setServers(srvs);
+        }
+      }
+
+      if (byoRes?.ok && byoRes.data && typeof byoRes.data === "object") {
+        const cfgs = (byoRes.data as { configs?: ByoModelProviderConfigDto[] }).configs;
+        if (Array.isArray(cfgs)) {
+          setByoConfigs(cfgs);
+        }
+      }
+    });
+
+    const slowHostPromise = Promise.all([
       dispatchWorkflowCmd("agent_scan").catch(() => null),
       dispatchWorkflowCmd("agent_tools_probe").catch(() => null),
       runHardwareDoctor().catch(() => null),
-      dispatchWorkflowCmd("byo_model_config_list", { workspace_id: wsId }).catch(() => null),
       dispatchWorkflowCmd("skill_catalog_search", {
         query: null,
         category_id: null,
@@ -697,173 +795,91 @@ export default function WorkflowsView({
         target_platform: null,
         direct_template_id: null,
       }).catch(() => null),
-    ]);
+    ]).then(([agRes, toolsRes, hw, skRes, orgTplRes]) => {
+      if (workspaceIdRef.current !== wsId) return;
+      if (agRes?.ok && agRes.data) {
+        const ads = Array.isArray(agRes.data)
+          ? (agRes.data as AgentAdapterOption[])
+          : ((agRes.data as { adapters?: AgentAdapterOption[] })?.adapters ?? []);
+        if (Array.isArray(ads)) {
+          setAgentOptions(
+            ads.filter((a) => (a.agent_id ?? a.id) !== "wpmmcc-mock-agent")
+          );
+        }
+      }
+      if (toolsRes?.ok && toolsRes.data) {
+        setWfCliTools(extractCliToolsFromResponse(toolsRes.data));
+      }
+      if (hw) {
+        setWfHwReport(hw);
+      }
 
-    if (workspaceIdRef.current !== wsId) return;
-
-    if (wfRes?.ok && wfRes.data && typeof wfRes.data === "object") {
-      const dataObj = wfRes.data as Record<string, unknown>;
-      const capsObj = dataObj.capabilities as Record<string, unknown> | undefined;
-      if (capsObj && typeof capsObj === "object") {
-        setBackendWfCaps({
-          can_manage: capsObj.can_manage !== false,
-          can_run: capsObj.can_run !== false,
+      const nextSkills: AvailableSkillChoice[] = [];
+      const seenSkillIds = new Set<string>();
+      if (skRes?.ok && skRes.data && typeof skRes.data === "object") {
+        const items = (
+          skRes.data as {
+            items?: Array<{
+              skill_id?: string;
+              id?: string;
+              slug?: string;
+              name?: string;
+              installed?: boolean;
+            }>;
+          }
+        ).items;
+        if (Array.isArray(items)) {
+          for (const item of items) {
+            const sid = (item.skill_id ?? item.slug ?? item.id ?? "").trim();
+            if (sid && !seenSkillIds.has(sid)) {
+              seenSkillIds.add(sid);
+              nextSkills.push({
+                id: sid,
+                label: item.name ? `${item.name} (${sid})` : sid,
+                source: "official",
+              });
+            }
+          }
+        }
+      }
+      if (orgTplRes?.ok && orgTplRes.data && typeof orgTplRes.data === "object") {
+        const orgTpls = (
+          orgTplRes.data as {
+            org_templates?: Array<{
+              template_id?: string;
+              name?: string;
+              resource_kind?: string;
+            }>;
+          }
+        ).org_templates;
+        if (Array.isArray(orgTpls)) {
+          for (const ot of orgTpls) {
+            if (
+              ot.template_id &&
+              ["skill", "mcp", "plugin"].includes(ot.resource_kind ?? "") &&
+              !seenSkillIds.has(ot.template_id)
+            ) {
+              seenSkillIds.add(ot.template_id);
+              nextSkills.push({
+                id: ot.template_id,
+                label: ot.name ? `[${t("tplScopeThisOrgBadge")}] ${ot.name} (${ot.template_id})` : ot.template_id,
+                source: "org",
+              });
+            }
+          }
+        }
+      }
+      if (!seenSkillIds.has("wpmmcc-workflow")) {
+        nextSkills.push({
+          id: "wpmmcc-workflow",
+          label: "wpmmcc-workflow",
+          source: "builtin",
         });
       }
-      const list = dataObj.workflows as ExtendedWorkflowDefinitionDto[] | undefined;
-      if (Array.isArray(list)) {
-        if (boundAppSelected) {
-          setWorkflows((prev) => {
-            const merged = [...list];
-            const boundWfId = workflowApp?.workflow_id?.trim();
-            if (boundWfId) {
-              const existing = prev.find((w) => w.workflow_id === boundWfId);
-              if (existing) {
-                const idx = merged.findIndex((w) => w.workflow_id === boundWfId);
-                if (idx >= 0) merged[idx] = existing;
-                else merged.unshift(existing);
-              }
-            }
-            return merged;
-          });
-        } else {
-          const nextSnapMap: Record<string, string> = {};
-          for (const w of list) {
-            nextSnapMap[w.workflow_id] = serializeWorkflowComparable(w);
-          }
-          savedComparableRef.current = nextSnapMap;
-          setWorkflows(list);
-          // F05: Do NOT discard dirty draft on list refresh!
-          if (!isDirtyRef.current) {
-            if (list.length > 0) {
-              setDraft((prev) =>
-                prev ? list.find((w) => w.workflow_id === prev.workflow_id) ?? list[0] : list[0]
-              );
-            } else {
-              setDraft(null);
-            }
-          }
-        }
-      }
-      if (!boundAppSelected && Array.isArray(dataObj.runs)) {
-        applyRunsPage(dataObj, false);
-      }
-    }
+      setAvailableSkills(nextSkills);
+    });
 
-    if (appSnap && Array.isArray(appSnap.applications)) {
-      setApps(appSnap.applications as TypedFadeApp[]);
-      const depMap: Record<string, string> = {};
-      if (Array.isArray(appSnap.deployments)) {
-        for (const dep of appSnap.deployments) {
-          if (dep.app_id && dep.container_id && !depMap[dep.app_id]) {
-            depMap[dep.app_id] = dep.container_id;
-          }
-        }
-      }
-      setBoundContainerByAppId(depMap);
-    }
-
-    if (dcRes?.ok && dcRes.data && typeof dcRes.data === "object") {
-      const conns = (dcRes.data as { connections?: DataConnectionItem[] }).connections;
-      if (Array.isArray(conns)) {
-        setDataConnections(conns);
-      }
-    }
-
-    if (srvRes?.ok && srvRes.data && typeof srvRes.data === "object") {
-      const srvs = (srvRes.data as { servers?: ServerOptionItem[] }).servers;
-      if (Array.isArray(srvs)) {
-        setServers(srvs);
-      }
-    }
-
-    if (agRes?.ok && agRes.data) {
-      const ads = Array.isArray(agRes.data)
-        ? (agRes.data as AgentAdapterOption[])
-        : ((agRes.data as { adapters?: AgentAdapterOption[] })?.adapters ?? []);
-      if (Array.isArray(ads)) {
-        setAgentOptions(
-          ads.filter((a) => (a.agent_id ?? a.id) !== "wpmmcc-mock-agent")
-        );
-      }
-    }
-    if (toolsRes?.ok && toolsRes.data) {
-      setWfCliTools(extractCliToolsFromResponse(toolsRes.data));
-    }
-    if (hw) {
-      setWfHwReport(hw);
-    }
-
-    const nextSkills: AvailableSkillChoice[] = [];
-    const seenSkillIds = new Set<string>();
-    if (skRes?.ok && skRes.data && typeof skRes.data === "object") {
-      const items = (
-        skRes.data as {
-          items?: Array<{
-            skill_id?: string;
-            id?: string;
-            slug?: string;
-            name?: string;
-            installed?: boolean;
-          }>;
-        }
-      ).items;
-      if (Array.isArray(items)) {
-        for (const item of items) {
-          const sid = (item.skill_id ?? item.slug ?? item.id ?? "").trim();
-          if (sid && !seenSkillIds.has(sid)) {
-            seenSkillIds.add(sid);
-            nextSkills.push({
-              id: sid,
-              label: item.name ? `${item.name} (${sid})` : sid,
-              source: "official",
-            });
-          }
-        }
-      }
-    }
-    if (orgTplRes?.ok && orgTplRes.data && typeof orgTplRes.data === "object") {
-      const orgTpls = (
-        orgTplRes.data as {
-          org_templates?: Array<{
-            template_id?: string;
-            name?: string;
-            resource_kind?: string;
-          }>;
-        }
-      ).org_templates;
-      if (Array.isArray(orgTpls)) {
-        for (const ot of orgTpls) {
-          if (
-            ot.template_id &&
-            ["skill", "mcp", "plugin"].includes(ot.resource_kind ?? "") &&
-            !seenSkillIds.has(ot.template_id)
-          ) {
-            seenSkillIds.add(ot.template_id);
-            nextSkills.push({
-              id: ot.template_id,
-              label: ot.name ? `[${t("tplScopeThisOrgBadge")}] ${ot.name} (${ot.template_id})` : ot.template_id,
-              source: "org",
-            });
-          }
-        }
-      }
-    }
-    if (!seenSkillIds.has("wpmmcc-workflow")) {
-      nextSkills.push({
-        id: "wpmmcc-workflow",
-        label: "wpmmcc-workflow",
-        source: "builtin",
-      });
-    }
-    setAvailableSkills(nextSkills);
-
-    if (byoRes?.ok && byoRes.data && typeof byoRes.data === "object") {
-      const cfgs = (byoRes.data as { configs?: ByoModelProviderConfigDto[] }).configs;
-      if (Array.isArray(cfgs)) {
-        setByoConfigs(cfgs);
-      }
-    }
+    await Promise.all([wfPromise, fastWorkspacePromise, slowHostPromise]);
   }, [activeWorkspace.workspace_id, applyRunsPage, t, workflowApp?.app_id, workflowApp?.workflow_id, workflowApp === null]);
 
   useEffect(() => {
@@ -1254,6 +1270,8 @@ export default function WorkflowsView({
       }
       const saved = unwrapWorkflowDefinition(res.data) ?? payload;
       savedComparableRef.current[saved.workflow_id] = serializeWorkflowComparable(saved);
+      isDirtyRef.current = false;
+      draftUserEpochRef.current += 1;
       setDraft(saved);
       setWorkflows((prev) => {
         const exists = prev.some((w) => w.workflow_id === saved.workflow_id);
@@ -2033,6 +2051,8 @@ export default function WorkflowsView({
   }, [draft, t, validByoIdSet, validConnectionIdSet, validContainerIdSet, validWorkflowAppIdSet]);
 
   const handleCreateBlankWorkflow = () => {
+    draftUserEpochRef.current += 1;
+    isDirtyRef.current = true;
     const fresh = createDraftWorkflow(
       activeWorkspace.workspace_id,
       t("wfNodeTriggerManual"),

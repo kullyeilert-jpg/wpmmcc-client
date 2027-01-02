@@ -13,9 +13,10 @@ use sysinfo::Disks;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::watch;
 
+pub use crate::compose_cleanup::build_docker_scoped_env;
 use crate::compose_cleanup::{
-    build_docker_scoped_env, format_bytes_human, list_docker_images_with_env,
-    parse_docker_human_size_bytes, run_engine_lines, verify_local_docker_endpoint,
+    format_bytes_human, list_docker_images_with_env, parse_docker_human_size_bytes,
+    run_engine_lines, verify_local_docker_endpoint,
 };
 use crate::process_mgr::{detect_binary_in_path, project_process_env};
 use crate::{EnvContext, EnvError, normalize_oci_platform, redact_secrets};

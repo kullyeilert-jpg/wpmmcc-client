@@ -270,6 +270,7 @@ pub struct CommandBus {
     reverse_tunnels: wpmmcc_remote_deploy::tunnel::ReverseTunnelRegistry,
     active_cancellations: Arc<std::sync::Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>>,
     operation_notifiers: Arc<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Notify>>>>,
+    image_pull_states: Arc<std::sync::Mutex<HashMap<String, serde_json::Value>>>,
     resource_locks: Arc<tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     project_drain_locks: Arc<tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::RwLock<()>>>>>,
     storage_runtime_lock: Arc<tokio::sync::Mutex<()>>,
@@ -372,6 +373,7 @@ impl CommandBus {
             reverse_tunnels: wpmmcc_remote_deploy::tunnel::ReverseTunnelRegistry::new(),
             active_cancellations: Arc::new(std::sync::Mutex::new(HashMap::new())),
             operation_notifiers: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            image_pull_states: Arc::new(std::sync::Mutex::new(HashMap::new())),
             resource_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             project_drain_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             storage_runtime_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -606,6 +608,94 @@ impl CommandBus {
     /// Return whether persistent SQLite initialization failed.
     pub fn has_storage_init_error(&self) -> bool {
         self.storage_init_error.is_some()
+    }
+
+    /// Reconcile any interrupted CAS restores (`.wpmmcc-dev/restore-in-progress.json`) across
+    /// indexed projects during Owner startup (`REQ-31`).
+    pub fn reconcile_startup_cas_restores(&self) -> Vec<serde_json::Value> {
+        let mut results = Vec::new();
+        let indexed = self.index.list_projects().unwrap_or_default();
+        for proj in indexed {
+            let root = Path::new(&proj.root_path);
+            if !root.is_dir() {
+                continue;
+            }
+            let Some(rip) = wpmmcc_pm_engine::checkpoint::read_restore_in_progress(root) else {
+                continue;
+            };
+            let Ok(_lock) = ProjectWriteLock::acquire(root) else {
+                tracing::warn!(
+                    project_id = %proj.project_id,
+                    root = %root.display(),
+                    "skipping startup CAS reconcile because project write lock is held"
+                );
+                continue;
+            };
+            let _echo_guard = self.echo_suppressor.begin_self_write(root);
+            let action = if rip.stage.trim() == "resuming" {
+                "resume"
+            } else {
+                "rollback"
+            };
+            match wpmmcc_pm_engine::checkpoint_cas::reconcile_interrupted_cas_restore(
+                root,
+                &self.profile.data_dir,
+                &proj.project_id,
+                action,
+            ) {
+                Ok(report) => {
+                    let _ = invalidate_sync_baselines_after_restore(root);
+                    let detail = serde_json::json!({
+                        "project_id": proj.project_id,
+                        "action": action,
+                        "restored_checkpoint_id": report.restored_checkpoint_id,
+                        "safety_checkpoint_id": report.safety_checkpoint_id,
+                        "restored_files_count": report.restored_files_count,
+                        "ok": true,
+                    });
+                    let _ = self.emit_scoped(
+                        "checkpoint.reconciled",
+                        Some(&proj.project_id),
+                        None,
+                        None,
+                        detail.clone(),
+                    );
+                    results.push(detail);
+                }
+                Err(err) => {
+                    let reason = format!(
+                        "Owner 启动自动恢复中断的 CAS 快照失败（已保护工作区并要求手动恢复）: {err}"
+                    );
+                    let _ = wpmmcc_pm_engine::checkpoint::mark_workspace_needs_recovery(
+                        root,
+                        &reason,
+                        Some(&rip.safety_checkpoint_id),
+                    );
+                    let detail = serde_json::json!({
+                        "project_id": proj.project_id,
+                        "action": action,
+                        "safety_checkpoint_id": rip.safety_checkpoint_id,
+                        "ok": false,
+                        "error": err.to_string(),
+                    });
+                    results.push(detail);
+                }
+            }
+        }
+        results
+    }
+
+    fn record_image_pull_state(&self, op_key: &str, image_ref: &str, val: serde_json::Value) {
+        if let Ok(mut guard) = self.image_pull_states.lock() {
+            if guard.len() >= 128 {
+                guard.clear();
+            }
+            guard.insert(op_key.to_string(), val.clone());
+            let clean_img = image_ref.trim();
+            if !clean_img.is_empty() {
+                guard.insert(format!("img:{clean_img}"), val);
+            }
+        }
     }
 
     /// Return the sidecar staging diagnostic error captured during `CommandBus::new`, if any.
@@ -1201,6 +1291,10 @@ impl CommandBus {
                     | CommandRequest::ContainerCapabilitiesList
                     | CommandRequest::ContainerImagesList
                     | CommandRequest::ContainerImagesPrune { .. }
+                    | CommandRequest::ContainerImagePreflight { .. }
+                    | CommandRequest::ContainerImagePull { .. }
+                    | CommandRequest::ContainerImagePullStatus { .. }
+                    | CommandRequest::ContainerImagePullCancel { .. }
                     | CommandRequest::ContainerRulesSynthesize { .. }
                     | CommandRequest::ProjectSmartInit { .. }
                     | CommandRequest::RuntimeCatalogList
@@ -1275,6 +1369,10 @@ impl CommandBus {
                     | CommandRequest::AgentSessionList { .. }
                     | CommandRequest::AgentSessionCleanup { .. }
                     | CommandRequest::AgentOpenPath { .. }
+                    | CommandRequest::AgentSoftwarePlan { .. }
+                    | CommandRequest::AgentSoftwareInstall { .. }
+                    | CommandRequest::AgentSoftwareUpgrade { .. }
+                    | CommandRequest::AgentSoftwareUninstall { .. }
                     | CommandRequest::IntegrationsGet
                     | CommandRequest::IntegrationsSave { .. }
                     | CommandRequest::TunnelRouteBind { .. }
@@ -4188,6 +4286,312 @@ impl CommandBus {
                     ),
                 };
             }
+            CommandRequest::ContainerImagePreflight {
+                image_ref,
+                platform,
+                expected_digest,
+                registry_base_url,
+                registry_username,
+                registry_secret,
+            } => {
+                let cred = build_registry_cred(registry_username.as_deref(), registry_secret.as_deref());
+                let pf_req = wpmmcc_env_providers::image_manager::ImagePreflightRequest {
+                    image_ref: image_ref.clone(),
+                    target_platform: platform.clone(),
+                    expected_digest: expected_digest.clone(),
+                    registry_base_url_override: registry_base_url.clone(),
+                    credential: cred,
+                    storage_path: Some(self.profile.data_dir.clone()),
+                    ..Default::default()
+                };
+                return match wpmmcc_env_providers::image_manager::preflight_image_pull(&pf_req).await {
+                    Ok(rep) => ok_json(command_id, None, &rep, vec![], started),
+                    Err(err) => CommandEnvelope::failure(
+                        command_id,
+                        None,
+                        env_err_to_cmd_err(err),
+                        meta_elapsed(started),
+                    ),
+                };
+            }
+            CommandRequest::ContainerImagePull {
+                image_ref,
+                platform,
+                expected_digest,
+                registry_base_url,
+                registry_username,
+                registry_secret,
+                skip_preflight,
+            } => {
+                let cred = build_registry_cred(registry_username.as_deref(), registry_secret.as_deref());
+                let mut eff_digest = expected_digest
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                if !*skip_preflight {
+                    let pf_req = wpmmcc_env_providers::image_manager::ImagePreflightRequest {
+                        image_ref: image_ref.clone(),
+                        target_platform: platform.clone(),
+                        expected_digest: eff_digest.clone(),
+                        registry_base_url_override: registry_base_url.clone(),
+                        credential: cred.clone(),
+                        storage_path: Some(self.profile.data_dir.clone()),
+                        ..Default::default()
+                    };
+                    match wpmmcc_env_providers::image_manager::preflight_image_pull(&pf_req).await {
+                        Ok(pf) => {
+                            if !pf.ok {
+                                let code = match pf.failure_code.as_deref() {
+                                    Some(fc)
+                                        if fc.contains("rate_limited")
+                                            || fc.contains("unreachable")
+                                            || fc.contains("unauthorized")
+                                            || fc.contains("forbidden")
+                                            || matches!(
+                                                fc,
+                                                "RATE_LIMITED" | "REGISTRY_UNREACHABLE" | "AUTH_FAILED"
+                                            ) =>
+                                    {
+                                        ErrorCode::EnvUnavailable
+                                    }
+                                    _ => ErrorCode::InvalidParams,
+                                };
+                                let msg = pf
+                                    .failure_reason
+                                    .unwrap_or_else(|| "镜像预检未通过，已拒绝拉取".to_string());
+                                return CommandEnvelope::failure(
+                                    command_id,
+                                    None,
+                                    CommandError {
+                                        code,
+                                        message: wpmmcc_env_providers::image_manager::scrub_registry_text(
+                                            &msg,
+                                            cred.as_ref(),
+                                        ),
+                                        hint: "请检查镜像平台兼容性、磁盘空间、私库凭据或摘要一致性后重试。".to_string(),
+                                        retryable: matches!(code, ErrorCode::EnvUnavailable),
+                                        trace_id: None,
+                                    },
+                                    meta_elapsed(started),
+                                );
+                            }
+                            if eff_digest.is_none() {
+                                eff_digest = pf.resolved_digest;
+                            }
+                        }
+                        Err(err) => {
+                            return CommandEnvelope::failure(
+                                command_id,
+                                None,
+                                env_err_to_cmd_err(err),
+                                meta_elapsed(started),
+                            );
+                        }
+                    }
+                }
+
+                let extra_dirs = self.extra_bin_dirs();
+                let scoped_env = wpmmcc_env_providers::image_manager::build_docker_scoped_env(
+                    &extra_dirs,
+                    &BTreeMap::new(),
+                );
+                let Some(engine_bin) =
+                    wpmmcc_env_providers::process_mgr::detect_binary_in_path("docker", &scoped_env)
+                        .or_else(|| {
+                            wpmmcc_env_providers::process_mgr::detect_binary_in_path(
+                                "podman",
+                                &scoped_env,
+                            )
+                        })
+                else {
+                    return CommandEnvelope::failure(
+                        command_id,
+                        None,
+                        CommandError {
+                            code: ErrorCode::EnvUnavailable,
+                            message: "未检测到 Docker 或 Podman CLI，无法拉取容器镜像".to_string(),
+                            hint: "请先安装并启动 Docker 或 Podman 引擎后重试。".to_string(),
+                            retryable: true,
+                            trace_id: None,
+                        },
+                        meta_elapsed(started),
+                    );
+                };
+
+                let op_key = operation_id
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| format!("pull_{}", Uuid::new_v4().simple()));
+                let local_cancel_registered = cancel_rx.is_none();
+                let effective_cancel_rx = match cancel_rx {
+                    Some(rx) => Some(rx),
+                    None => Some(self.register_cancellation(&op_key)),
+                };
+                self.record_image_pull_state(
+                    &op_key,
+                    image_ref,
+                    serde_json::json!({
+                        "operation_id": op_key,
+                        "image": image_ref,
+                        "status": "pulling",
+                        "events_count": 0,
+                        "latest_event": serde_json::Value::Null,
+                    }),
+                );
+
+                let ctx = wpmmcc_env_providers::EnvContext {
+                    project_id: "global-image-pull".to_string(),
+                    project_root: self.profile.data_dir.clone(),
+                    scoped_env,
+                    allocated_ports: BTreeMap::new(),
+                    explicit_env_keys: BTreeSet::new(),
+                };
+                let mut ev_count = 0usize;
+                let pull_res = wpmmcc_env_providers::image_manager::pull_image_with_progress_and_cancel(
+                    &engine_bin,
+                    &ctx,
+                    image_ref,
+                    platform.as_deref(),
+                    eff_digest.as_deref(),
+                    cred.as_ref(),
+                    effective_cancel_rx,
+                    |ev| {
+                        ev_count += 1;
+                        let payload = serde_json::json!({
+                            "operation_id": op_key,
+                            "image": image_ref,
+                            "status": "pulling",
+                            "events_count": ev_count,
+                            "latest_event": ev,
+                        });
+                        self.record_image_pull_state(&op_key, image_ref, payload.clone());
+                        let _ = self.emit_scoped(
+                            "container.image.pull.progress",
+                            None,
+                            None,
+                            Some(&op_key),
+                            payload,
+                        );
+                    },
+                )
+                .await;
+                if local_cancel_registered {
+                    self.unregister_cancellation(&op_key);
+                }
+
+                return match pull_res {
+                    Ok(rep) => {
+                        let final_state = serde_json::json!({
+                            "operation_id": op_key,
+                            "image": rep.image,
+                            "status": rep.status,
+                            "verified_digest": rep.verified_digest,
+                            "observed_platform": rep.observed_platform,
+                            "events_count": rep.events.len(),
+                            "latest_event": rep.events.last(),
+                            "verified_at": rep.verified_at,
+                        });
+                        self.record_image_pull_state(&op_key, image_ref, final_state);
+                        ok_json(command_id, None, &rep, vec![], started)
+                    }
+                    Err(err) => {
+                        let st_str = if matches!(err, wpmmcc_env_providers::EnvError::Cancelled(_)) {
+                            "cancelled"
+                        } else {
+                            "failed"
+                        };
+                        let err_msg = wpmmcc_env_providers::image_manager::scrub_registry_text(
+                            &err.to_string(),
+                            cred.as_ref(),
+                        );
+                        self.record_image_pull_state(
+                            &op_key,
+                            image_ref,
+                            serde_json::json!({
+                                "operation_id": op_key,
+                                "image": image_ref,
+                                "status": st_str,
+                                "error": err_msg,
+                            }),
+                        );
+                        CommandEnvelope::failure(
+                            command_id,
+                            None,
+                            env_err_to_cmd_err(err),
+                            meta_elapsed(started),
+                        )
+                    }
+                };
+            }
+            CommandRequest::ContainerImagePullStatus {
+                operation_id: q_op,
+                image_ref: q_img,
+            } => {
+                let guard = self
+                    .image_pull_states
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let state = q_op
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .and_then(|k| guard.get(k).cloned())
+                    .or_else(|| {
+                        q_img
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                            .and_then(|k| guard.get(&format!("img:{k}")).cloned())
+                    });
+                let recent: Vec<serde_json::Value> = guard
+                    .iter()
+                    .filter(|(k, _)| !k.starts_with("img:"))
+                    .map(|(_, v)| v.clone())
+                    .collect();
+                return ok_json(
+                    command_id,
+                    None,
+                    &serde_json::json!({ "pull": state, "pulls": recent }),
+                    vec![],
+                    started,
+                );
+            }
+            CommandRequest::ContainerImagePullCancel {
+                operation_id: target_op,
+            } => {
+                let clean_op = target_op.trim();
+                let mut cancelled = if clean_op.is_empty() {
+                    false
+                } else {
+                    self.trigger_cancellation(clean_op)
+                };
+                if !cancelled && !clean_op.is_empty() {
+                    let mapped_op = {
+                        let guard = self
+                            .image_pull_states
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        guard
+                            .get(&format!("img:{clean_op}"))
+                            .or_else(|| guard.get(clean_op))
+                            .and_then(|v| v.get("operation_id"))
+                            .and_then(|v| v.as_str())
+                            .map(ToString::to_string)
+                    };
+                    if let Some(op_id) = mapped_op {
+                        cancelled = self.trigger_cancellation(&op_id);
+                    }
+                }
+                return ok_json(
+                    command_id,
+                    None,
+                    &serde_json::json!({
+                        "ok": true,
+                        "operation_id": clean_op,
+                        "cancelled": cancelled,
+                    }),
+                    vec![],
+                    started,
+                );
+            }
             CommandRequest::ContainerCapabilitiesList => {
                 let catalog_override = self.profile.resolve_registry_asset("capability-catalog.json");
                 return match wpmmcc_runtime_mgr::load_capability_catalog(Some(&catalog_override)) {
@@ -6643,6 +7047,10 @@ impl CommandBus {
                     | CommandRequest::AgentSessionList { .. }
                     | CommandRequest::AgentSessionCleanup { .. }
                     | CommandRequest::AgentOpenPath { .. }
+                    | CommandRequest::AgentSoftwarePlan { .. }
+                    | CommandRequest::AgentSoftwareInstall { .. }
+                    | CommandRequest::AgentSoftwareUpgrade { .. }
+                    | CommandRequest::AgentSoftwareUninstall { .. }
                     | CommandRequest::IntegrationsGet
                     | CommandRequest::IntegrationsSave { .. }
                     | CommandRequest::TunnelRouteBind { .. }
@@ -6776,7 +7184,11 @@ impl CommandBus {
                     | CommandRequest::UninstallExecute { .. }
                     | CommandRequest::ProjectStatusSet { .. }
                     | CommandRequest::ProjectStatusClear { .. }
-                    | CommandRequest::FadeChannelAdminRequest { .. } => unreachable!(),
+                    | CommandRequest::FadeChannelAdminRequest { .. }
+                    | CommandRequest::ContainerImagePreflight { .. }
+                    | CommandRequest::ContainerImagePull { .. }
+                    | CommandRequest::ContainerImagePullStatus { .. }
+                    | CommandRequest::ContainerImagePullCancel { .. } => unreachable!(),
         };
 
         if let Some(ref obs) = agent_obs
@@ -18898,6 +19310,16 @@ fn redact_request_json_for_queue(req: &CommandRequest) -> String {
         } => {
             *key = "***REDACTED***".to_string();
         }
+        CommandRequest::ContainerImagePreflight {
+            registry_secret, ..
+        }
+        | CommandRequest::ContainerImagePull {
+            registry_secret, ..
+        } => {
+            if let Some(s) = registry_secret {
+                *s = "***REDACTED***".to_string();
+            }
+        }
         CommandRequest::RemoteTargetUpsert {
             ssh_privkey,
             ssh_passphrase,
@@ -23615,6 +24037,21 @@ fn version_conflict_err(msg: &str) -> CommandError {
         retryable: true,
         trace_id: None,
     }
+}
+
+fn build_registry_cred(
+    username: Option<&str>,
+    secret: Option<&str>,
+) -> Option<wpmmcc_env_providers::image_manager::PrivateRegistryCredential> {
+    let u = username.map(str::trim).unwrap_or("");
+    let s = secret.map(str::trim).unwrap_or("");
+    if u.is_empty() && s.is_empty() {
+        return None;
+    }
+    Some(wpmmcc_env_providers::image_manager::PrivateRegistryCredential {
+        username: u.to_string(),
+        password_or_token: s.to_string(),
+    })
 }
 
 fn cancelled_cmd_err(msg: &str) -> CommandError {

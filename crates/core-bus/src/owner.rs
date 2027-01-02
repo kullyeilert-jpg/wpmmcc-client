@@ -851,8 +851,31 @@ fn reconcile_startup_orphans(bus: &CommandBus, current_owner_instance_id: &str, 
         );
     }
 
+    // REQ-31: Reconcile any mid-restore CAS checkpoint interrupted by crash/SIGKILL BEFORE returning
+    // even when active SQLite operations list is empty.
+    let reconciled_cas = if !safe_mode {
+        bus.reconcile_startup_cas_restores()
+    } else {
+        Vec::new()
+    };
+
     let active = bus.index().list_active_operations().unwrap_or_default();
     if active.is_empty() {
+        if !reconciled_cas.is_empty() {
+            let _ = bus.emit_scoped(
+                "operation.reconciled",
+                None,
+                None,
+                None,
+                serde_json::json!({
+                    "owner_instance_id": current_owner_instance_id,
+                    "reconciled_operations": [],
+                    "cleaned_orphan_services": [],
+                    "reconciled_cas_restores": reconciled_cas,
+                    "safe_mode": safe_mode,
+                }),
+            );
+        }
         return;
     }
 
@@ -934,7 +957,7 @@ fn reconcile_startup_orphans(bus: &CommandBus, current_owner_instance_id: &str, 
     if let Ok(reconciled) = bus
         .index()
         .reconcile_orphaned_operations(current_owner_instance_id, now_ms)
-        && (!reconciled.is_empty() || !cleaned_orphan_services.is_empty())
+        && (!reconciled.is_empty() || !cleaned_orphan_services.is_empty() || !reconciled_cas.is_empty())
     {
         let _ = bus.emit_scoped(
             "operation.reconciled",
@@ -945,6 +968,7 @@ fn reconcile_startup_orphans(bus: &CommandBus, current_owner_instance_id: &str, 
                 "owner_instance_id": current_owner_instance_id,
                 "reconciled_operations": reconciled,
                 "cleaned_orphan_services": cleaned_orphan_services,
+                "reconciled_cas_restores": reconciled_cas,
                 "safe_mode": safe_mode,
             }),
         );

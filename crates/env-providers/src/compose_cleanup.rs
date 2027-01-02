@@ -368,7 +368,7 @@ pub(crate) async fn verify_local_docker_endpoint(
     Ok(())
 }
 
-pub(crate) fn build_docker_scoped_env(
+pub fn build_docker_scoped_env(
     extra_bin_dirs: &[PathBuf],
     base_env: &BTreeMap<String, String>,
 ) -> BTreeMap<String, String> {

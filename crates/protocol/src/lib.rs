@@ -4873,6 +4873,43 @@ pub enum CommandRequest {
         #[serde(default)]
         execute: bool,
     },
+    ContainerImagePreflight {
+        image_ref: String,
+        #[serde(default)]
+        platform: Option<String>,
+        #[serde(default)]
+        expected_digest: Option<String>,
+        #[serde(default)]
+        registry_base_url: Option<String>,
+        #[serde(default)]
+        registry_username: Option<String>,
+        #[serde(default)]
+        registry_secret: Option<String>,
+    },
+    ContainerImagePull {
+        image_ref: String,
+        #[serde(default)]
+        platform: Option<String>,
+        #[serde(default)]
+        expected_digest: Option<String>,
+        #[serde(default)]
+        registry_base_url: Option<String>,
+        #[serde(default)]
+        registry_username: Option<String>,
+        #[serde(default)]
+        registry_secret: Option<String>,
+        #[serde(default)]
+        skip_preflight: bool,
+    },
+    ContainerImagePullStatus {
+        #[serde(default)]
+        operation_id: Option<String>,
+        #[serde(default)]
+        image_ref: Option<String>,
+    },
+    ContainerImagePullCancel {
+        operation_id: String,
+    },
     P2pEnvCheck,
     RemoteTargetList,
     RemoteTargetUpsert {
@@ -5801,6 +5838,80 @@ pub enum CommandRequest {
         #[serde(default)]
         project_dir: Option<String>,
     },
+    AgentSoftwarePlan {
+        agent_id: String,
+        #[serde(default)]
+        binary_name: Option<String>,
+        #[serde(default)]
+        selected_binary_path: Option<String>,
+        #[serde(default)]
+        wsl_distro: Option<String>,
+    },
+    AgentSoftwareInstall {
+        agent_id: String,
+        #[serde(default)]
+        binary_name: Option<String>,
+        #[serde(default)]
+        package_manager: Option<String>,
+        #[serde(default)]
+        package_id: Option<String>,
+        #[serde(default)]
+        source_registry: Option<String>,
+        #[serde(default)]
+        expected_version: Option<String>,
+        #[serde(default)]
+        expected_sha256: Option<String>,
+        #[serde(default)]
+        install_args: Vec<String>,
+        #[serde(default)]
+        target_bin_dir: Option<String>,
+        #[serde(default)]
+        wsl_distro: Option<String>,
+        #[serde(default)]
+        selected_binary_path: Option<String>,
+    },
+    AgentSoftwareUpgrade {
+        agent_id: String,
+        #[serde(default)]
+        binary_name: Option<String>,
+        #[serde(default)]
+        package_manager: Option<String>,
+        #[serde(default)]
+        package_id: Option<String>,
+        #[serde(default)]
+        source_registry: Option<String>,
+        #[serde(default)]
+        expected_version: Option<String>,
+        #[serde(default)]
+        expected_sha256: Option<String>,
+        #[serde(default)]
+        upgrade_args: Vec<String>,
+        #[serde(default)]
+        target_bin_dir: Option<String>,
+        #[serde(default)]
+        wsl_distro: Option<String>,
+        #[serde(default)]
+        config_paths_to_backup: Vec<String>,
+    },
+    AgentSoftwareUninstall {
+        agent_id: String,
+        #[serde(default)]
+        binary_name: Option<String>,
+        #[serde(default)]
+        package_manager: Option<String>,
+        #[serde(default)]
+        package_id: Option<String>,
+        #[serde(default)]
+        source_registry: Option<String>,
+        #[serde(default)]
+        uninstall_args: Vec<String>,
+        #[serde(default)]
+        target_bin_dir: Option<String>,
+        #[serde(default)]
+        wsl_distro: Option<String>,
+        #[serde(default)]
+        allow_deregister_only: bool,
+    },
     // --- Phase 2A Contracts (4-Type App, Master-Password Vault, Task Center, Git Deploy Continuation) ---
     FadeAppRegisterTyped {
         #[serde(default)]
@@ -6562,6 +6673,10 @@ const DESC_SKILL_CATALOG: CommandDescriptor = desc("skill.catalog", PermissionLe
 const DESC_SKILL_IMPORT: CommandDescriptor = desc("skill.import", PermissionLevel::L1LocalSoftWrite, None, "wpmmcc.cmd.skill_import.v2", "wpmmcc.res.skill_import.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
 const DESC_CONTAINER_IMAGES_LIST: CommandDescriptor = desc("container.images.list", PermissionLevel::L0Read, None, "wpmmcc.cmd.container_images_list.v2", "wpmmcc.res.container_images_list.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
 const DESC_CONTAINER_IMAGES_PRUNE: CommandDescriptor = desc("container.images.prune", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.container_images_prune.v2", "wpmmcc.res.container_images_prune.v2", IdempotencyMode::NonIdempotent, false, SURFACES_UI_CLI);
+const DESC_CONTAINER_IMAGE_PREFLIGHT: CommandDescriptor = desc("container.image.preflight", PermissionLevel::L0Read, None, "wpmmcc.cmd.container_image_preflight.v2", "wpmmcc.res.container_image_preflight.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_CONTAINER_IMAGE_PULL: CommandDescriptor = desc("container.image.pull", PermissionLevel::L2ControlledEnv, None, "wpmmcc.cmd.container_image_pull.v2", "wpmmcc.res.container_image_pull.v2", IdempotencyMode::NonIdempotent, true, SURFACES_UI_CLI);
+const DESC_CONTAINER_IMAGE_PULL_STATUS: CommandDescriptor = desc("container.image.pull.status", PermissionLevel::L0Read, None, "wpmmcc.cmd.container_image_pull_status.v2", "wpmmcc.res.container_image_pull_status.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_CONTAINER_IMAGE_PULL_CANCEL: CommandDescriptor = desc("container.image.pull.cancel", PermissionLevel::L2ControlledEnv, None, "wpmmcc.cmd.container_image_pull_cancel.v2", "wpmmcc.res.container_image_pull_cancel.v2", IdempotencyMode::NonIdempotent, false, SURFACES_UI_CLI);
 const DESC_P2P_ENV_CHECK: CommandDescriptor = desc("p2p.env_check", PermissionLevel::L0Read, None, "wpmmcc.cmd.p2p_env_check.v2", "wpmmcc.res.p2p_env_check.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
 const DESC_REMOTE_TARGET_LIST: CommandDescriptor = desc("remote.target.list", PermissionLevel::L0Read, None, "wpmmcc.cmd.remote_target_list.v2", "wpmmcc.res.remote_target_list.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
 const DESC_REMOTE_TARGET_UPSERT: CommandDescriptor = desc("remote.target.upsert", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.remote_target_upsert.v2", "wpmmcc.res.remote_target_summary.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
@@ -6745,6 +6860,10 @@ const DESC_AGENT_SKILL_REMOVE: CommandDescriptor = desc("agent.skill.remove", Pe
 const DESC_AGENT_SESSION_LIST: CommandDescriptor = desc("agent.session.list", PermissionLevel::L0Read, None, "wpmmcc.cmd.agent_session_list.v2", "wpmmcc.res.agent_session_list.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
 const DESC_AGENT_SESSION_CLEANUP: CommandDescriptor = desc("agent.session.cleanup", PermissionLevel::L2ControlledEnv, None, "wpmmcc.cmd.agent_session_cleanup.v2", "wpmmcc.res.agent_session_cleanup.v2", IdempotencyMode::IdempotentWithKey, true, SURFACES_UI_CLI);
 const DESC_AGENT_OPEN_PATH: CommandDescriptor = desc("agent.open_path", PermissionLevel::L1LocalSoftWrite, None, "wpmmcc.cmd.agent_open_path.v2", "wpmmcc.res.agent_open_path.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_AGENT_SOFTWARE_PLAN: CommandDescriptor = desc("agent.software.plan", PermissionLevel::L0Read, None, "wpmmcc.cmd.agent_software_plan.v2", "wpmmcc.res.agent_software_plan.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_AGENT_SOFTWARE_INSTALL: CommandDescriptor = desc("agent.software.install", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.agent_software_install.v2", "wpmmcc.res.agent_software_op.v2", IdempotencyMode::NonIdempotent, false, SURFACES_UI_CLI);
+const DESC_AGENT_SOFTWARE_UPGRADE: CommandDescriptor = desc("agent.software.upgrade", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.agent_software_upgrade.v2", "wpmmcc.res.agent_software_op.v2", IdempotencyMode::NonIdempotent, false, SURFACES_UI_CLI);
+const DESC_AGENT_SOFTWARE_UNINSTALL: CommandDescriptor = desc("agent.software.uninstall", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.agent_software_uninstall.v2", "wpmmcc.res.agent_software_uninstall.v2", IdempotencyMode::NonIdempotent, false, SURFACES_UI_CLI);
 const DESC_PROJECT_STATUS_SET: CommandDescriptor = desc("project.status.set", PermissionLevel::L1LocalSoftWrite, None, "wpmmcc.cmd.project_status_set.v2", "wpmmcc.res.fade_project_status.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
 const DESC_PROJECT_STATUS_CLEAR: CommandDescriptor = desc("project.status.clear", PermissionLevel::L1LocalSoftWrite, None, "wpmmcc.cmd.project_status_clear.v2", "wpmmcc.res.fade_project_status.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
 const DESC_PRODUCT_FEEDBACK_SUBMIT: CommandDescriptor = desc("product_feedback.submit", PermissionLevel::L1LocalSoftWrite, None, "wpmmcc.cmd.product_feedback_submit.v2", "wpmmcc.res.product_feedback_submit.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
@@ -6897,6 +7016,10 @@ pub const ALL_COMMAND_DESCRIPTORS: &[CommandDescriptor] = &[
     DESC_SKILL_IMPORT,
     DESC_CONTAINER_IMAGES_LIST,
     DESC_CONTAINER_IMAGES_PRUNE,
+    DESC_CONTAINER_IMAGE_PREFLIGHT,
+    DESC_CONTAINER_IMAGE_PULL,
+    DESC_CONTAINER_IMAGE_PULL_STATUS,
+    DESC_CONTAINER_IMAGE_PULL_CANCEL,
     DESC_P2P_ENV_CHECK,
     DESC_REMOTE_TARGET_LIST,
     DESC_REMOTE_TARGET_UPSERT,
@@ -7010,6 +7133,10 @@ pub const ALL_COMMAND_DESCRIPTORS: &[CommandDescriptor] = &[
     DESC_AGENT_SESSION_LIST,
     DESC_AGENT_SESSION_CLEANUP,
     DESC_AGENT_OPEN_PATH,
+    DESC_AGENT_SOFTWARE_PLAN,
+    DESC_AGENT_SOFTWARE_INSTALL,
+    DESC_AGENT_SOFTWARE_UPGRADE,
+    DESC_AGENT_SOFTWARE_UNINSTALL,
     DESC_PROJECT_STATUS_SET,
     DESC_PROJECT_STATUS_CLEAR,
     DESC_FADE_APP_REGISTER_TYPED,
@@ -7236,6 +7363,10 @@ impl CommandRequest {
             Self::SkillImport { .. } => &DESC_SKILL_IMPORT,
             Self::ContainerImagesList => &DESC_CONTAINER_IMAGES_LIST,
             Self::ContainerImagesPrune { .. } => &DESC_CONTAINER_IMAGES_PRUNE,
+            Self::ContainerImagePreflight { .. } => &DESC_CONTAINER_IMAGE_PREFLIGHT,
+            Self::ContainerImagePull { .. } => &DESC_CONTAINER_IMAGE_PULL,
+            Self::ContainerImagePullStatus { .. } => &DESC_CONTAINER_IMAGE_PULL_STATUS,
+            Self::ContainerImagePullCancel { .. } => &DESC_CONTAINER_IMAGE_PULL_CANCEL,
             Self::P2pEnvCheck => &DESC_P2P_ENV_CHECK,
             Self::RemoteTargetList => &DESC_REMOTE_TARGET_LIST,
             Self::RemoteTargetUpsert { .. } => &DESC_REMOTE_TARGET_UPSERT,
@@ -7350,6 +7481,10 @@ impl CommandRequest {
             Self::AgentSessionList { .. } => &DESC_AGENT_SESSION_LIST,
             Self::AgentSessionCleanup { .. } => &DESC_AGENT_SESSION_CLEANUP,
             Self::AgentOpenPath { .. } => &DESC_AGENT_OPEN_PATH,
+            Self::AgentSoftwarePlan { .. } => &DESC_AGENT_SOFTWARE_PLAN,
+            Self::AgentSoftwareInstall { .. } => &DESC_AGENT_SOFTWARE_INSTALL,
+            Self::AgentSoftwareUpgrade { .. } => &DESC_AGENT_SOFTWARE_UPGRADE,
+            Self::AgentSoftwareUninstall { .. } => &DESC_AGENT_SOFTWARE_UNINSTALL,
             Self::FadeAppRegisterTyped { .. } => &DESC_FADE_APP_REGISTER_TYPED,
             Self::VaultStatus => &DESC_VAULT_STATUS,
             Self::VaultUnlock { .. } => &DESC_VAULT_UNLOCK,
@@ -7487,6 +7622,9 @@ impl CommandRequest {
             | Self::HostFitEvaluate { .. }
             | Self::SkillCatalog
             | Self::ContainerImagesList
+            | Self::ContainerImagePreflight { .. }
+            | Self::ContainerImagePullStatus { .. }
+            | Self::AgentSoftwarePlan { .. }
             | Self::P2pEnvCheck
             | Self::MirrorPresetGet
             | Self::SettingsProjectsDirGet
@@ -7749,6 +7887,8 @@ impl CommandRequest {
             | Self::FadeContainerLeaveChannel { .. }
             | Self::FadeChannelContainerSetStatus { .. }
             | Self::FadeChannelAdminRequest { .. }
+            | Self::ContainerImagePull { .. }
+            | Self::ContainerImagePullCancel { .. }
             | Self::AgentMcpUpsert { .. }
             | Self::AgentMcpDelete { .. }
             | Self::AgentPluginToggle { .. }
@@ -7809,6 +7949,9 @@ impl CommandRequest {
             | Self::HwWslAssist { .. }
             | Self::HwDockerAssist { .. }
             | Self::ContainerImagesPrune { .. }
+            | Self::AgentSoftwareInstall { .. }
+            | Self::AgentSoftwareUpgrade { .. }
+            | Self::AgentSoftwareUninstall { .. }
             | Self::RuntimeInstall { .. }
             | Self::TemplateInstantiateOfficial { .. }
             | Self::TemplateDemoRun { .. }
@@ -8383,7 +8526,7 @@ mod tests {
 
     #[test]
     fn a02_all_command_descriptors_complete_and_mcp_l3_excluded() {
-        assert_eq!(ALL_COMMAND_DESCRIPTORS.len(), 330);
+        assert_eq!(ALL_COMMAND_DESCRIPTORS.len(), 338);
 
         let mut seen_ids = BTreeSet::new();
         for desc in ALL_COMMAND_DESCRIPTORS {
@@ -8980,6 +9123,30 @@ mod tests {
             },
             CommandRequest::ContainerImagesList,
             CommandRequest::ContainerImagesPrune { execute: false },
+            CommandRequest::ContainerImagePreflight {
+                image_ref: "postgres:16-alpine".into(),
+                platform: None,
+                expected_digest: None,
+                registry_base_url: None,
+                registry_username: None,
+                registry_secret: None,
+            },
+            CommandRequest::ContainerImagePull {
+                image_ref: "postgres:16-alpine".into(),
+                platform: None,
+                expected_digest: None,
+                registry_base_url: None,
+                registry_username: None,
+                registry_secret: None,
+                skip_preflight: false,
+            },
+            CommandRequest::ContainerImagePullStatus {
+                operation_id: None,
+                image_ref: Some("postgres:16-alpine".into()),
+            },
+            CommandRequest::ContainerImagePullCancel {
+                operation_id: "op_1".into(),
+            },
             CommandRequest::P2pEnvCheck,
             CommandRequest::RemoteTargetList,
             CommandRequest::RemoteTargetUpsert {
@@ -10106,6 +10273,49 @@ mod tests {
                 agent_id: "claude-code".into(),
                 target_kind: "config".into(),
                 project_dir: None,
+            },
+            CommandRequest::AgentSoftwarePlan {
+                agent_id: "claude-code".into(),
+                binary_name: None,
+                selected_binary_path: None,
+                wsl_distro: None,
+            },
+            CommandRequest::AgentSoftwareInstall {
+                agent_id: "claude-code".into(),
+                binary_name: None,
+                package_manager: None,
+                package_id: None,
+                source_registry: None,
+                expected_version: None,
+                expected_sha256: None,
+                install_args: vec![],
+                target_bin_dir: None,
+                wsl_distro: None,
+                selected_binary_path: None,
+            },
+            CommandRequest::AgentSoftwareUpgrade {
+                agent_id: "claude-code".into(),
+                binary_name: None,
+                package_manager: None,
+                package_id: None,
+                source_registry: None,
+                expected_version: None,
+                expected_sha256: None,
+                upgrade_args: vec![],
+                target_bin_dir: None,
+                wsl_distro: None,
+                config_paths_to_backup: vec![],
+            },
+            CommandRequest::AgentSoftwareUninstall {
+                agent_id: "claude-code".into(),
+                binary_name: None,
+                package_manager: None,
+                package_id: None,
+                source_registry: None,
+                uninstall_args: vec![],
+                target_bin_dir: None,
+                wsl_distro: None,
+                allow_deregister_only: false,
             },
         ];
 

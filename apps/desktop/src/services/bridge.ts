@@ -1736,6 +1736,9 @@ const PURE_READ_REQUEST_COMMANDS = new Set<string>([
   "agent_plugin_list",
   "agent_skill_list",
   "agent_session_list",
+  "container_image_preflight",
+  "container_image_pull_status",
+  "agent_software_plan",
 ]);
 
 export function createUserIntentIdempotencyKey(prefix = "ui"): string {

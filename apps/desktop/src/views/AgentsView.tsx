@@ -94,7 +94,64 @@ export const EMPTY_AGENT_CONFIG_FORM: AgentConfigFormSnapshot = {
   pluginsCsv: "",
 };
 
-type AgentDetailTab = "overview" | "mcp" | "plugins" | "skills" | "sessions";
+type AgentDetailTab = "overview" | "mcp" | "plugins" | "skills" | "sessions" | "software";
+
+interface AgentSoftwarePlanPayload {
+  ok: boolean;
+  agent_id: string;
+  mcp_configured: boolean;
+  discovery: {
+    agent_id: string;
+    binary_name: string;
+    software_status: string;
+    mcp_configured: boolean;
+    version_managers: Array<{ manager: string; bin_dir: string; active_version?: string | null }>;
+    installations: Array<{
+      agent_id: string;
+      binary_name: string;
+      path: string;
+      source_kind: string;
+      wsl_distro?: string | null;
+      sha256?: string | null;
+      detected_version?: string | null;
+      installed_by_wpmmcc: boolean;
+    }>;
+    has_duplicate_installations: boolean;
+    requires_user_disambiguation: boolean;
+    wsl_installations: Array<{
+      distro_name: string;
+      binary_path: string;
+      isolated_from_windows_host: boolean;
+    }>;
+  };
+  default_distribution: {
+    agent_id: string;
+    binary_name: string;
+    package_manager: string;
+    package_id: string;
+    source_registry: string;
+  };
+  ownership_record?: {
+    installed_by_wpmmcc: boolean;
+    binary_path: string;
+    binary_sha256: string;
+    version: string;
+  } | null;
+}
+
+interface AgentSoftwareOpPayload {
+  ok: boolean;
+  status: string;
+  agent_id: string;
+  mcp_status_untouched: boolean;
+  verification?: {
+    verified: boolean;
+    binary_path?: string | null;
+    binary_sha256?: string | null;
+    version_output?: string | null;
+  };
+  error?: string | null;
+}
 
 interface AgentMcpListPayload {
   agent_id: string;
@@ -351,6 +408,7 @@ export default function AgentsView({
     serverKey: string;
     diff: string;
     fileSha256: string | null;
+    inputFingerprint?: string;
   } | null>(null);
 
   const [pluginList, setPluginList] = useState<AgentPluginListPayload | null>(null);
@@ -371,6 +429,13 @@ export default function AgentsView({
   );
   const [selectedSessionPaths, setSelectedSessionPaths] = useState<string[]>([]);
   const [sessionCleanupConfirmOpen, setSessionCleanupConfirmOpen] = useState(false);
+
+  // REQ-43: Agent Software Lifecycle state
+  const [softwarePlan, setSoftwarePlan] = useState<AgentSoftwarePlanPayload | null>(null);
+  const [softwareTargetBinDir, setSoftwareTargetBinDir] = useState("");
+  const [softwareSelectedBinaryPath, setSoftwareSelectedBinaryPath] = useState("");
+  const [softwareOpResult, setSoftwareOpResult] = useState<AgentSoftwareOpPayload | null>(null);
+  const [softwareOpError, setSoftwareOpError] = useState<string | null>(null);
 
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
@@ -562,16 +627,64 @@ export default function AgentsView({
     void loadData();
   }, [loadData, refreshToken]);
 
+  const currentMcpInputFingerprint = useMemo(
+    () =>
+      JSON.stringify([
+        mcpServerKey.trim(),
+        mcpCommand.trim(),
+        mcpArgsItems,
+        mcpUrl.trim(),
+        mcpEnvText.trim(),
+        mcpHeadersText.trim(),
+      ]),
+    [mcpServerKey, mcpCommand, mcpArgsItems, mcpUrl, mcpEnvText, mcpHeadersText]
+  );
+
   useEffect(() => {
-    void loadAgentConfig(selectedAgent);
+    if (
+      mcpPendingPreview &&
+      mcpPendingPreview.mode === "upsert" &&
+      mcpPendingPreview.inputFingerprint !== undefined &&
+      mcpPendingPreview.inputFingerprint !== currentMcpInputFingerprint
+    ) {
+      setMcpPendingPreview(null);
+    }
+  }, [mcpPendingPreview, currentMcpInputFingerprint]);
+
+  // UX02: Reset user-edited transient previews/selections ONLY when selectedAgent changes,
+  // never when background refreshToken triggers a reload.
+  useEffect(() => {
     setSelectedSessionPaths([]);
     setMcpPendingPreview(null);
     setMcpEditBaseline(null);
     setSkillConflict(null);
+    setSoftwareSelectedBinaryPath("");
+    setSoftwareOpError(null);
+    setSoftwareOpResult(null);
+  }, [selectedAgent]);
+
+  useEffect(() => {
+    void loadAgentConfig(selectedAgent);
     return () => {
       configReqSeqRef.current += 1;
     };
   }, [loadAgentConfig, selectedAgent, refreshToken]);
+
+  const loadAgentSoftwarePlan = async (agentId: string) => {
+    setSoftwareOpError(null);
+    const res = await dispatch(null, {
+      command: "agent_software_plan",
+      params: {
+        agent_id: agentId,
+        selected_binary_path: softwareSelectedBinaryPath.trim() || null,
+      },
+    });
+    if (res.ok && res.data && typeof res.data === "object") {
+      setSoftwarePlan(res.data as AgentSoftwarePlanPayload);
+    } else if (!res.ok) {
+      setSoftwareOpError(formatHumanErrorText(res.error, lang));
+    }
+  };
 
   useEffect(() => {
     if (detailTab === "mcp") {
@@ -582,6 +695,8 @@ export default function AgentsView({
       void loadSingleAgentSkills(selectedAgent);
     } else if (detailTab === "sessions") {
       void loadSingleAgentSessions(selectedAgent, sessionQuery, sessionSort);
+    } else if (detailTab === "software") {
+      void loadAgentSoftwarePlan(selectedAgent);
     }
   }, [
     detailTab,
@@ -793,6 +908,7 @@ export default function AgentsView({
           serverKey: cleanKey,
           diff: data.diff_preview ?? "(no changes)",
           fileSha256: data.file_sha256 ?? mcpList?.file_sha256 ?? null,
+          inputFingerprint: currentMcpInputFingerprint,
         });
       } else {
         setMcpPendingPreview(null);
@@ -1335,6 +1451,7 @@ export default function AgentsView({
                   ["plugins", "agentV11TabPlugins"],
                   ["skills", "agentV11TabSkills"],
                   ["sessions", "agentV11TabSessions"],
+                  ["software", "agentV11TabSoftware"],
                 ] as const
               ).map(([tabId, labelKey]) => (
                 <Button
@@ -2369,6 +2486,290 @@ export default function AgentsView({
                       </div>
                     )}
                   </>
+                )}
+              </div>
+            </Panel>
+          )}
+
+          {/* Tab 6: Software Lifecycle (REQ-43) */}
+          {detailTab === "software" && (
+            <Panel data-testid="agent-v11-panel-software">
+              <PanelHeader
+                title={t("agentSoftwareTitle")}
+                desc={t("agentSoftwareDesc")}
+                action={
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    data-testid="agent-software-refresh-btn"
+                    onClick={() => void loadAgentSoftwarePlan(selectedAgent)}
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" />
+                    <span>{t("agentSoftwareRefreshBtn")}</span>
+                  </Button>
+                }
+              />
+              <div className="space-y-3 p-4 text-xs">
+                <div className="rounded-lg border border-blue-200 bg-blue-50 px-3 py-2 text-blue-900">
+                  {t("agentSoftwareMcpDecoupledHint")}
+                </div>
+                {softwarePlan && (
+                  <>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Badge tone={softwarePlan.discovery.software_status === "installed" ? "good" : "neutral"}>
+                        {t("agentSoftwareStatusLabel", {
+                          status: softwarePlan.discovery.software_status,
+                          mcp: String(softwarePlan.mcp_configured),
+                        })}
+                      </Badge>
+                      <Badge>
+                        {`${t("agentSoftwarePmLabel")}: ${softwarePlan.default_distribution.package_manager}`}
+                      </Badge>
+                      <Badge>
+                        {`${t("agentSoftwarePkgLabel")}: ${softwarePlan.default_distribution.package_id}`}
+                      </Badge>
+                    </div>
+
+                    <div className="space-y-1">
+                      <div className="font-semibold text-ink-800">{t("agentSoftwareVersionManagersTitle")}</div>
+                      {softwarePlan.discovery.version_managers.length === 0 ? (
+                        <div className="text-[11px] text-ink-500">{t("agentSoftwareVersionManagersNone")}</div>
+                      ) : (
+                        <div className="flex flex-wrap gap-1.5">
+                          {softwarePlan.discovery.version_managers.map((vm) => (
+                            <Badge key={`${vm.manager}-${vm.bin_dir}`}>
+                              {`${vm.manager}${vm.active_version ? `@${vm.active_version}` : ""} (${vm.bin_dir})`}
+                            </Badge>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+
+                    {softwarePlan.discovery.requires_user_disambiguation && (
+                      <div
+                        data-testid="agent-software-disambiguation-warn"
+                        className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-amber-900"
+                      >
+                        {t("agentSoftwareDisambiguationWarn")}
+                      </div>
+                    )}
+
+                    <div className="space-y-1.5">
+                      <div className="font-semibold text-ink-800">{t("agentSoftwareInstallationsTitle")}</div>
+                      {softwarePlan.discovery.installations.length === 0 ? (
+                        <div className="text-[11px] text-ink-500">{t("agentSoftwareInstallationsNone")}</div>
+                      ) : (
+                        <div className="divide-y divide-ink-100 rounded-xl border border-ink-200">
+                          {softwarePlan.discovery.installations.map((inst) => {
+                            const selected = softwareSelectedBinaryPath === inst.path;
+                            return (
+                              <label
+                                key={inst.path}
+                                data-testid={`agent-software-inst-${inst.source_kind}`}
+                                className="flex cursor-pointer flex-wrap items-center justify-between gap-2 px-3 py-2 hover:bg-ink-50/70"
+                              >
+                                <div className="flex items-center gap-2 font-mono text-[11px]">
+                                  <input
+                                    type="radio"
+                                    name="agent-software-binary"
+                                    checked={selected}
+                                    onChange={() => setSoftwareSelectedBinaryPath(inst.path)}
+                                  />
+                                  <span className="font-semibold text-ink-900">{inst.path}</span>
+                                  {inst.detected_version && (
+                                    <span className="text-ink-500">{inst.detected_version}</span>
+                                  )}
+                                </div>
+                                <Badge tone={inst.installed_by_wpmmcc ? "good" : "warn"}>
+                                  {inst.installed_by_wpmmcc
+                                    ? t("agentSoftwareOwnedBadge")
+                                    : t("agentSoftwareExternalBadge")}
+                                </Badge>
+                              </label>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+
+                    {softwarePlan.discovery.wsl_installations.length > 0 && (
+                      <div className="space-y-1">
+                        <div className="font-semibold text-ink-800">{t("agentSoftwareWslTitle")}</div>
+                        {softwarePlan.discovery.wsl_installations.map((w) => (
+                          <div key={`${w.distro_name}-${w.binary_path}`} className="font-mono text-[11px] text-ink-600">
+                            {`${w.distro_name}: ${w.binary_path}`}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </>
+                )}
+
+                <label className="block space-y-1">
+                  <span className="font-medium text-ink-700">{t("agentSoftwareTargetDirLabel")}</span>
+                  <input
+                    data-testid="agent-software-target-dir-input"
+                    value={softwareTargetBinDir}
+                    onChange={(e) => setSoftwareTargetBinDir(e.target.value)}
+                    placeholder={t("agentSoftwareTargetDirPlaceholder")}
+                    className="w-full rounded-lg border border-ink-200 px-3 py-1.5 font-mono text-xs"
+                  />
+                </label>
+
+                {softwarePlan &&
+                  softwarePlan.discovery.installations.some((i) => !i.installed_by_wpmmcc) && (
+                    <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-amber-900">
+                      {t("agentSoftwareExternalProtectHint")}
+                    </div>
+                  )}
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    data-testid="agent-software-install-btn"
+                    disabled={busy}
+                    onClick={async () => {
+                      setBusy(true);
+                      setSoftwareOpError(null);
+                      try {
+                        const res = await dispatch(null, {
+                          command: "agent_software_install",
+                          params: {
+                            agent_id: selectedAgent,
+                            target_bin_dir: softwareTargetBinDir.trim() || null,
+                            selected_binary_path: softwareSelectedBinaryPath.trim() || null,
+                          },
+                        });
+                        if (res.ok && res.data) {
+                          setSoftwareOpResult(res.data as AgentSoftwareOpPayload);
+                          await loadAgentSoftwarePlan(selectedAgent);
+                        } else {
+                          setSoftwareOpError(formatHumanErrorText(res.error, lang));
+                        }
+                      } finally {
+                        setBusy(false);
+                      }
+                    }}
+                  >
+                    <span>{t("agentSoftwareInstallBtn")}</span>
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    data-testid="agent-software-upgrade-btn"
+                    disabled={busy}
+                    onClick={async () => {
+                      setBusy(true);
+                      setSoftwareOpError(null);
+                      try {
+                        const res = await dispatch(null, {
+                          command: "agent_software_upgrade",
+                          params: {
+                            agent_id: selectedAgent,
+                            target_bin_dir: softwareTargetBinDir.trim() || null,
+                          },
+                        });
+                        if (res.ok && res.data) {
+                          setSoftwareOpResult(res.data as AgentSoftwareOpPayload);
+                          await loadAgentSoftwarePlan(selectedAgent);
+                        } else {
+                          setSoftwareOpError(formatHumanErrorText(res.error, lang));
+                        }
+                      } finally {
+                        setBusy(false);
+                      }
+                    }}
+                  >
+                    <span>{t("agentSoftwareUpgradeBtn")}</span>
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    data-testid="agent-software-uninstall-btn"
+                    disabled={
+                      busy ||
+                      Boolean(
+                        softwarePlan &&
+                          softwarePlan.discovery.installations.length > 0 &&
+                          !softwarePlan.discovery.installations.some((i) => i.installed_by_wpmmcc)
+                      )
+                    }
+                    onClick={async () => {
+                      setBusy(true);
+                      setSoftwareOpError(null);
+                      try {
+                        const res = await dispatch(null, {
+                          command: "agent_software_uninstall",
+                          params: {
+                            agent_id: selectedAgent,
+                            target_bin_dir: softwareTargetBinDir.trim() || null,
+                            allow_deregister_only: false,
+                          },
+                        });
+                        if (res.ok && res.data) {
+                          setSoftwareOpResult(res.data as AgentSoftwareOpPayload);
+                          await loadAgentSoftwarePlan(selectedAgent);
+                        } else {
+                          setSoftwareOpError(formatHumanErrorText(res.error, lang));
+                        }
+                      } finally {
+                        setBusy(false);
+                      }
+                    }}
+                  >
+                    <span>{t("agentSoftwareUninstallBtn")}</span>
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    data-testid="agent-software-deregister-btn"
+                    disabled={busy}
+                    onClick={async () => {
+                      setBusy(true);
+                      setSoftwareOpError(null);
+                      try {
+                        const res = await dispatch(null, {
+                          command: "agent_software_uninstall",
+                          params: {
+                            agent_id: selectedAgent,
+                            target_bin_dir: softwareTargetBinDir.trim() || null,
+                            allow_deregister_only: true,
+                          },
+                        });
+                        if (res.ok && res.data) {
+                          setSoftwareOpResult(res.data as AgentSoftwareOpPayload);
+                          await loadAgentSoftwarePlan(selectedAgent);
+                        } else {
+                          setSoftwareOpError(formatHumanErrorText(res.error, lang));
+                        }
+                      } finally {
+                        setBusy(false);
+                      }
+                    }}
+                  >
+                    <span>{t("agentSoftwareDeregisterBtn")}</span>
+                  </Button>
+                </div>
+
+                {softwareOpResult?.verification?.binary_path && (
+                  <div
+                    data-testid="agent-software-op-result"
+                    className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 font-mono text-emerald-900"
+                  >
+                    {t("agentSoftwareVerifiedDigest", {
+                      path: softwareOpResult.verification.binary_path,
+                      sha: softwareOpResult.verification.binary_sha256 ?? "-",
+                    })}
+                  </div>
+                )}
+                {softwareOpError && (
+                  <div
+                    data-testid="agent-software-op-error"
+                    className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-rose-900"
+                  >
+                    {softwareOpError}
+                  </div>
                 )}
               </div>
             </Panel>
